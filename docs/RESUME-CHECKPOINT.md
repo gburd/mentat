@@ -771,3 +771,10 @@ DuckDB storage, test, qualify and re-release it. Don't change the README and reg
 - The released pg19 package + pg_gaps ran the docs' quick start end to end.
 - Gate lesson: when the upgrade from-versions change, relgate*-b.sh's image
   step must still include pg_mentat--1.18.0.sql for the writers test.
+
+- 2026-11-23: checked PG19 + flake on the v1.22.0 tag: `nix build
+  github:gburd/mentat/v1.22.0#pg_mentat-pg19` builds against nixpkgs' 19.0, has
+  the CVE-2026-6460 symbols and the pg_gaps helpers, and installs and answers
+  edn_t / edn_q / create_gaps_view on nixpkgs' PostgreSQL 19.0. No new release
+  needed (hound EC2 account not used). CI's nix-build job now builds
+  pg_mentat-pg19 too (c4432e15; green, run 46643068946).
