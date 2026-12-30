@@ -129,7 +129,7 @@ impl SchemaBuilder {
 
 /// Typed value for a pending datom, replacing the old BYTEA encoding.
 /// Each variant maps to a specific typed column in the datoms table.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 enum TypedValue {
     Ref(i64),
     Boolean(bool),
@@ -155,6 +155,50 @@ impl TypedValue {
             TypedValue::Keyword(_) => 8,
             TypedValue::Uuid(_) => 10,
             TypedValue::Bytes(_) => 11,
+        }
+    }
+}
+
+/// `f` with one bit pattern per value PostgreSQL tells apart: NaN equals NaN,
+/// and -0.0 equals 0.0.
+fn canonical_double_bits(f: f64) -> u64 {
+    if f.is_nan() {
+        f64::NAN.to_bits()
+    } else if f == 0.0 {
+        0
+    } else {
+        f.to_bits()
+    }
+}
+
+/// Equality is PostgreSQL's, since the stored rows' keys use it.
+impl PartialEq for TypedValue {
+    fn eq(&self, other: &Self) -> bool {
+        use TypedValue::*;
+        match (self, other) {
+            (Ref(a), Ref(b)) | (Long(a), Long(b)) | (Instant(a), Instant(b)) => a == b,
+            (Boolean(a), Boolean(b)) => a == b,
+            (Double(a), Double(b)) => canonical_double_bits(*a) == canonical_double_bits(*b),
+            (Text(a), Text(b)) | (Keyword(a), Keyword(b)) => a == b,
+            (Uuid(a), Uuid(b)) => a == b,
+            (Bytes(a), Bytes(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TypedValue {}
+
+impl std::hash::Hash for TypedValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.type_tag().hash(state);
+        match self {
+            TypedValue::Ref(i) | TypedValue::Long(i) | TypedValue::Instant(i) => i.hash(state),
+            TypedValue::Boolean(b) => b.hash(state),
+            TypedValue::Double(f) => canonical_double_bits(*f).hash(state),
+            TypedValue::Text(s) | TypedValue::Keyword(s) => s.hash(state),
+            TypedValue::Uuid(u) => u.hash(state),
+            TypedValue::Bytes(b) => b.hash(state),
         }
     }
 }
@@ -1513,32 +1557,12 @@ fn execute_transaction_inner(
                 *eid = new_eid;
             }
         }
-
-        // Deduplicate identical assertion datoms that may result from tempid
-        // merging. After upsert remapping, two formerly distinct tempids now
-        // share the same entity ID, so their identical assertions (same e, a, v,
-        // added) should be collapsed to avoid cardinality-one violations.
-        let mut dedup_indices: Vec<usize> = Vec::new();
-        for (i, datom) in pending_datoms.iter().enumerate() {
-            if !datom.added {
-                continue;
-            }
-            // Check if an earlier datom in the list is identical
-            let is_dup = pending_datoms[..i].iter().any(|earlier| {
-                earlier.added
-                    && earlier.e == datom.e
-                    && earlier.a == datom.a
-                    && earlier.v == datom.v
-            });
-            if is_dup {
-                dedup_indices.push(i);
-            }
-        }
-        // Remove duplicates in reverse order to preserve indices
-        for &idx in dedup_indices.iter().rev() {
-            pending_datoms.remove(idx);
-        }
     }
+
+    // A transaction is a set of datoms: the same assertion twice, as given or
+    // after two tempids merged, is one.
+    let mut seen = std::collections::HashSet::new();
+    pending_datoms.retain(|d| !d.added || seen.insert((d.e, d.a, d.v.clone())));
 
     // A tempid that is a ref value but the entity of no assertion (after upserts) would be a
     // new entity with no datoms: Datomic's :db.error/tempid-not-an-entity (#384).
@@ -1583,12 +1607,14 @@ fn execute_transaction_inner(
     // Without this, retract-then-add deleted the value and add-then-retract failed inside
     // the batch INSERT.
     if pending_datoms.iter().any(|d| !d.added) {
-        let key = |d: &PendingDatom| (d.e, d.a, d.v.type_tag(), typed_value_sql_literal(&d.v));
-        let asserted: std::collections::HashSet<_> =
-            pending_datoms.iter().filter(|d| d.added).map(key).collect();
+        let asserted: std::collections::HashSet<_> = pending_datoms
+            .iter()
+            .filter(|d| d.added)
+            .map(|d| (d.e, d.a, &d.v))
+            .collect();
         if let Some(d) = pending_datoms
             .iter()
-            .find(|d| !d.added && asserted.contains(&key(d)))
+            .find(|d| !d.added && asserted.contains(&(d.e, d.a, &d.v)))
         {
             let attr = store_cache()
                 .get_ident(d.a)
@@ -1925,9 +1951,7 @@ fn insert_datoms(
     // assertion replaces (#12); the replace logic above queues it again.
     // The log holds one row and the report counts one retraction.
     let mut seen = std::collections::HashSet::new();
-    rows_to_insert.retain(|(e, a, v, tx, added)| {
-        seen.insert((*e, *a, typed_value_sql_literal(v), *tx, *added))
-    });
+    rows_to_insert.retain(|(e, a, v, tx, added)| seen.insert((*e, *a, v.clone(), *tx, *added)));
 
     // Flush all collected datoms via one batch INSERT per type table.
     batch_insert_datoms(&rows_to_insert, schema)?;
@@ -1951,9 +1975,7 @@ fn insert_datoms(
     rows_to_insert.extend(
         unlogged_retractions
             .into_iter()
-            .filter(|(e, a, v, tx, added)| {
-                seen.insert((*e, *a, typed_value_sql_literal(v), *tx, *added))
-            }),
+            .filter(|(e, a, v, tx, added)| seen.insert((*e, *a, v.clone(), *tx, *added))),
     );
     Ok(rows_to_insert)
 }
@@ -3201,11 +3223,7 @@ fn typed_value_key_bytes(v: &TypedValue) -> Vec<u8> {
             i.to_le_bytes().to_vec()
         }
         TypedValue::Boolean(b) => vec![u8::from(*b)],
-        // -0.0 = 0.0 in SQL: one key for both.
-        TypedValue::Double(f) => (if *f == 0.0 { 0.0f64 } else { *f })
-            .to_bits()
-            .to_le_bytes()
-            .to_vec(),
+        TypedValue::Double(f) => canonical_double_bits(*f).to_le_bytes().to_vec(),
         TypedValue::Text(s) | TypedValue::Keyword(s) => s.as_bytes().to_vec(),
         TypedValue::Uuid(u) => u.as_bytes().to_vec(),
         TypedValue::Bytes(b) => b.clone(),

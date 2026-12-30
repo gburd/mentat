@@ -540,4 +540,40 @@ mod tests {
         let v3: serde_json::Value = serde_json::from_str(&q3).expect("parse");
         assert_eq!(v3["result"].as_array().expect("arr").len(), 2);
     }
+
+    /// Doubles are compared as PostgreSQL compares them: NaN is NaN, and -0.0
+    /// is 0.0. Re-asserting either is a no-op, not a raw ON CONFLICT error, and
+    /// NaN can be retracted and compared by cas.
+    #[pg_test]
+    fn nan_and_negative_zero_are_one_value() {
+        setup();
+        setup_card_schema();
+        let t = |edn: &str| -> serde_json::Value {
+            let r = Spi::get_one_with_args::<String>("SELECT edn_t($1)", &[edn.into()])
+                .expect(edn)
+                .expect(edn);
+            serde_json::from_str(&r.replace(":NaN}", ":null}")).expect(&r)
+        };
+        let e = t("[{:db/id \"e\" :cd/dbl-one #f NaN :cd/dbl-many [#f NaN #f NaN 0.0 -0.0]}]")
+            ["tempids"]["e"]
+            .as_i64()
+            .expect("e");
+        for (edn, asserted, retracted) in [
+            (format!("[[:db/add {e} :cd/dbl-one #f NaN]]"), 0, 0),
+            (format!("[[:db/add {e} :cd/dbl-many -0.0]]"), 0, 0),
+            (
+                format!("[[:db/add {e} :cd/dbl-one 1.5] [:db/add {e} :cd/dbl-one 1.5]]"),
+                1,
+                1,
+            ),
+            (format!("[[:db/add {e} :cd/dbl-one #f NaN]]"), 1, 1),
+            (format!("[[:db/cas {e} :cd/dbl-one #f NaN 0.0]]"), 1, 1),
+            (format!("[[:db/add {e} :cd/dbl-one -0.0]]"), 0, 0),
+            (format!("[[:db/retract {e} :cd/dbl-many #f NaN]]"), 0, 1),
+        ] {
+            let r = t(&edn);
+            assert_eq!(r["datoms_asserted"], asserted, "{edn}: {r}");
+            assert_eq!(r["datoms_retracted"], retracted, "{edn}: {r}");
+        }
+    }
 }
