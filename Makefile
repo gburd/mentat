@@ -7,18 +7,14 @@
 #   make test-pg [PG=16]   cargo pgrx test
 #   make package-pg PG=16  cargo pgrx package
 #   make install-pg        cargo pgrx install
-#   make upgrades / install-upgrade-scripts / smoke
+#   make smoke
 
 .PHONY: test test-pg package-pg install-pg \
-        outdated fix upgrades install-upgrade-scripts smoke
+        outdated fix smoke
 
 # pgrx cargo feature / PostgreSQL major to operate on (override: make test-pg PG=17).
 PG ?= 16
 PG_MENTAT_DIR := crates/pg/pg_mentat
-
-# PostgreSQL extension directory (auto-detected via pg_config).
-PG_SHAREDIR := $(shell pg_config --sharedir 2>/dev/null || echo "/usr/share/postgresql")
-EXTENSION_DIR := $(PG_SHAREDIR)/extension
 
 # --- SQLite side --------------------------------------------------------
 test:
@@ -33,21 +29,6 @@ package-pg:
 
 install-pg:
 	cd $(PG_MENTAT_DIR) && cargo pgrx install --release --no-default-features --features pg$(PG)
-
-upgrades:
-	cargo upgrades
-
-# Install upgrade SQL scripts to the PostgreSQL extension directory.
-# Run after `make install-pg` to enable ALTER EXTENSION ... UPDATE.
-install-upgrade-scripts:
-	@echo "Installing upgrade scripts to $(EXTENSION_DIR)"
-	@for f in $(PG_MENTAT_DIR)/sql/upgrade--*.sql; do \
-		target="$(EXTENSION_DIR)/pg_mentat--$$(echo $$f | sed 's|.*upgrade--||')"; \
-		echo "  $$f -> $$target"; \
-		install -m 644 "$$f" "$$target"; \
-	done
-	@echo "Done. Available upgrade paths:"
-	@ls -1 $(EXTENSION_DIR)/pg_mentat--*--*.sql 2>/dev/null || echo "  (none installed)"
 
 # Install pg_mentat into the pgrx-managed cluster and run the smoke-test SQL.
 smoke:

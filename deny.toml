@@ -6,7 +6,7 @@
 
 [advisories]
 version = 2
-# Keep in step with .github/workflows/audit.yml. Everything patchable is
+# Everything patchable is
 # fixed in Cargo.lock (1.6.3: h2 0.4.19, rustls 0.23.45, lru 0.18,
 # prometheus 0.14 -> protobuf 3.7). What remains comes through pgrx (0.19)
 # or the CLI's line editor and cannot be fixed here; revisit when they update.

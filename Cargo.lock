@@ -2363,7 +2363,6 @@ dependencies = [
  "dirs 7.0.0",
  "env_logger",
  "getopts",
- "hex",
  "lazy_static",
  "linefeed",
  "log",
@@ -2512,8 +2511,6 @@ dependencies = [
 name = "mentat_public_traits"
 version = "1.22.0"
 dependencies = [
- "http",
- "hyper",
  "mentat_core_traits",
  "mentat_db_traits",
  "mentat_edn",
@@ -2524,7 +2521,6 @@ dependencies = [
  "rusqlite",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
  "uuid",
 ]
 
@@ -3208,7 +3204,6 @@ name = "pg_mentat"
 version = "1.22.0"
 dependencies = [
  "chrono",
- "ciborium",
  "hex",
  "lru",
  "mentat_core",

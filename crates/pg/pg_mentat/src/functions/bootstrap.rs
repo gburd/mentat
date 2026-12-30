@@ -75,7 +75,7 @@ pub fn bootstrap_schema() -> Result<(), Box<dyn std::error::Error + Send + Sync>
         -- is idempotent and re-callable (every test setup calls it), so a
         -- setval would REWIND a shared sequence mid-workload and hand out
         -- duplicate entids. The sequences are created at their correct band
-        -- floor by the extension_sql! bootstrap (lib.rs) / 02_tables.sql and
+        -- floor by the extension_sql! bootstrap (lib.rs) and
         -- only ever advance via nextval.
 
         -- Bootstrap datoms: EAV facts describing each bootstrap entity.
