@@ -274,8 +274,10 @@ mod tests {
         assert!(access.contains("AEVT"), "{access}");
         assert_eq!(count("SELECT count(*) FROM get_index_info()"), 4);
 
-        // With track_functions on, the running function is listed with 0 calls.
+        // With track_functions on, PostgreSQL 15+ lists the running function
+        // with 0 calls. The snapshot holds the lookups made above.
         Spi::run("SET LOCAL track_functions = 'all'").expect("track_functions");
+        Spi::run("SELECT pg_stat_clear_snapshot()").expect("clear snapshot");
         let slow = json("SELECT mentat_slow_queries()");
         assert_eq!(slow["heavy_transactions"][0]["datom_count"], 3, "{slow}");
     }
