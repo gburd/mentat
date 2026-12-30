@@ -10,7 +10,13 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn start() -> Self {
-        let config = mentatd::config::Config::from_env();
+        Self::start_with(|_| ()).await
+    }
+
+    /// A server whose configuration `adjust` has changed from the environment's.
+    pub async fn start_with(adjust: impl FnOnce(&mut mentatd::config::Config)) -> Self {
+        let mut config = mentatd::config::Config::from_env();
+        adjust(&mut config);
 
         let pool = mentatd::pool::create_pool(
             &config.database.connection_string,
@@ -21,15 +27,7 @@ impl TestServer {
         });
 
         let state = mentatd::server::AppState::new(pool, config.clone());
-        let session_store = mentatd::session::default_session_store();
-
-        let ws_state = mentatd::websocket::WsState {
-            app_state: state.clone(),
-            session_store,
-        };
-
-        let app = mentatd::server::create_router(state)
-            .merge(mentatd::websocket::create_ws_router(ws_state));
+        let app = mentatd::server::create_router(state);
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .await

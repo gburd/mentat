@@ -36,46 +36,26 @@ use crate::metrics;
 use crate::protocol::transit_parser::{detect_input_format, parse_transit_json, InputFormat};
 use crate::protocol::transit_serializer::serialize_transit_json;
 use crate::protocol::{parser::parse_request, AnomalyCategory, Response, ResponseValue};
-use crate::server::AppState;
-use crate::session::SessionStore;
+use crate::server::{AppState, MAX_BODY_SIZE};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{State, WebSocketUpgrade};
 use axum::response::IntoResponse;
-use axum::routing::get;
-use axum::Router;
-use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 /// Maximum idle time for a WebSocket connection before it is closed (seconds).
 const WS_IDLE_TIMEOUT_SECS: u64 = 300;
 
-/// Maximum message size for WebSocket frames (16 MiB, matching HTTP body limit).
-const _WS_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
-
-/// Application state extended with session management for WebSocket connections.
-#[derive(Clone)]
-pub struct WsState {
-    pub app_state: AppState,
-    pub session_store: Arc<SessionStore>,
-}
-
-/// Create the WebSocket router with all WS endpoints.
-pub fn create_ws_router(state: WsState) -> Router {
-    Router::new()
-        .route("/ws", get(ws_upgrade))
-        .with_state(state)
-}
-
 /// Handle a WebSocket upgrade request.
 ///
 /// This is the HTTP handler that upgrades an HTTP connection to a WebSocket.
 /// After upgrade, the connection is managed by `handle_ws_connection`.
-pub async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<WsState>) -> impl IntoResponse {
+pub async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     info!("WebSocket upgrade request received");
     metrics::REQUEST_COUNT.inc();
 
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+    ws.max_message_size(MAX_BODY_SIZE)
+        .on_upgrade(move |socket| handle_ws_connection(socket, state))
 }
 
 /// Handle a WebSocket connection after upgrade.
@@ -83,7 +63,7 @@ pub async fn ws_upgrade(ws: WebSocketUpgrade, State(state): State<WsState>) -> i
 /// Creates a session, sends a welcome message, then enters the main
 /// request-response loop until the client disconnects or the connection
 /// times out.
-async fn handle_ws_connection(mut socket: WebSocket, state: WsState) {
+async fn handle_ws_connection(mut socket: WebSocket, state: AppState) {
     let session_id = Uuid::new_v4();
     info!("WebSocket connection established: session={}", session_id);
 
@@ -195,17 +175,13 @@ async fn handle_ws_connection(mut socket: WebSocket, state: WsState) {
             }
         }
     }
-
-    // Clean up session
-    state.session_store.remove(&session_id).await;
-    info!("WebSocket session cleaned up: session={}", session_id);
 }
 
 /// Process a text WebSocket message (Transit+JSON or EDN).
 ///
 /// Parses the message, executes the operation, and returns a Transit+JSON
 /// response string.
-async fn process_ws_message(text: &str, state: &WsState) -> String {
+async fn process_ws_message(text: &str, state: &AppState) -> String {
     let request_start = std::time::Instant::now();
     metrics::REQUEST_COUNT.inc();
 
@@ -222,16 +198,14 @@ async fn process_ws_message(text: &str, state: &WsState) -> String {
         };
 
     let response = match parse_result {
-        Ok(request) => {
-            match crate::server::execute_operation_public(request.op, &state.app_state).await {
-                Ok(result) => Response::Success { result },
-                Err(e) => {
-                    error!("WebSocket operation failed: {}", e);
-                    metrics::ERROR_COUNT.inc();
-                    Response::Error { anomaly: e.into() }
-                }
+        Ok(request) => match crate::server::execute_operation_public(request.op, state).await {
+            Ok(result) => Response::Success { result },
+            Err(e) => {
+                error!("WebSocket operation failed: {}", e);
+                metrics::ERROR_COUNT.inc();
+                Response::Error { anomaly: e.into() }
             }
-        }
+        },
         Err(e) => {
             warn!("WebSocket parse error: {}", e);
             metrics::ERROR_COUNT.inc();
@@ -255,23 +229,21 @@ async fn process_ws_message(text: &str, state: &WsState) -> String {
 ///
 /// Parses the binary Transit+MessagePack message, executes the operation,
 /// and returns a Transit+JSON response string.
-async fn process_ws_binary_message(data: &[u8], state: &WsState) -> String {
+async fn process_ws_binary_message(data: &[u8], state: &AppState) -> String {
     let request_start = std::time::Instant::now();
     metrics::REQUEST_COUNT.inc();
 
     let parse_result = crate::protocol::transit_parser::parse_transit_msgpack(data);
 
     let response = match parse_result {
-        Ok(request) => {
-            match crate::server::execute_operation_public(request.op, &state.app_state).await {
-                Ok(result) => Response::Success { result },
-                Err(e) => {
-                    error!("WebSocket binary operation failed: {}", e);
-                    metrics::ERROR_COUNT.inc();
-                    Response::Error { anomaly: e.into() }
-                }
+        Ok(request) => match crate::server::execute_operation_public(request.op, state).await {
+            Ok(result) => Response::Success { result },
+            Err(e) => {
+                error!("WebSocket binary operation failed: {}", e);
+                metrics::ERROR_COUNT.inc();
+                Response::Error { anomaly: e.into() }
             }
-        }
+        },
         Err(e) => {
             warn!("WebSocket binary parse error: {}", e);
             metrics::ERROR_COUNT.inc();

@@ -30,11 +30,17 @@ pub struct ServerConfig {
     #[serde(default = "default_timeout")]
     pub timeout: u64,
     /// Optional API key for request authentication.
-    /// When set, all requests to `/` and `/stream/query` must include
-    /// an `Authorization: Bearer <key>` header matching this value.
-    /// Health and metrics endpoints are exempt.
+    /// When set, every request except `/health` and `/metrics`, the
+    /// WebSocket upgrade at `/ws` included, must carry an
+    /// `Authorization: Bearer <key>` header matching this value.
+    /// `MENTATD_API_KEY` overrides it.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Origins of the web pages that may call this server, such as
+    /// `https://app.example.com`, or `*` for any. Requests with another
+    /// `Origin` header are refused.
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,10 +147,20 @@ fn default_log_format() -> String {
     "compact".to_string()
 }
 
+/// `MENTATD_API_KEY`; an empty value counts as unset.
+fn api_key_from_env() -> Option<String> {
+    std::env::var("MENTATD_API_KEY")
+        .ok()
+        .filter(|k| !k.is_empty())
+}
+
 impl Config {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let contents = std::fs::read_to_string(path)?;
-        let config = toml::from_str(&contents)?;
+        let mut config: Self = toml::from_str(&contents)?;
+        if let Some(key) = api_key_from_env() {
+            config.server.api_key = Some(key);
+        }
         Ok(config)
     }
 
@@ -160,7 +176,15 @@ impl Config {
                     .ok()
                     .and_then(|t| t.parse().ok())
                     .unwrap_or_else(default_timeout),
-                api_key: std::env::var("MENTATD_API_KEY").ok(),
+                api_key: api_key_from_env(),
+                allowed_origins: std::env::var("MENTATD_ALLOWED_ORIGINS")
+                    .map(|v| {
+                        v.split(',')
+                            .map(|o| o.trim().to_string())
+                            .filter(|o| !o.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             },
             database: DatabaseConfig {
                 connection_string: std::env::var("DATABASE_URL")

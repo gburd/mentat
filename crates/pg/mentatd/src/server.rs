@@ -258,8 +258,11 @@ impl AppState {
 /// Maximum request body size (16 MiB).
 ///
 /// Prevents denial-of-service via oversized payloads.
-const MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_BODY_SIZE: usize = 16 * 1024 * 1024;
 
+/// The whole HTTP and WebSocket API. Every route that can reach the database
+/// goes in `api_routes`, behind the API key and the origin check; only
+/// `/health` and `/metrics` are public.
 pub fn create_router(state: AppState) -> Router {
     // Authenticated routes: require API key when configured.
     // Datomic-compatible endpoint aliases route through the same handler;
@@ -274,7 +277,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/api/list-dbs", post(handle_request))
         .route("/api/create-db", post(handle_request))
         .route("/api/delete-db", post(handle_request))
-        .route("/stream/query", post(crate::stream::handle_stream_query));
+        .route("/stream/query", post(crate::stream::handle_stream_query))
+        .route("/ws", get(crate::websocket::ws_upgrade));
 
     // Public routes: health and metrics are always accessible
     let public_routes = Router::new()
@@ -290,17 +294,56 @@ pub fn create_router(state: AppState) -> Router {
         api_routes
     };
 
-    // CORS layer for browser-based Datomic JS clients
-    let cors = tower_http::cors::CorsLayer::new()
-        .allow_origin(tower_http::cors::Any)
-        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
-        .allow_headers(tower_http::cors::Any);
+    // CORS answers a browser's preflight request, which carries no API key, so
+    // it has to sit outside the key check.
+    let api_routes = api_routes
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            origin_middleware,
+        ))
+        .layer(cors_layer(&state.config.server.allowed_origins));
 
     api_routes
         .merge(public_routes)
-        .layer(cors)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_SIZE))
         .with_state(state)
+}
+
+/// CORS headers for the configured origins ("*" for any); none by default.
+fn cors_layer(allowed: &[String]) -> tower_http::cors::CorsLayer {
+    use tower_http::cors::{AllowOrigin, CorsLayer};
+    let origins = if allowed.iter().any(|o| o == "*") {
+        AllowOrigin::any()
+    } else {
+        AllowOrigin::list(allowed.iter().filter_map(|o| o.parse().ok()))
+    };
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+}
+
+/// Refuse requests a web page sends from an origin that isn't configured.
+///
+/// CORS alone doesn't stop them: a browser sends a cross-origin POST with a
+/// "simple" content type, and opens a cross-origin WebSocket, without asking
+/// first. Clients that aren't browsers send no `Origin` header.
+async fn origin_middleware(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<AxumResponse, StatusCode> {
+    if let Some(origin) = request.headers().get(header::ORIGIN) {
+        let allowed = &state.config.server.allowed_origins;
+        if !allowed
+            .iter()
+            .any(|o| o == "*" || o.as_bytes() == origin.as_bytes())
+        {
+            warn!("Refused a request from origin {:?}", origin);
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(next.run(request).await)
 }
 
 /// Authentication middleware that validates Bearer tokens against the configured API key.
