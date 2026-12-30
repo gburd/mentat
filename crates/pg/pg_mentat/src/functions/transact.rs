@@ -1702,7 +1702,7 @@ fn execute_transaction_inner(
             // Build tempids JSON object
             let tempids_json: Vec<String> = tempid_map
                 .iter()
-                .map(|(k, v)| format!("\"{}\":{}", k, v))
+                .map(|(k, v)| format!("{}:{}", serde_json::Value::from(k.as_str()), v))
                 .collect();
 
             // Build tx-data: array of [e, a, v, tx, added] for each datom in the transaction.
@@ -3319,15 +3319,7 @@ fn format_typed_value_for_json(v: &TypedValue) -> String {
             // Type-tagged instant with microseconds since epoch
             format!("{{\"_t\":\"inst\",\"v\":{}}}", micros)
         }
-        TypedValue::Text(s) => {
-            let escaped = s
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            format!("\"{}\"", escaped)
-        }
+        TypedValue::Text(s) => serde_json::Value::from(s.as_str()).to_string(),
         TypedValue::Keyword(s) => format!("\":{}\"", s),
         TypedValue::Uuid(u) => {
             // Type-tagged UUID
