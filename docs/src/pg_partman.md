@@ -38,66 +38,46 @@ TimescaleDB when you need its analytic features on top.
 | `mentat.partman_set_transaction_retention(keep_for TEXT)` | Set retention on the registered transactions parent. `keep_for` like `'90 days'`, `'6 months'`. |
 | `mentat.partman_run_maintenance()` | Run pg_partman maintenance on all `mentat.*` parents. Schedule via pg_cron for hands-off operation. |
 
-## One-time conversion of mentat.transactions
-
-`mentat.partman_attach_transactions` requires `mentat.transactions`
-to **already be a partitioned table**. The default pg_mentat install
-ships it as a plain table to keep installation simple. Converting is
-a one-time manual step:
-
-```sql
--- 1. Lock the table to prevent concurrent writes.
-LOCK TABLE mentat.transactions IN ACCESS EXCLUSIVE MODE;
-
--- 2. Rename + recreate as partitioned root.
-ALTER TABLE mentat.transactions RENAME TO transactions_old;
-
-CREATE TABLE mentat.transactions (
-    tx         BIGINT PRIMARY KEY,
-    tx_instant TIMESTAMPTZ NOT NULL DEFAULT now()
-) PARTITION BY RANGE (tx_instant);
-
--- 3. Create one initial partition covering existing data.
---    pg_partman will manage future partitions.
-CREATE TABLE mentat.transactions_default
-    PARTITION OF mentat.transactions DEFAULT;
-
--- 4. Migrate rows.
-INSERT INTO mentat.transactions SELECT * FROM mentat.transactions_old;
-DROP TABLE mentat.transactions_old;
-
--- 5. Now register with pg_partman.
-SELECT mentat.partman_attach_transactions('1 month', premake => 4);
-```
-
-After registration, pg_partman's maintenance functions handle
-everything else.
-
 ## Quick start
 
-```bash
-# Install pg_partman (NO_BGW=1 skips the bgw build, so no preload required).
-cd pg_partman
-PG_CONFIG=/path/to/pg_config make NO_BGW=1
-PG_CONFIG=/path/to/pg_config make NO_BGW=1 install
-```
+Install pg_partman (packages exist for most distributions; from source,
+`make NO_BGW=1 install` needs no preload).  `mentat.transactions` ships as a
+plain table, so converting it is a manual step, once, with writers stopped:
 
 ```sql
 CREATE SCHEMA partman;
 CREATE EXTENSION pg_partman SCHEMA partman;
 
--- Convert mentat.transactions (one-time manual step above).
+BEGIN;
+-- The table now belongs to you, not to the extension (see the warning below).
+ALTER EXTENSION pg_mentat DROP TABLE mentat.transactions;
+ALTER TABLE mentat.transactions RENAME TO transactions_old;
+ALTER INDEX mentat.transactions_pkey RENAME TO transactions_old_pkey;
 
--- Register.
-SELECT mentat.partman_attach_transactions('1 month');
+-- A partitioned table's primary key has to include the partition column.
+CREATE TABLE mentat.transactions (
+    tx         BIGINT NOT NULL,
+    tx_instant TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (tx, tx_instant)
+) PARTITION BY RANGE (tx_instant);
 
--- Set retention to 90 days.
+-- Create the partitions, then move the rows.
+SELECT mentat.partman_attach_transactions('1 month', premake => 4);
+INSERT INTO mentat.transactions SELECT * FROM mentat.transactions_old;
+DROP TABLE mentat.transactions_old;
+COMMIT;
+
 SELECT mentat.partman_set_transaction_retention('90 days');
-
--- Run maintenance now to materialize partitions; pg_cron schedules
--- this normally (see docs/src/pg_cron.md).
 SELECT mentat.partman_run_maintenance();
 ```
+
+> **Warning: `pg_dump`.**  `CREATE EXTENSION pg_mentat` makes a plain
+> `mentat.transactions`, so restoring a dump of a converted database reports
+> errors for this table and leaves its rows out.  Before you restore into a new
+> database, run `CREATE EXTENSION pg_mentat` there, repeat the conversion, and
+> restore that table's data separately.  Physical backups
+> (`pg_basebackup`) aren't affected.  Later pg_mentat upgrades that alter this
+> table may also need a manual step.
 
 ## Periodic maintenance
 
@@ -110,7 +90,7 @@ every few hours — to:
 
 Schedule via [pg_cron](./pg_cron.md):
 
-```sql
+```sql,ignore
 SELECT mentat.cron_schedule_partman_maintenance('0 3 * * *');
 -- Daily at 03:00 UTC; idempotent.
 ```
