@@ -125,8 +125,9 @@ fn attribute_values(attr_ident: &str) -> JsonB {
 
 /// Retract all facts about an entity
 ///
-/// This generates and executes retraction transactions for all current facts
-/// about the given entity.
+/// Runs `[[:db/retractEntity entity_id]]`: the entity's current facts, those of
+/// its `:db/isComponent` children, and the refs to it are retracted. Only the
+/// entid reaches the transaction text, never a stored value.
 ///
 /// Returns the number of facts retracted.
 ///
@@ -137,74 +138,13 @@ fn attribute_values(attr_ident: &str) -> JsonB {
 /// ```
 #[pg_extern(schema = "mentat")]
 fn retract_entity(entity_id: i64) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
-    // Get all current facts for this entity
-    let facts_query = format!(
-        "SELECT a, value_type_tag, \
-                v_ref, v_bool, v_long, v_double, \
-                v_text, v_keyword, \
-                {} AS v_instant_micros, \
-                v_uuid::TEXT, v_bytes \
-         FROM mentat.current_datoms \
-         WHERE e = $1",
-        sql_micros_from_instant("v_instant")
-    );
-
-    // Collect (attr_id, edn_value_repr) pairs
-    let retractions: Vec<(i64, String)> = Spi::connect(|client| {
-        let mut retract_list = Vec::new();
-
-        for row in client.select(&facts_query, None, &[DatumWithOid::from(entity_id)])? {
-            if let (Ok(Some(attr_id)), Ok(Some(type_tag))) = (row.get::<i64>(1), row.get::<i16>(2))
-            {
-                if let Ok(decoded) = decode_row_value(&row, type_tag, 3) {
-                    let edn_repr = format_edn_value(&decoded);
-                    retract_list.push((attr_id, edn_repr));
-                }
-            }
-        }
-
-        Ok::<_, pgrx::spi::SpiError>(retract_list)
-    })?;
-
-    if retractions.is_empty() {
-        return Err(MentatError::NothingToRetract { entity: entity_id }.into());
+    let report =
+        crate::functions::transact::mentat_transact(&format!("[[:db/retractEntity {entity_id}]]"))?;
+    let report: serde_json::Value = serde_json::from_str(&report)?;
+    match report["datoms_retracted"].as_i64() {
+        Some(n) if n > 0 => Ok(n),
+        _ => Err(MentatError::NothingToRetract { entity: entity_id }.into()),
     }
-
-    let count = retractions.len() as i64;
-
-    // Build EDN retraction transaction
-    let mut tx_data = String::from("[");
-
-    for (i, (attr_id, value_repr)) in retractions.iter().enumerate() {
-        if i > 0 {
-            tx_data.push_str("\n  ");
-        }
-
-        // Resolve attribute ident
-        let attr_ident = crate::cache::get_cache().get_ident(*attr_id).ok_or_else(
-            || -> Box<dyn std::error::Error + Send + Sync> {
-                MentatError::AttributeNotFound {
-                    attr: format!("entid:{}", attr_id),
-                    available: crate::error::get_available_attributes(),
-                    suggestion: None,
-                }
-                .into()
-            },
-        )?;
-
-        // Format as retraction: [:db/retract entity attr value]
-        tx_data.push_str(&format!(
-            "  [:db/retract {} {} {}]",
-            entity_id, attr_ident, value_repr
-        ));
-    }
-
-    tx_data.push_str("\n]");
-
-    // Execute the retraction transaction
-    crate::functions::transact::mentat_transact(&tx_data)?;
-
-    Ok(count)
 }
 
 /// Decode a typed value from an SPI row.
@@ -291,24 +231,6 @@ fn decode_row_value(
             Ok(json!(hex::encode(b)))
         }
         _ => Err(MentatError::UnsupportedType { type_tag }.into()),
-    }
-}
-
-/// Format a JSON value as EDN literal for transaction
-fn format_edn_value(val: &serde_json::Value) -> String {
-    match val {
-        serde_json::Value::String(s) => {
-            if s.starts_with(':') {
-                // Keyword
-                s.clone()
-            } else {
-                // String literal
-                format!("\"{}\"", s.replace('"', "\\\""))
-            }
-        }
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        _ => "nil".to_string(),
     }
 }
 

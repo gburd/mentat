@@ -77,6 +77,76 @@ mod tests {
     }
 
     // ========================================================================
+    // 0. Stored values and arguments are never read as code
+    // ========================================================================
+
+    /// retract_entity() retracts the entity's facts, whatever its strings look
+    /// like, and touches nothing else.
+    #[pg_test]
+    fn retract_entity_never_reads_stored_text_as_tx_data() {
+        setup();
+        setup_test_schema();
+        Spi::run(
+            "SELECT edn_t('[
+                {:db/ident :sec/id :db/valueType :db.type/string
+                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                {:db/ident :sec/at :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
+                {:db/ident :sec/u :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one}
+            ]'::TEXT)",
+        )
+        .expect("schema");
+        Spi::run("SELECT edn_t('[{:sec/id \"victim\" :sec/val 1}]'::TEXT)").expect("victim");
+        let inject = r#":x] [:db/add [:sec/id \"victim\"] :sec/val 666] [:db/retract [:sec/id \"victim\"] :sec/name :x"#;
+        for name in [inject, ":) smile", r"C:\\temp"] {
+            let report = Spi::get_one_with_args::<String>(
+                "SELECT edn_t($1)",
+                &[format!(
+                    "[{{:db/id \"e\" :sec/id \"r\" :sec/name \"{name}\" \
+                       :sec/at #inst \"2020-01-01T00:00:00Z\" \
+                       :sec/u #uuid \"11111111-1111-1111-1111-111111111111\"}}]"
+                )
+                .into()],
+            )
+            .expect("insert")
+            .expect("report");
+            let report: serde_json::Value = serde_json::from_str(&report).expect("json");
+            let e = report["tempids"]["e"].as_i64().expect("e");
+            let count = |sql: &str| Spi::get_one::<i64>(sql).expect(sql).expect(sql);
+            assert_eq!(
+                count(&format!("SELECT mentat.retract_entity({e})")),
+                4,
+                "{name}"
+            );
+            assert_eq!(
+                count(&format!(
+                    "SELECT count(*) FROM mentat.current_datoms WHERE e = {e}"
+                )),
+                0,
+                "{name}"
+            );
+            assert_eq!(
+                count(
+                    "SELECT v FROM mentat.current_long c JOIN mentat.schema s ON s.entid = c.a \
+                       WHERE s.ident = ':sec/val'"
+                ),
+                1,
+                "{name}: the other entity is unchanged"
+            );
+        }
+    }
+
+    /// The index helper puts its operator class name into DDL, so it takes a
+    /// name and nothing else.
+    #[pg_test]
+    fn turbovec_index_ops_must_be_a_name() {
+        setup();
+        let err = error_message(
+            "SELECT mentat.create_turbovec_index(':sec/x', 'x); DROP TABLE mentat.idents; --')",
+        );
+        assert!(err.contains("ops must be an operator class name"), "{err}");
+    }
+
+    // ========================================================================
     // 1. SQL Injection via String Values
     // ========================================================================
 

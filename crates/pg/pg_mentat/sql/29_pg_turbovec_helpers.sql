@@ -84,6 +84,14 @@ DECLARE
     v_table  TEXT;
     idx_name TEXT;
 BEGIN
+    -- `ops` goes into the DDL as written, so it must be a plain, optionally
+    -- schema-qualified name.
+    IF ops !~ '^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$' THEN
+        RAISE EXCEPTION USING
+            ERRCODE = 'invalid_parameter_value',
+            MESSAGE = ':db.error/fn-arg ops must be an operator class name, got ' || quote_literal(ops) || '.';
+    END IF;
+
     IF NOT mentat.has_pg_turbovec() THEN
         RAISE EXCEPTION USING
             ERRCODE = 'feature_not_supported',
