@@ -21,6 +21,7 @@ mkdir -p "$dir/$V156" "$dir/$V20"
 if [ ! -x "$dir/$V156/duckdb" ]; then
 	curl -fsSL "https://github.com/duckdb/duckdb/releases/download/$V156/duckdb_cli-linux-amd64.zip" \
 		-o "$dir/$V156/cli.zip"
+	echo "6e89deac1ebbc36eed0291caf8b567b030c7b86ac35998f71854e22b3c5d5e2f  $dir/$V156/cli.zip" | sha256sum -c
 	unzip -qo "$dir/$V156/cli.zip" -d "$dir/$V156"
 	rm -f "$dir/$V156/cli.zip"
 fi

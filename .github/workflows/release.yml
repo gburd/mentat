@@ -12,7 +12,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -116,7 +116,7 @@ jobs:
             || { echo "::error::PG${{ matrix.pg_version }} headers predate the CVE-2026-6460 fix"; exit 1; }
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           # rust-toolchain.toml lists these; installing them here keeps cargo
@@ -215,7 +215,7 @@ jobs:
               build-essential pkg-config libsqlite3-dev libssl-dev
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           # rust-toolchain.toml lists these; installing them here keeps cargo
@@ -265,7 +265,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev sqlite3
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           # rust-toolchain.toml lists these; installing them here keeps cargo
@@ -308,7 +308,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev unzip python3 python3-venv cmake ninja-build
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
           # rust-toolchain.toml lists these; installing them here keeps cargo
@@ -344,6 +344,8 @@ jobs:
     name: Create GitHub Release
     needs: [build, build-cli, build-sqlite-ext, build-duckdb-ext]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -359,7 +361,7 @@ jobs:
           ls -la release-assets/
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
           files: release-assets/*.tar.gz
@@ -379,7 +381,7 @@ jobs:
     name: Publish to PGXN
     needs: [gate, release]
     runs-on: ubuntu-latest
-    container: pgxn/pgxn-tools
+    container: pgxn/pgxn-tools@sha256:53e79ef1c8b9a0ee88b51e89b36fd30c46c9f2326aec0cde1d7f66e47ad719ff
     steps:
       - name: Skip if PGXN secrets are not configured
         id: check
@@ -457,7 +459,7 @@ jobs:
               > community-extensions/extensions/mentat/description.yml
       - name: Open/update the upstream PR
         if: steps.check.outputs.skip != 'true'
-        uses: peter-evans/create-pull-request@v6
+        uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6
         with:
           token: ${{ secrets.COMMUNITY_EXT_PAT }}
           path: community-extensions
