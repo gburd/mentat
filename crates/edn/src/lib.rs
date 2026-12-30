@@ -57,8 +57,6 @@ pub use crate::symbols::{Keyword, NamespacedSymbol, PlainSymbol};
 use std::collections::{BTreeMap, BTreeSet, LinkedList};
 use std::iter::FromIterator;
 
-use chrono::TimeZone;
-
 use crate::entities::*;
 use crate::query::FromValue;
 
@@ -82,15 +80,21 @@ enum InItem {
 
 peg::parser!(grammar grammar() for str {
 
-    pub rule nil() -> SpannedValue = "nil" { SpannedValue::Nil }
-    pub rule nan() -> SpannedValue = "#f" whitespace()+ "NaN" { SpannedValue::Float(OrderedFloat(f64::NAN)) }
+    // What ends a number, name, `nil`, `true` or `false`. Without this check
+    // `[018]` read as `[1 8]` and `[nil?]` as `[nil ?]`.
+    rule token_end()
+        = quiet!{ &(whitespace() / ['(' | ')' | '[' | ']' | '{' | '}' | '"' | ';']) / ![_] }
+        / expected!("whitespace or a delimiter")
 
-    pub rule infinity() -> SpannedValue = "#f" whitespace()+ s:$(sign()) "Infinity"
+    pub rule nil() -> SpannedValue = "nil" token_end() { SpannedValue::Nil }
+    pub rule nan() -> SpannedValue = "#f" whitespace()+ "NaN" token_end() { SpannedValue::Float(OrderedFloat(f64::NAN)) }
+
+    pub rule infinity() -> SpannedValue = "#f" whitespace()+ s:$(sign()) "Infinity" token_end()
         { SpannedValue::Float(OrderedFloat(if s == "+" { f64::INFINITY } else { f64::NEG_INFINITY })) }
 
     pub rule boolean() -> SpannedValue
-        = "true"  { SpannedValue::Boolean(true) }
-        / "false" { SpannedValue::Boolean(false) }
+        = "true" token_end()  { SpannedValue::Boolean(true) }
+        / "false" token_end() { SpannedValue::Boolean(false) }
 
     rule digit() = ['0'..='9']
     rule alphanumeric() = ['0'..='9' | 'a'..='z' | 'A'..='Z']
@@ -99,18 +103,25 @@ peg::parser!(grammar grammar() for str {
     rule hex() = ['0'..='9' | 'a'..='f' | 'A'..='F']
     rule sign() = ['+' | '-']
 
-    pub rule raw_bigint() -> BigInt = b:$( sign()? digit()+ ) "N"
-        { b.parse::<BigInt>().unwrap() }
-    pub rule raw_octalinteger() -> i64 = "0" i:$( octaldigit()+ )
-        { i64::from_str_radix(i, 8).unwrap() }
-    pub rule raw_hexinteger() -> i64 = "0x" i:$( hex()+ )
-        { i64::from_str_radix(i, 16).unwrap() }
-    pub rule raw_basedinteger() -> i64 = b:$( validbase() ) "r" i:$( alphanumeric()+ )
-        { i64::from_str_radix(i, b.parse::<u32>().unwrap()).unwrap() }
-    pub rule raw_integer() -> i64 = i:$( sign()? digit()+ ) !("." / (['e' | 'E']))
-        { i.parse::<i64>().unwrap() }
-    pub rule raw_float() -> OrderedFloat<f64> = f:$(sign()? digit()+ ("." digit()+)? (['e' | 'E'] sign()? digit()+)?)
-        { OrderedFloat(f.parse::<f64>().unwrap()) }
+    // A leading zero means octal, so a decimal has none: `010` is 8, and
+    // `08`, `-010` and `010N` are errors rather than a guess.
+    rule decimal() = "0" / ['1'..='9'] digit()*
+
+    pub rule raw_bigint() -> BigInt = b:$( sign()? decimal() ) "N" token_end()
+        {? b.parse().or(Err("a big integer")) }
+    pub rule raw_octalinteger() -> i64 = "0" i:$( octaldigit()+ ) token_end()
+        {? i64::from_str_radix(i, 8).or(Err("an integer that fits in 64 bits")) }
+    pub rule raw_hexinteger() -> i64 = "0x" i:$( hex()+ ) token_end()
+        {? i64::from_str_radix(i, 16).or(Err("an integer that fits in 64 bits")) }
+    pub rule raw_basedinteger() -> i64 = b:$( validbase() ) "r" i:$( alphanumeric()+ ) token_end()
+        {?
+            let base = b.parse().or(Err("a base from 2 to 36"))?;
+            i64::from_str_radix(i, base).or(Err("digits of the given base that fit in 64 bits"))
+        }
+    pub rule raw_integer() -> i64 = i:$( sign()? decimal() ) token_end()
+        {? i.parse().or(Err("an integer that fits in 64 bits")) }
+    pub rule raw_float() -> OrderedFloat<f64> = f:$(sign()? digit()+ ("." digit()+)? (['e' | 'E'] sign()? digit()+)?) token_end()
+        {? f.parse().map(OrderedFloat).or(Err("a floating-point number")) }
 
     pub rule bigint() -> SpannedValue = v:raw_bigint() { SpannedValue::BigInteger(v) }
     pub rule octalinteger() -> SpannedValue = v:raw_octalinteger() { SpannedValue::Integer(v) }
@@ -119,7 +130,11 @@ peg::parser!(grammar grammar() for str {
     pub rule integer() -> SpannedValue = v:raw_integer() { SpannedValue::Integer(v) }
     pub rule float() -> SpannedValue = v:raw_float() { SpannedValue::Float(v) }
 
-    rule number() -> SpannedValue = ( bigint() / basedinteger() / hexinteger() / octalinteger() / integer() / float() )
+    // `float()` alone also accepts `42`; here an integer that is out of range
+    // must be an error, not a rounded double.
+    rule number() -> SpannedValue
+        = bigint() / basedinteger() / hexinteger() / octalinteger() / integer()
+        / &(sign()? digit()+ ['.' | 'e' | 'E']) v:float() { v }
 
     // TODO: standalone characters: \<char>, \newline, \return, \space and \tab.
     // rule string_standalone_chars() ->
@@ -168,37 +183,29 @@ peg::parser!(grammar grammar() for str {
         }
 
     rule inst_micros() -> DateTime<Utc> =
-        "#instmicros" whitespace()+ d:$( digit()+ ) {
-            let micros = d.parse::<i64>().unwrap();
-            let seconds: i64 = micros / 1_000_000;
-            let nanos: u32 = ((micros % 1_000_000).unsigned_abs() as u32) * 1000;
-            Utc.timestamp_opt(seconds, nanos).unwrap()
-        }
+        "#instmicros" whitespace()+ d:$( sign()? digit()+ ) token_end()
+        {? d.parse().ok().and_then(DateTime::from_timestamp_micros).ok_or("microseconds in the supported range") }
 
     rule inst_millis() -> DateTime<Utc> =
-        "#instmillis" whitespace()+ d:$( digit()+ ) {
-            let millis = d.parse::<i64>().unwrap();
-            let seconds: i64 = millis / 1000;
-            let nanos: u32 = ((millis % 1000).unsigned_abs() as u32) * 1_000_000;
-            Utc.timestamp_opt(seconds, nanos).unwrap()
-        }
+        "#instmillis" whitespace()+ d:$( sign()? digit()+ ) token_end()
+        {? d.parse().ok().and_then(DateTime::from_timestamp_millis).ok_or("milliseconds in the supported range") }
 
     rule inst() -> SpannedValue = t:(inst_millis() / inst_micros() / inst_string())
         { SpannedValue::Instant(t) }
 
     rule uuid_string() -> Uuid =
-        "\"" u:$( ['a'..='f' | '0'..='9']*<8> "-" ['a'..='f' | '0'..='9']*<4> "-" ['a'..='f' | '0'..='9']*<4> "-" ['a'..='f' | '0'..='9']*<4> "-" ['a'..='f' | '0'..='9']*<12> ) "\"" {
-            Uuid::parse_str(u).expect("this is a valid UUID string")
-        }
+        "\"" u:$( ['a'..='f' | '0'..='9']*<8> "-" ['a'..='f' | '0'..='9']*<4> "-" ['a'..='f' | '0'..='9']*<4> "-" ['a'..='f' | '0'..='9']*<4> "-" ['a'..='f' | '0'..='9']*<12> ) "\""
+        {? Uuid::parse_str(u).or(Err("a UUID")) }
 
     pub rule uuid() -> SpannedValue = "#uuid" whitespace()+ u:uuid_string()
         { SpannedValue::Uuid(u) }
 
+    // The quoted form exists because an empty value has no digits to write.
+    rule byte_digits() -> &'input str
+        = u:$( hex()+ ) token_end() { u }
+        / "\"" u:$( hex()* ) "\"" { u }
     rule byte_buffer() -> Bytes =
-        u:$( hex()+ ) {
-            let b = decode(u).expect("this is a valid hex byte string");
-            Bytes::copy_from_slice(&b)
-        }
+        u:byte_digits() {? decode(u).map(Bytes::from).or(Err("an even number of hex digits")) }
     pub rule bytes() -> SpannedValue = "#bytes" whitespace()+ u:byte_buffer()
         { SpannedValue::Bytes(u) }
 
@@ -212,25 +219,29 @@ peg::parser!(grammar grammar() for str {
     rule symbol_char_subsequent() = ['+' | 'a'..='z' | 'A'..='Z' | '0'..='9' | '*' | '!' | '_' | '?' | '$' | '%' | '&' | '=' | '<' | '>' | '-']
 
     rule symbol_namespace() = symbol_char_initial() symbol_char_subsequent()* (namespace_divider() symbol_char_subsequent()+)*
-    rule symbol_name() = ( symbol_char_initial()+ symbol_char_subsequent()* )
+    // A dot belongs to the name (`a.b`) but can't end it: `?x...` is an error.
+    rule symbol_tail() = (symbol_char_subsequent() / "." &symbol_char_subsequent())*
+    rule symbol_name() = symbol_char_initial() symbol_tail()
     // EDN: `+`, `-` and `/` are symbols, and so is `+x`/`-x` when the second
     // character isn't a digit (`-5` stays an integer: value() tries number()
     // first). Without this, `(+ ?a 1)` was a parse error.
-    rule sign_symbol_name() = ['+' | '-'] !['0'..='9'] symbol_char_subsequent()*
+    rule sign_symbol_name() = ['+' | '-'] !['0'..='9'] symbol_tail()
     rule plain_symbol_name() = symbol_name() / "..." / "." / sign_symbol_name() / "/"
 
     rule keyword_prefix() = ":"
 
+    // A symbol can't start with a digit, or a malformed number would be one.
     pub rule symbol() -> SpannedValue =
+        !digit()
         ns:( sns:$(symbol_namespace()) namespace_separator() { sns })?
-        n:$(plain_symbol_name())
+        n:$(plain_symbol_name()) token_end()
         { SpannedValue::from_symbol(ns, n) }
         / expected!("symbol")
 
     pub rule keyword() -> SpannedValue =
         keyword_prefix()
         ns:( sns:$(symbol_namespace()) namespace_separator() { sns })?
-        n:$(symbol_name())
+        n:$(symbol_name()) token_end()
         { SpannedValue::from_keyword(ns, n) }
         / expected!("keyword")
 
@@ -274,21 +285,21 @@ peg::parser!(grammar grammar() for str {
     // Transaction entity parser starts here.
 
     pub rule op() -> OpType
-        = ":db/add"     { OpType::Add }
-        / ":db/retract" { OpType::Retract }
+        = ":db/add" token_end()     { OpType::Add }
+        / ":db/retract" token_end() { OpType::Retract }
 
     // Recognize a built-in transaction-function keyword. Both the Datomic
     // `:db.fn/*` spelling and the shorthand `:db/*` spelling are accepted.
     rule builtin_tx_fn() -> BuiltinTxFn
-        = ":db.fn/cas"          { BuiltinTxFn::Cas }
-        / ":db/cas"             { BuiltinTxFn::Cas }
-        / ":db.fn/retractEntity" { BuiltinTxFn::RetractEntity }
-        / ":db/retractEntity"    { BuiltinTxFn::RetractEntity }
+        = ":db.fn/cas" token_end() { BuiltinTxFn::Cas }
+        / ":db/cas" token_end() { BuiltinTxFn::Cas }
+        / ":db.fn/retractEntity" token_end() { BuiltinTxFn::RetractEntity }
+        / ":db/retractEntity" token_end() { BuiltinTxFn::RetractEntity }
 
     rule raw_keyword() -> Keyword =
         keyword_prefix()
         ns:( sns:$(symbol_namespace()) namespace_separator() { sns })?
-        n:$(symbol_name()) {
+        n:$(symbol_name()) token_end() {
             match ns {
                 Some(ns) => Keyword::namespaced(ns, n),
                 None => Keyword::plain(n),
@@ -300,17 +311,17 @@ peg::parser!(grammar grammar() for str {
         = v:raw_keyword() {? if v.is_forward() { Ok(v) } else { Err("expected :forward or :forward/keyword") } }
 
     rule raw_backward_keyword() -> Keyword
-        = v:raw_keyword() {? if v.is_backward() { Ok(v) } else { Err("expected :_backward or :backward/_keyword") } }
+        = v:raw_keyword() {? if v.is_backward() && v.name() != "_" { Ok(v) } else { Err("expected :_backward or :backward/_keyword") } }
 
     rule raw_namespaced_keyword() -> Keyword
-        = keyword_prefix() ns:$(symbol_namespace()) namespace_separator() n:$(symbol_name()) { Keyword::namespaced(ns, n) }
+        = keyword_prefix() ns:$(symbol_namespace()) namespace_separator() n:$(symbol_name()) token_end() { Keyword::namespaced(ns, n) }
         / expected!("namespaced keyword")
 
     rule raw_forward_namespaced_keyword() -> Keyword
         = v:raw_namespaced_keyword() {? if v.is_forward() { Ok(v) } else { Err("expected namespaced :forward/keyword") } }
 
     rule raw_backward_namespaced_keyword() -> Keyword
-        = v:raw_namespaced_keyword() {? if v.is_backward() { Ok(v) } else { Err("expected namespaced :backward/_keyword") } }
+        = v:raw_namespaced_keyword() {? if v.is_backward() && v.name() != "_" { Ok(v) } else { Err("expected namespaced :backward/_keyword") } }
 
     rule entid() -> EntidOrIdent
         = v:( raw_basedinteger() / raw_hexinteger() / raw_octalinteger() / raw_integer() ) { EntidOrIdent::Entid(v) }
@@ -327,7 +338,7 @@ peg::parser!(grammar grammar() for str {
         / expected!("backward entid")
 
     rule lookup_ref() -> LookupRef<ValueAndSpan>
-        = "(" __ "lookup-ref" __ a:(entid()) __ v:(value()) __ ")" { LookupRef { a: AttributePlace::Entid(a), v } }
+        = "(" __ "lookup-ref" token_end() __ a:(entid()) __ v:(value()) __ ")" { LookupRef { a: AttributePlace::Entid(a), v } }
         / expected!("lookup-ref")
 
     // Datomic's `[a v]` lookup ref (#152). Only in entity position: in value position a
@@ -378,7 +389,7 @@ peg::parser!(grammar grammar() for str {
     // `+`, `-` and `/` don't start like other symbols (symbol_char_initial);
     // name them so the arithmetic where-fns [(+ ?a ?b) ?c] etc. parse.
     rule query_function() -> query::QueryFunction
-        = __ n:$(symbol_name() / "+" / "-" / "/") __ {? query::QueryFunction::from_symbol(&PlainSymbol::plain(n)).ok_or("expected query function") }
+        = __ n:$(symbol_name() / "+" / "-" / "/") token_end() __ {? query::QueryFunction::from_symbol(&PlainSymbol::plain(n)).ok_or("expected query function") }
 
     rule fn_arg() -> query::FnArg
         = v:value() {? query::FnArg::from_value(&v).ok_or("expected query function argument") }
@@ -386,12 +397,12 @@ peg::parser!(grammar grammar() for str {
 
     rule find_elem() -> query::Element
         = __ v:variable() __ { query::Element::Variable(v) }
-        / __ "(" __ "the" v:variable() ")" __ { query::Element::Corresponding(v) }
-        / __ "(" __ "pull" var:variable() patterns:pull_pattern() ")" __ { query::Element::Pull(query::Pull { var, patterns }) }
+        / __ "(" __ "the" token_end() v:variable() ")" __ { query::Element::Corresponding(v) }
+        / __ "(" __ "pull" token_end() var:variable() patterns:pull_pattern() ")" __ { query::Element::Pull(query::Pull { var, patterns }) }
         / __ "(" func:query_function() args:fn_arg()* ")" __ { query::Element::Aggregate(query::Aggregate { func, args }) }
 
     rule find_spec() -> query::FindSpec
-        = f:find_elem() "." __ { query::FindSpec::FindScalar(f) }
+        = f:find_elem() "." token_end() __ { query::FindSpec::FindScalar(f) }
         / fs:find_elem()+ { query::FindSpec::FindRel(fs) }
         / __ "[" f:find_elem() __ "..." __ "]" __ { query::FindSpec::FindColl(f) }
         / __ "[" fs:find_elem()+ "]" __ { query::FindSpec::FindTuple(fs) }
@@ -402,8 +413,8 @@ peg::parser!(grammar grammar() for str {
 
     // One pattern item; a map spec `{:a [..] :b [..]}` yields one spec per entry.
     rule pull_attribute() -> Vec<query::PullAttributeSpec>
-        = __ "*" __ { vec![query::PullAttributeSpec::Wildcard] }
-        / a:pull_keyword() alias:(":as" __ alias:raw_forward_keyword() __ { alias })? {
+        = __ "*" token_end() __ { vec![query::PullAttributeSpec::Wildcard] }
+        / a:pull_keyword() alias:(":as" token_end() __ alias:raw_forward_keyword() __ { alias })? {
             vec![query::PullAttributeSpec::Attribute(query::NamedPullAttribute {
                 alias: alias.map(::std::rc::Rc::new),
                 ..a
@@ -453,8 +464,8 @@ peg::parser!(grammar grammar() for str {
         }
 
     rule order() -> query::Order
-        = __ "(" __ "asc" v:variable() ")" __ { query::Order(query::Direction::Ascending, v) }
-        / __ "(" __ "desc" v:variable() ")" __ { query::Order(query::Direction::Descending, v) }
+        = __ "(" __ "asc" token_end() v:variable() ")" __ { query::Order(query::Direction::Ascending, v) }
+        / __ "(" __ "desc" token_end() v:variable() ")" __ { query::Order(query::Direction::Descending, v) }
         / v:variable() { query::Order(query::Direction::Ascending, v) }
 
 
@@ -517,34 +528,34 @@ peg::parser!(grammar grammar() for str {
         = clause:where_clause() { query::OrWhereClause::Clause(clause) }
 
     rule or_and_clause() -> query::OrWhereClause
-        = __ "(" __ "and" clauses:where_clause()+ ")" __ { query::OrWhereClause::And(clauses) }
+        = __ "(" __ "and" token_end() clauses:where_clause()+ ")" __ { query::OrWhereClause::And(clauses) }
 
     rule or_where_clause() -> query::OrWhereClause
         = or_pattern_clause()
         / or_and_clause()
 
     rule or_clause() -> query::WhereClause
-        = __ "(" __ "or" clauses:or_where_clause()+ ")" __ {
+        = __ "(" __ "or" token_end() clauses:or_where_clause()+ ")" __ {
              query::WhereClause::OrJoin(query::OrJoin::new(query::UnifyVars::Implicit, clauses))
         }
 
     rule or_join_clause() -> query::WhereClause
-        = __ "(" __ "or-join" __ "[" vars:rule_vars() "]" clauses:or_where_clause()+ ")" __ {
+        = __ "(" __ "or-join" token_end() __ "[" vars:rule_vars() "]" clauses:or_where_clause()+ ")" __ {
              query::WhereClause::OrJoin(query::OrJoin::new(query::UnifyVars::Explicit(vars), clauses))
         }
 
     rule not_clause() -> query::WhereClause
-        = __ "(" __ "not" clauses:where_clause()+ ")" __ {
+        = __ "(" __ "not" token_end() clauses:where_clause()+ ")" __ {
              query::WhereClause::NotJoin(query::NotJoin::new(query::UnifyVars::Implicit, clauses))
         }
 
     rule not_join_clause() -> query::WhereClause
-        = __ "(" __ "not-join" __ "[" vars:rule_vars() "]" clauses:where_clause()+ ")" __ {
+        = __ "(" __ "not-join" token_end() __ "[" vars:rule_vars() "]" clauses:where_clause()+ ")" __ {
              query::WhereClause::NotJoin(query::NotJoin::new(query::UnifyVars::Explicit(vars), clauses))
         }
 
     rule type_annotation() -> query::WhereClause
-        = __ "[" __ "(" __ "type" var:variable() __ ty:raw_keyword() __ ")" __ "]" __ {
+        = __ "[" __ "(" __ "type" token_end() var:variable() __ ty:raw_keyword() __ ")" __ "]" __ {
             query::WhereClause::TypeAnnotation(
                 query::TypeAnnotation {
                     value_type: ty,
@@ -587,7 +598,7 @@ peg::parser!(grammar grammar() for str {
     // pg_mentat. Only matches names that are NOT reserved clause keywords
     // (those are handled by their own rules above).
     rule rule_invocation() -> query::WhereClause
-        = __ "(" __ n:$(symbol_name()) args:fn_arg()+ ")" __ {?
+        = __ "(" __ n:$(symbol_name()) token_end() args:fn_arg()+ ")" __ {?
             let name = n.to_string();
             if name == "or" || name == "not" || name == "and"
                 || name == "or-join" || name == "not-join"
@@ -604,7 +615,7 @@ peg::parser!(grammar grammar() for str {
 
     // A rule head: (rule-name ?arg1 ?arg2)
     rule rule_head() -> query::RuleInvocation
-        = __ "(" __ n:$(symbol_name()) args:fn_arg()+ ")" __ {
+        = __ "(" __ n:$(symbol_name()) token_end() args:fn_arg()+ ")" __ {
             query::RuleInvocation {
                 name: PlainSymbol::plain(n),
                 args,
@@ -635,16 +646,16 @@ peg::parser!(grammar grammar() for str {
         }
 
     rule query_part() -> Vec<query::QueryPart>
-        = __ ":find" fs:find_spec() { vec![query::QueryPart::FindSpec(fs)] }
-        / __ ":in" parts:in_clause() { parts }
-        / __ ":limit" l:limit() { vec![query::QueryPart::Limit(l)] }
-        / __ ":offset" o:offset() { vec![query::QueryPart::Offset(o)] }
-        / __ ":order" os:order()+ { vec![query::QueryPart::Order(os)] }
-        / __ ":where" ws:where_clause()+ { vec![query::QueryPart::WhereClauses(ws)] }
-        / __ ":rules" rules:rule_definitions() { vec![query::QueryPart::Rules(rules)] }
-        / __ ":with" rules:rule_definitions() { vec![query::QueryPart::Rules(rules)] }
-        / __ ":with" with_vars:variable()+ { vec![query::QueryPart::WithVars(with_vars)] }
-        / __ ":distinct" { vec![query::QueryPart::Distinct] }
+        = __ ":find" token_end() fs:find_spec() { vec![query::QueryPart::FindSpec(fs)] }
+        / __ ":in" token_end() parts:in_clause() { parts }
+        / __ ":limit" token_end() l:limit() { vec![query::QueryPart::Limit(l)] }
+        / __ ":offset" token_end() o:offset() { vec![query::QueryPart::Offset(o)] }
+        / __ ":order" token_end() os:order()+ { vec![query::QueryPart::Order(os)] }
+        / __ ":where" token_end() ws:where_clause()+ { vec![query::QueryPart::WhereClauses(ws)] }
+        / __ ":rules" token_end() rules:rule_definitions() { vec![query::QueryPart::Rules(rules)] }
+        / __ ":with" token_end() rules:rule_definitions() { vec![query::QueryPart::Rules(rules)] }
+        / __ ":with" token_end() with_vars:variable()+ { vec![query::QueryPart::WithVars(with_vars)] }
+        / __ ":distinct" token_end() { vec![query::QueryPart::Distinct] }
 
     // `:in` accepts source vars (`$`, `$named`) and binding forms, in any mix.
     // Sources go to InSources, everything else to InBindings; the scalar
@@ -682,7 +693,7 @@ peg::parser!(grammar grammar() for str {
 
     rule variable_or_placeholder() -> query::VariableOrPlaceholder
         = v:variable() { query::VariableOrPlaceholder::Variable(v) }
-        / __ "_" __ { query::VariableOrPlaceholder::Placeholder }
+        / __ "_" token_end() __ { query::VariableOrPlaceholder::Placeholder }
 
     rule binding() -> query::Binding
         = __ "[" __ "[" vs:variable_or_placeholder()+ "]" __ "]" __ { query::Binding::BindRel(vs) }

@@ -119,3 +119,84 @@ fn sign_and_slash_symbols_follow_the_edn_spec() {
         )
     );
 }
+
+/// Out-of-range and malformed literals are parse errors at the literal, from
+/// every rule that reads one. They used to panic.
+#[test]
+fn bad_literals_are_errors_with_a_position() {
+    for bad in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "0xFFFFFFFFFFFFFFFFFF",
+        "0777777777777777777777777",
+        "36rZZZZZZZZZZZZZZZZZZ",
+        "2r102",
+        "#bytes abc",
+        "#instmillis 9223372036854775807",
+        "#instmillis 99999999999999999999",
+        "#instmicros 9223372036854775807",
+    ] {
+        let e = parse::value(&format!("[:a\n {bad}]")).expect_err(bad);
+        assert_eq!(e.location.line, 2, "{bad}: {e}");
+        parse::entities(&format!("[[:db/add 1 :a/b {bad}]]")).expect_err(bad);
+        parse::entities(&format!("[[:db/add {bad} :a/b 1]]")).expect_err(bad);
+        parse::parse_query(&format!("[:find ?e :where [?e :a/b {bad}]]")).expect_err(bad);
+        parse::parse_query(&format!("[:find ?e :where [?e :a/b] :limit {bad}]")).expect_err(bad);
+    }
+    parse::pull_pattern("[:a/_]").expect_err("reverse of an empty name");
+    parse::entities("[[:db/add 1 :a/_ 2]]").expect_err("reverse of an empty name");
+    // As a plain value it's a keyword like any other.
+    let edn::Value::Keyword(k) = parse::value(":a/_").unwrap().without_spans() else {
+        panic!("expected a keyword");
+    };
+    assert_eq!(k.to_reversed().to_string(), ":a/__");
+}
+
+/// A number, name, `nil` or boolean runs to the next delimiter: it's one
+/// correct token or an error, never two values.
+#[test]
+fn tokens_end_at_a_delimiter() {
+    for bad in [
+        "018",
+        "08",
+        "-010",
+        "010N",
+        "1_000",
+        "1.5M",
+        "1/2",
+        "0x1g",
+        "2r2",
+        "1foo",
+        "1.",
+        "1..2",
+        "a.",
+        "?x...",
+        ":a.",
+        "nil#",
+        "#f NaNx",
+        "#bytes 01zz",
+        "#instmillis 1x",
+    ] {
+        let e = parse::value(&format!("[{bad}]"));
+        assert!(e.is_err(), "{bad} parsed as {:?}", e.unwrap());
+    }
+    for one in [
+        "nil?", "true?", "falsey", "a.b", "?a.b", "a.b/c.d", ":a.b", ":a.b/c.d", "-a.b",
+    ] {
+        let edn::Value::Vector(v) = parse::value(&format!("[{one}]")).unwrap().without_spans()
+        else {
+            panic!("expected a vector");
+        };
+        assert_eq!(v.len(), 1, "{one}");
+        assert_eq!(v[0].to_string(), one);
+    }
+    for (text, n) in [
+        ("[1,2]", 2),
+        ("[1\"a\"]", 2),
+        ("[nil;x\n]", 1),
+        ("[1[2]a(b)]", 4),
+    ] {
+        let v = parse::value(text).unwrap().without_spans();
+        assert_eq!(v.into_vector().unwrap().len(), n, "{text}");
+    }
+}
