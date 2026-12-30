@@ -38,6 +38,8 @@
 //!   `mentat.repair_moved_idents` takes it exclusive (computing the same key
 //!   in plpgsql), so a writer waits before it resolves an ident the repair
 //!   is pointing elsewhere, and then reloads the cache the repair made stale.
+//!   `mentat_excise` takes it exclusive too: a writer still open when it reads
+//!   could commit data on an excised entity after it.
 //! * [`NS_ATTR`] shared, for every attribute it writes; exclusive, for an
 //!   attribute it alters from many to one or makes `:db/unique` (so that
 //!   alteration's check of the existing data runs with no writer of the
@@ -97,7 +99,8 @@
 use pgrx::pg_sys;
 use std::cell::Cell;
 
-/// Namespace of the per-store key: writers shared, repair_moved_idents exclusive.
+/// Namespace of the per-store key: writers shared; mentat_excise and
+/// repair_moved_idents exclusive.
 pub const NS_STORE: u32 = u32::from_be_bytes(*b"Mnt0");
 /// Namespace of the per-(store_id, a) key: one attribute and its schema.
 pub const NS_ATTR: u32 = u32::from_be_bytes(*b"Mnt1");
@@ -165,6 +168,13 @@ pub fn store_key(store_id: i64) -> (u32, u32) {
 pub fn lock_store(store_id: i64) {
     let (ns, h) = store_key(store_id);
     acquire(ns, h, false);
+}
+
+/// Take the store's key exclusive, until the transaction ends: waits for every
+/// writer of the store in flight, and holds off new ones.
+pub fn lock_store_exclusive(store_id: i64) {
+    let (ns, h) = store_key(store_id);
+    acquire(ns, h, true);
 }
 
 /// The key of one attribute's schema.

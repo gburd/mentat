@@ -354,6 +354,14 @@ SELECT mentat_excise(ARRAY[1000042, 1000043]::BIGINT[]);
 SELECT mentat_excise(ARRAY[1000042]::BIGINT[], 'acme', 'GDPR request 17');
 ```
 
+Excision waits for the store's open transactions to end, and writes to the
+store wait until the excising transaction ends, so nothing an open transaction
+wrote on the entities survives a reported success (since 1.23.0). A write that
+was waiting then runs as if it had started after the excision: a lookup ref to
+an excised entity no longer resolves, but a write that names the entity by its
+entid creates new data on it. It must run under READ COMMITTED and fails with
+`:db.error/excision-isolation` otherwise. Reads don't wait.
+
 Excision deletes the entities' datoms from the log and from the current-state
 projection, their text from the store's fulltext table, their rows in the
 default store's vector and geometry tables, and an excised enum entity's

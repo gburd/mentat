@@ -15,6 +15,8 @@ use crate::functions::store_management::get_schema_for_store;
 /// - Schema entities (partition db.part/db, entid < 10000) cannot be excised
 /// - Entities referenced by other entities (via ref attributes) are rejected
 ///   unless those references are also being excised in the same call
+/// - It waits for the store's open transactions, and new ones wait for it, so
+///   nothing they write on the entities outlives it. READ COMMITTED only.
 ///
 /// Returns a JSON summary of the operation.
 #[pg_extern]
@@ -47,9 +49,22 @@ fn excise_internal(
     let schema_name = crate::functions::store_management::quote_ident(&get_schema_for_store(store));
     let schema_prefix = format!("{}.", schema_name);
     let store_id = crate::functions::transact::get_store_id_from_schema(&schema_name)?;
-    // Before the generation row below, as edn_t and repair_moved_idents order
-    // them, so an excise can't deadlock with a queued repair.
-    crate::functions::write_locks::lock_store(store_id);
+    // A snapshot older than the wait below would miss what the writers it waits
+    // for wrote, and leave it in the store.
+    let isolation = Spi::get_one::<String>("SELECT current_setting('transaction_isolation')")?
+        .unwrap_or_default();
+    if isolation != "read committed" {
+        return Err(format!(
+            ":db.error/excision-isolation mentat_excise must run under READ COMMITTED, not {}",
+            isolation.to_uppercase()
+        )
+        .into());
+    }
+    // Wait for every open writer of the store and hold off new ones: what one of
+    // them wrote on an excised entity must be deleted too. Before the generation
+    // row below, as edn_t and repair_moved_idents order them, so an excise can't
+    // deadlock with a queued repair.
+    crate::functions::write_locks::lock_store_exclusive(store_id);
 
     // Check each entity: reject schema entities and verify partition allows excision
     for &eid in entity_ids {

@@ -107,15 +107,17 @@ mod tests {
         /// A: BEGIN; t(a) -- B: t(b) in the background -- wait for B to block
         /// or finish -- A: COMMIT. Returns (B waited on a lock, B's error or "").
         fn race(&self, a: &str, b: &str) -> (bool, String) {
+            let t = |edn: &str| format!("t('{}', '{edn}')", self.store);
+            self.race_sql(&t(a), &t(b))
+        }
+
+        /// `race`, with any two function calls.
+        fn race_sql(&self, a: &str, b: &str) -> (bool, String) {
             on("cw_a", "BEGIN");
-            on(
-                "cw_a",
-                &format!("DO $d$ BEGIN PERFORM t('{}', '{a}'); END $d$", self.store),
-            );
+            on("cw_a", &format!("DO $d$ BEGIN PERFORM {a}; END $d$"));
             let pid_b = get("cw_b", "pg_backend_pid()");
             Spi::run(&format!(
-                "SELECT dblink_send_query('cw_b', $q$SELECT t('{}', '{b}')::text$q$)",
-                self.store
+                "SELECT dblink_send_query('cw_b', $q$SELECT ({b})::text$q$)"
             ))
             .expect("send");
             let mut waited = false;
@@ -720,6 +722,64 @@ mod tests {
         assert_eq!(b, "", "B's write after the excise commits (no deadlock)");
         assert_eq!(rep, "", "the repair finishes (no deadlock)");
         assert_eq!(left, "0");
+    }
+
+    /// Excision and an open writer of the same entity, in both orders. The
+    /// excision waits for the writer and deletes what it wrote; a writer that
+    /// comes second waits for the excision, and then its lookup ref names no
+    /// entity. Nothing of the entity is left either way.
+    #[pg_test]
+    fn excision_leaves_nothing_of_an_open_writer() {
+        let Some(r) = Race::new("cw_excise") else {
+            return;
+        };
+        r.t(
+            "cw_a",
+            "[{:db/ident :x/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+               :db/unique :db.unique/identity} \
+              {:db/ident :x/tag :db/valueType :db.type/string :db/cardinality :db.cardinality/many}]",
+        );
+        let st = r.store.clone();
+        on(
+            "cw_a",
+            &format!("UPDATE mentat_{st}.partitions SET allow_excision = true"),
+        );
+        let mut seen = Vec::new();
+        for writer_first in [true, false] {
+            let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :x/id \"gone\"}]"), "e");
+            let write = format!("t('{st}', '[{{:db/id [:x/id \"gone\"] :x/tag [\"secret\"]}}]')");
+            let excise = format!("mentat_excise(ARRAY[{e}]::bigint[], '{st}')");
+            let (waited, err) = if writer_first {
+                r.race_sql(&write, &excise)
+            } else {
+                r.race_sql(&excise, &write)
+            };
+            let left = get(
+                "cw_a",
+                &format!(
+                    "SELECT (SELECT count(*) FROM mentat_{st}.datoms WHERE e = {e}) \
+                          + (SELECT count(*) FROM mentat_{st}.current_datoms WHERE e = {e})"
+                ),
+            );
+            seen.push((waited, err, left));
+        }
+        on(
+            "cw_a",
+            &format!("DELETE FROM mentat.excision_log WHERE store_name = '{st}'"),
+        );
+        // A snapshot from before the wait would miss the writer's rows.
+        on("cw_a", "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        let snapshot = text(&format!(
+            "SELECT pg_temp.capture($q$SELECT * FROM dblink('cw_a', \
+               'SELECT mentat_excise(ARRAY[2000000]::bigint[], ''{st}'')') AS t(r text)$q$)"
+        ));
+        on("cw_a", "ROLLBACK");
+        r.finish();
+        assert_eq!(seen[0], (true, String::new(), "0".into()), "writer first");
+        assert!(seen[1].0, "the writer waited for the excision");
+        assert!(seen[1].1.contains("lookup-ref-not-found"), "{}", seen[1].1);
+        assert_eq!(seen[1].2, "0", "excision first");
+        assert!(snapshot.contains("excision-isolation"), "{snapshot}");
     }
 
     /// The store key the repair computes in plpgsql is the transactor's: an
