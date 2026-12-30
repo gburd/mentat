@@ -8,8 +8,6 @@
 // CONDITIONS OF ANY KIND, either express or implied. See the License for the
 // specific language governing permissions and limitations under the License.
 
-use chrono::SecondsFormat;
-
 use itertools::Itertools;
 use pretty;
 
@@ -26,7 +24,7 @@ use crate::types::Value;
 /// began an escape the parser then rejected, so printing a value containing
 /// either produced EDN that `parse::value` refused. Newlines and tabs are legal
 /// raw inside a literal, so they are left alone rather than escaped.
-fn escape_text(s: &str) -> String {
+pub(crate) fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {
@@ -117,18 +115,6 @@ impl Value {
                     .append(pp.text("}"))
                     .group()
             }
-            Value::NamespacedSymbol(ref v) => pp.text(v.namespace()).append("/").append(v.name()),
-            Value::PlainSymbol(ref v) => pp.text(v.to_string()),
-            Value::Keyword(ref v) => pp.text(v.to_string()),
-            Value::Text(ref v) => pp.text(escape_text(v)),
-            Value::Uuid(ref u) => pp
-                .text("#uuid \"")
-                .append(u.hyphenated().to_string())
-                .append("\""),
-            Value::Instant(ref v) => pp
-                .text("#inst \"")
-                .append(v.to_rfc3339_opts(SecondsFormat::AutoSi, true))
-                .append("\""),
             _ => pp.text(self.to_string()),
         }
     }

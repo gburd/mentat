@@ -188,6 +188,19 @@ pub enum NonIntegerConstant {
     Uuid(Uuid),
 }
 
+impl From<&NonIntegerConstant> for crate::Value {
+    fn from(c: &NonIntegerConstant) -> crate::Value {
+        match c {
+            NonIntegerConstant::Boolean(x) => crate::Value::Boolean(*x),
+            NonIntegerConstant::BigInteger(x) => crate::Value::BigInteger(x.clone()),
+            NonIntegerConstant::Float(x) => crate::Value::Float(*x),
+            NonIntegerConstant::Text(x) => crate::Value::Text(x.as_ref().clone()),
+            NonIntegerConstant::Instant(x) => crate::Value::Instant(*x),
+            NonIntegerConstant::Uuid(x) => crate::Value::Uuid(*x),
+        }
+    }
+}
+
 impl<'a> From<&'a str> for NonIntegerConstant {
     fn from(val: &'a str) -> NonIntegerConstant {
         NonIntegerConstant::Text(ValueRc::new(val.to_string()))
@@ -243,17 +256,18 @@ impl std::fmt::Display for FnArg {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             FnArg::Variable(ref var) => write!(f, "{}", var),
-            FnArg::SrcVar(ref var) => {
-                if var == &SrcVar::DefaultSrc {
-                    write!(f, "$")
-                } else {
-                    write!(f, "{:?}", var)
-                }
-            }
+            FnArg::SrcVar(SrcVar::DefaultSrc) => write!(f, "$"),
+            FnArg::SrcVar(SrcVar::NamedSrc(ref name)) => write!(f, "${}", name),
             FnArg::EntidOrInteger(entid) => write!(f, "{}", entid),
             FnArg::IdentOrKeyword(ref kw) => write!(f, "{}", kw),
-            FnArg::Constant(ref constant) => write!(f, "{:?}", constant),
-            FnArg::Vector(ref vec) => write!(f, "{:?}", vec),
+            FnArg::Constant(ref constant) => write!(f, "{}", crate::Value::from(constant)),
+            FnArg::Vector(ref vec) => {
+                write!(f, "[")?;
+                for arg in vec {
+                    write!(f, " {}", arg)?;
+                }
+                write!(f, " ]")
+            }
         }
     }
 }
@@ -598,11 +612,13 @@ impl std::fmt::Display for Element {
                 }
                 write!(f, "])")
             }
-            Element::Aggregate(ref agg) => match agg.args.len() {
-                0 => write!(f, "({})", agg.func),
-                1 => write!(f, "({} {})", agg.func, agg.args[0]),
-                _ => write!(f, "({} {:?})", agg.func, agg.args),
-            },
+            Element::Aggregate(ref agg) => {
+                write!(f, "({}", agg.func)?;
+                for arg in &agg.args {
+                    write!(f, " {}", arg)?;
+                }
+                write!(f, ")")
+            }
             Element::Corresponding(ref var) => write!(f, "(the {})", var),
         }
     }

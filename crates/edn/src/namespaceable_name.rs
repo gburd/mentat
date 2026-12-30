@@ -118,10 +118,9 @@ impl NamespaceableName {
     pub fn to_reversed(&self) -> NamespaceableName {
         let name = self.name();
 
-        if let Some(stripped) = name.strip_prefix('_') {
-            Self::new(self.namespace(), stripped)
-        } else {
-            Self::new(self.namespace(), format!("_{name}"))
+        match name.strip_prefix('_') {
+            Some(stripped) if !stripped.is_empty() => Self::new(self.namespace(), stripped),
+            _ => Self::new(self.namespace(), format!("_{name}")),
         }
     }
 

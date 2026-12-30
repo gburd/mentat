@@ -15,12 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, LinkedList};
 use std::f64;
 use std::fmt::{Display, Formatter};
 
-use chrono::{
-    DateTime,
-    SecondsFormat,
-    TimeZone, // For Utc::timestamp. The compiler incorrectly complains that this is unused.
-    Utc,
-};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use num::BigInt;
 use ordered_float::OrderedFloat;
 use uuid::Uuid;
@@ -526,22 +521,25 @@ macro_rules! def_common_value_ord {
     };
 }
 
-/// Converts a Value or SpannedValue to string, given a formatter.
-// TODO: Make sure float syntax is correct, handle NaN and escaping.
-// See https://github.com/mozilla/mentat/issues/232
+/// Converts a Value or SpannedValue to string, given a formatter. The text
+/// parses back to an equal value: callers send it to other parsers and store
+/// it, so a value must never print as something else.
 macro_rules! def_common_value_display {
     ( $t:tt, $value:expr, $f:expr ) => {
         match *$value {
             $t::Nil => write!($f, "nil"),
             $t::Boolean(v) => write!($f, "{}", v),
             $t::Integer(v) => write!($f, "{}", v),
+            // `#inst` has room for four year digits.
+            $t::Instant(v) if !(0..=9999).contains(&v.year()) => {
+                write!($f, "#instmicros {}", v.timestamp_micros())
+            }
             $t::Instant(v) => write!(
                 $f,
                 "#inst \"{}\"",
                 v.to_rfc3339_opts(SecondsFormat::AutoSi, true)
             ),
             $t::BigInteger(ref v) => write!($f, "{}N", v),
-            // TODO: make sure float syntax is correct.
             $t::Float(ref v) => {
                 if *v == OrderedFloat(f64::INFINITY) {
                     write!($f, "#f +Infinity")
@@ -550,11 +548,12 @@ macro_rules! def_common_value_display {
                 } else if *v == OrderedFloat(f64::NAN) {
                     write!($f, "#f NaN")
                 } else {
-                    write!($f, "{}", v)
+                    // Debug keeps the `.0` or the exponent, so it reads back
+                    // as a float and stays short for 1e300.
+                    write!($f, "{:?}", v.into_inner())
                 }
             }
-            // TODO: EDN escaping.
-            $t::Text(ref v) => write!($f, "\"{}\"", v),
+            $t::Text(ref v) => $f.write_str(&crate::pretty_print::escape_text(v)),
             $t::Uuid(ref u) => write!($f, "#uuid \"{}\"", u.hyphenated().to_string()),
             $t::PlainSymbol(ref v) => v.fmt($f),
             $t::NamespacedSymbol(ref v) => v.fmt($f),
@@ -587,10 +586,8 @@ macro_rules! def_common_value_display {
                 }
                 write!($f, " }}")
             }
-            $t::Bytes(ref v) => {
-                let s = encode(v);
-                write!($f, "#bytes {}", s)
-            }
+            $t::Bytes(ref v) if v.is_empty() => write!($f, "#bytes \"\""),
+            $t::Bytes(ref v) => write!($f, "#bytes {}", encode(v)),
         }
     };
 }
@@ -654,11 +651,7 @@ pub trait FromMicros {
 
 impl FromMicros for DateTime<Utc> {
     fn from_micros(ts: i64) -> Self {
-        Utc.timestamp_opt(
-            ts / 1_000_000,
-            ((ts % 1_000_000).unsigned_abs() as u32) * 1_000,
-        )
-        .unwrap()
+        DateTime::from_timestamp_micros(ts).expect("microseconds within DateTime's range")
     }
 }
 
@@ -680,8 +673,7 @@ pub trait FromMillis {
 
 impl FromMillis for DateTime<Utc> {
     fn from_millis(ts: i64) -> Self {
-        Utc.timestamp_opt(ts / 1_000, ((ts % 1_000).unsigned_abs() as u32) * 1_000)
-            .unwrap()
+        DateTime::from_timestamp_millis(ts).expect("milliseconds within DateTime's range")
     }
 }
 
@@ -718,9 +710,16 @@ mod test {
 
     #[test]
     fn test_micros_roundtrip() {
-        let ts_micros: i64 = 1493399581314000;
-        let dt = DateTime::<Utc>::from_micros(ts_micros);
-        assert_eq!(dt.to_micros(), ts_micros);
+        // -1 is one microsecond before 1970: rounding toward zero read it as
+        // one microsecond after.
+        for ts in [1493399581314000, -1, -1_500_000, -1_000_000, 0] {
+            assert_eq!(DateTime::<Utc>::from_micros(ts).to_micros(), ts);
+            assert_eq!(DateTime::<Utc>::from_millis(ts).to_millis(), ts);
+        }
+        assert_eq!(
+            DateTime::<Utc>::from_micros(-1).to_rfc3339(),
+            "1969-12-31T23:59:59.999999+00:00"
+        );
     }
 
     #[test]
