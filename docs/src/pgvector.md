@@ -27,7 +27,7 @@ tracked in `docs/INTEGRATIONS.md`.
 
 Each `attach_vector_attribute(:attr, dim)` call creates:
 
-```sql
+```text
 CREATE TABLE mentat.attr_<entid>_vector(
     e BIGINT PRIMARY KEY,
     v vector(<dim>) NOT NULL

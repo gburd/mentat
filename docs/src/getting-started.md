@@ -68,12 +68,11 @@ docker compose -f docker/docker-compose.yml up -d
 If you use Nix, the provided flake handles all dependencies:
 
 ```bash
-git clone https://github.com/gburd/pg_mentat.git
-cd pg_mentat
+git clone https://codeberg.org/gregburd/mentat.git
+cd mentat
 nix develop
 
-# Everything is pre-configured — just build
-cd pg_mentat
+cd crates/pg/pg_mentat
 cargo pgrx install --release --no-default-features --features pg16
 ```
 
@@ -146,20 +145,23 @@ SELECT mentat.q('
           [(> ?age 25)]]
 ');
 
--- Find friends-of-friends (with input binding)
+-- Find a person's friends (with input binding)
 SELECT mentat.q('
   [:find ?friend-name
-   :in $ ?name
+   :in ?name
    :where [?e :person/name ?name]
           [?e :person/friends ?f]
           [?f :person/name ?friend-name]]
-', '["Alice"]');
+', '{"inputs": ["Bob"]}');
 ```
 
 ### 5. Pull Entity Data
 
 ```sql
--- Pull all attributes for entity 10001
+-- The entity whose :person/name is "Bob"
+SELECT mentat.q('[:find ?e . :where [?e :person/name "Bob"]]');
+
+-- Pull all its attributes (use the id the query returned)
 SELECT mentat.pull('[*]', 10001);
 
 -- Pull specific attributes with nested navigation
@@ -172,14 +174,16 @@ SELECT mentat.pull(
 ### 6. Time Travel
 
 ```sql
--- Query the database as it was at transaction 1000
-SELECT mentat.q('[:find ?name :where [?e :person/name ?name]]', '[]', 1000, NULL);
+-- Every transaction has an id; the report of mentat.t shows it as basis-t.
+-- Query the database as it was at one of them:
+SELECT mentat.q('[:find ?name :where [?e :person/name ?name]]', '{"asOf": 1000000000001}');
 
 -- View transaction log
-SELECT mentat.log('default', 1000, 1010);
+SELECT log('default', 1000000000001, 1000000000010);
 
--- What changed between two transactions?
-SELECT mentat.diff('default', 1000, 1005);
+-- How a query's answer changed between two transactions
+SELECT diff('default', 1000000000001, 1000000000005,
+            '[:find ?name :where [?e :person/name ?name]]', '{}');
 ```
 
 ## Next Steps

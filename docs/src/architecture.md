@@ -254,7 +254,8 @@ This ensures cross-backend consistency when multiple PostgreSQL backends modify 
 pg_mentat supports multiple isolated stores within a single PostgreSQL database. Each store gets its own PostgreSQL schema (e.g., `mentat_mystore`) containing independent copies of all tables and indexes. The default store uses the `mentat` schema.
 
 ```sql
-SELECT mentat.create_store('analytics');
-SELECT mentat.t('analytics', '[{:db/ident :event/type ...}]');
-SELECT mentat.q('analytics', '[:find ?e :where [?e :event/type "click"]]', '{}');
+SELECT create_store('analytics');
+SELECT t('analytics', '[{:db/ident :event/type :db/valueType :db.type/string
+                         :db/cardinality :db.cardinality/one}]');
+SELECT q('analytics', '[:find ?e :where [?e :event/type "click"]]', '{}');
 ```

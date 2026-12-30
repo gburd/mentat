@@ -47,141 +47,84 @@ SELECT mentat.t('[
 
 On the **local** (central) server:
 
-```sql
--- Enable the FDW.
-CREATE EXTENSION IF NOT EXISTS postgres_fdw;
+```sql,ignore
+CREATE EXTENSION pg_mentat;
+CREATE EXTENSION postgres_fdw;
 
--- Server pointer.
+-- A role that can only read the remote store is enough.
 CREATE SERVER tenant_a_srv
   FOREIGN DATA WRAPPER postgres_fdw
   OPTIONS (host 'tenant_a.example.com', port '5432', dbname 'mydb');
-
--- User mapping (read-only role recommended).
 CREATE USER MAPPING FOR CURRENT_USER
   SERVER tenant_a_srv
   OPTIONS (user 'reporting', password 'secret');
 
--- Bring the remote mentat schema in as foreign tables.
+-- The remote store's current values, as foreign tables.  There is one table
+-- for each value type; import the ones you need.
 CREATE SCHEMA tenant_a;
 IMPORT FOREIGN SCHEMA mentat
-  LIMIT TO (datoms_text_new, datoms_keyword_new, datoms_long_new,
-            datoms_ref_new, datoms_double_new, datoms_boolean_new,
-            datoms_instant_new, datoms_uuid_new, datoms_bytes_new,
-            schema, idents)
+  LIMIT TO (current_text, current_keyword, idents)
   FROM SERVER tenant_a_srv INTO tenant_a;
 ```
 
+The `current_<type>` tables hold the values that are true now.  The
+`datoms_<type>_new` tables are the log: a value that was replaced or retracted
+is still there with `added = true`, so don't read current state from them.
+
 ## Cross-store queries
 
-### Approach 1: raw SQL with the foreign tables
+### Read the remote store with SQL
 
-Datalog runs on the local store. To pull data from the remote store,
-write a SQL view that wraps the foreign datoms:
+```sql,ignore
+CREATE VIEW tenant_a_open_issues AS
+SELECT t.e AS entid, t.v AS title
+FROM tenant_a.current_text t
+JOIN tenant_a.current_keyword s ON s.store_id = t.store_id AND s.e = t.e
+WHERE t.store_id = 0                       -- the default store
+  AND t.a = (SELECT entid FROM tenant_a.idents WHERE ident = ':issue/title')
+  AND s.a = (SELECT entid FROM tenant_a.idents WHERE ident = ':issue/status')
+  AND s.v = 'status/open';                 -- keywords are stored without the colon
 
-```sql
-CREATE OR REPLACE VIEW tenant_a_open_issue_titles AS
-SELECT
-  d.e AS entid,
-  d.v AS title
-FROM tenant_a.datoms_text_new d
-WHERE d.a = (SELECT entid FROM tenant_a.schema WHERE ident = ':issue/title')
-  AND d.added = true
-  AND EXISTS (
-    SELECT 1 FROM tenant_a.datoms_keyword_new s
-    WHERE s.e = d.e
-      AND s.a = (SELECT entid FROM tenant_a.schema WHERE ident = ':issue/status')
-      AND s.added = true
-      AND s.v = ':status/open'
-  );
-
-SELECT * FROM tenant_a_open_issue_titles ORDER BY title;
+SELECT * FROM tenant_a_open_issues ORDER BY title;
 ```
 
-This pushes filtering down to the remote server (postgres_fdw is good
-at this — verify with `EXPLAIN`). The local Datalog never touches the
-remote; the remote results materialize as ordinary rows.
+postgres_fdw sends the filters to the remote server; check with `EXPLAIN
+VERBOSE`.  To avoid the round trip, keep a copy:
 
-### Approach 2: union local + remote in one Datalog query
-
-If the local store has its own `:issue/title` attribute and you want
-*both* sets in one Datalog answer, materialize the remote as a side
-table the local pg_mentat can see:
-
-```sql
--- Materialized cache of remote data (refresh on a cron).
-CREATE MATERIALIZED VIEW remote_open_issues AS
-SELECT entid, title FROM tenant_a_open_issue_titles;
-
-CREATE INDEX ON remote_open_issues(title);
-
--- Periodic refresh.
-REFRESH MATERIALIZED VIEW CONCURRENTLY remote_open_issues;
+```sql,ignore
+CREATE MATERIALIZED VIEW remote_open_issues AS SELECT * FROM tenant_a_open_issues;
+CREATE UNIQUE INDEX ON remote_open_issues (entid);
+REFRESH MATERIALIZED VIEW CONCURRENTLY remote_open_issues;   -- on a schedule
 ```
 
-Then, inside Datalog you can use raw SQL via `(ground ...)` collection:
+### Combine it with a local Datalog query
 
-```clojure
-(d/q '[:find ?title
-       :where
-         [(ground ["t-a-1" "t-a-2" "t-a-3"]) [?title ...]]   ;; ← values from the SQL side
-         ;; ... mix with local datoms here ...
-       ]
-     db)
-```
+Side by side:
 
-Or — preferable — issue a SQL UNION at the top:
-
-```sql
+```sql,ignore
 SELECT title FROM remote_open_issues
 UNION
-SELECT (mentat.q('[:find ?title :where [?e :issue/title ?title]
-                                       [?e :issue/status :status/open]]')
-        ->'results') AS title;
+SELECT jsonb_array_elements_text(
+         mentat.q('[:find [?title ...]
+                    :where [?e :issue/title ?title] [?e :issue/status :status/open]]') -> 'result');
 ```
 
-### Approach 3: Datalog `:in` clause + foreign data
+Or pass the remote values into the query, which joins them to local data:
 
-The cleanest pattern. Run the Datalog query locally; pass remote data
-in via `:in`:
-
-```sql
-WITH remote AS (
-  SELECT entid AS r_eid, title AS r_title
-  FROM tenant_a_open_issue_titles
-)
+```sql,ignore
 SELECT mentat.q(
   '[:find ?title ?local-status
-    :in $ [[?title ...]]
-    :where
-      [?e :issue/title ?title]
-      [?e :issue/status ?local-status]]',
-  jsonb_build_object('?title', (SELECT jsonb_agg(r_title) FROM remote))
-) AS result;
+    :in [?title ...]
+    :where [?e :issue/title ?title] [?e :issue/status ?local-status]]',
+  jsonb_build_object('inputs', jsonb_build_array(
+    (SELECT jsonb_agg(title) FROM remote_open_issues))));
 ```
 
-The `[[?title ...]]` collection binding lets the Datalog query
-restrict its search to titles that exist on the remote; the FDW
-push-down eliminates remote rows we don't need; and the join happens
-inside the local Datalog.
+### Several remotes
 
-## Multi-tenant pattern: many remotes, one query
-
-```sql
--- Repeat IMPORT FOREIGN SCHEMA for tenant_b, tenant_c, ...
-CREATE SCHEMA tenant_b;
-IMPORT FOREIGN SCHEMA mentat LIMIT TO (...) FROM SERVER tenant_b_srv INTO tenant_b;
-
-CREATE OR REPLACE VIEW all_open_issues AS
-SELECT 'a' AS tenant, * FROM tenant_a_open_issue_titles
-UNION ALL
-SELECT 'b' AS tenant, * FROM tenant_b_open_issue_titles
-UNION ALL
-SELECT 'c' AS tenant, entid, title FROM (... tenant_c view ...) v;
-```
-
-Each tenant's portion runs in parallel (postgres_fdw uses async
-remote execution since PG14). Datalog on the central side joins the
-union to local data.
+Repeat `CREATE SERVER` and `IMPORT FOREIGN SCHEMA` for each tenant, into a
+schema of its own, and combine the views with `UNION ALL`.  Entity ids are only
+unique within one store, so keep a tenant column beside them.
 
 ## Performance notes
 
@@ -191,8 +134,8 @@ union to local data.
 - **Pin `use_remote_estimate = true`** on the foreign server for any
   query the planner gets wrong:
 
-  ```sql
-  ALTER SERVER tenant_a_srv OPTIONS (SET use_remote_estimate 'true');
+  ```sql,ignore
+  ALTER SERVER tenant_a_srv OPTIONS (ADD use_remote_estimate 'true');
   ```
 
 - **Network is always the bottleneck.** 1 ms of round-trip × N rows

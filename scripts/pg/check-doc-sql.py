@@ -16,9 +16,10 @@ Fence options say what else to expect of a block:
 
     ```sql,ignore     don't run it (it needs another server, say)
     ```sql,error      it must fail
+    ```sql,pg19       run it on PostgreSQL 19 and later only
 
-A page that uses an extension this server doesn't have (CREATE EXTENSION
-fails) is skipped from that point on, and reported as such.
+A page that uses an extension this server doesn't have is skipped from that
+point on, and reported as such.
 """
 
 import pathlib
@@ -42,7 +43,13 @@ def psql(database, sql):
     return run.stderr if run.returncode else ""
 
 
-def check(path):
+def server_major():
+    """The server's major version."""
+    command = ["psql", "-XAt", "-d", "postgres", "-c", "SHOW server_version_num"]
+    return int(subprocess.run(command, capture_output=True, text=True, check=True).stdout) // 10000
+
+
+def check(path, major):
     """Run one file's blocks; return how many ran and the failures."""
     database = "doc_" + re.sub(r"\W", "_", path.stem.lower())
     psql("postgres", f"DROP DATABASE IF EXISTS {database}")
@@ -55,14 +62,16 @@ def check(path):
     ran, failures = 0, []
     for block in BLOCK.finditer(text):
         options = (block["options"] or "").strip(" ,").split(",")
-        if "ignore" in options:
+        newer = [o for o in options if re.fullmatch(r"pg\d+", o) and int(o[2:]) > major]
+        if "ignore" in options or newer:
             continue
         line = text.count("\n", 0, block.start()) + 1
         sql = block["setup"] or block["sql"]
         error = psql(database, sql.replace("CREATE EXTENSION pg_", "CREATE EXTENSION IF NOT EXISTS pg_"))
         ran += 1
-        if "is not available" in error and "extension" in error:
-            print(f"{path.relative_to(ROOT)}:{line}: skipped from here: {error.strip()}")
+        missing = re.search(r'extension "\w+" is not available|:db.error/missing-extension.*', error)
+        if missing:
+            print(f"{path.relative_to(ROOT)}:{line}: skipped from here: {missing[0]}")
             break
         if "error" in options:
             if not error:
@@ -77,9 +86,10 @@ def check(path):
 def main():
     paths = [pathlib.Path(p).resolve() for p in sys.argv[1:]]
     paths = paths or [*sorted(ROOT.glob("docs/src/*.md")), ROOT / "README.md"]
+    major = server_major()
     total = failed = 0
     for path in paths:
-        ran, failures = check(path)
+        ran, failures = check(path, major)
         total += ran
         failed += len(failures)
         for line, message in failures:

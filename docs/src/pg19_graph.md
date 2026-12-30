@@ -71,7 +71,7 @@ SELECT mentat.create_property_graph_ddl(
 
 Output (well-formed DDL):
 
-```sql
+```sql,pg19
 CREATE PROPERTY GRAPH social
     VERTEX TABLES (
         mentat.v__person_name LABEL "person/name",
@@ -87,7 +87,7 @@ CREATE PROPERTY GRAPH social
 
 On PG19+, `EXECUTE` this DDL and then issue graph queries:
 
-```sql
+```sql,pg19
 SELECT name FROM GRAPH_TABLE (social
   MATCH (p IS "person/name")-[IS "person/employer"]->(c IS "company/name")
   COLUMNS (c.label AS name));
