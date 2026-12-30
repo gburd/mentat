@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, LinkedList};
 use std::f64;
 use std::fmt::{Display, Formatter};
 
-use chrono::{DateTime, Datelike, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 use num::BigInt;
 use ordered_float::OrderedFloat;
 use uuid::Uuid;
@@ -651,11 +651,7 @@ pub trait FromMicros {
 
 impl FromMicros for DateTime<Utc> {
     fn from_micros(ts: i64) -> Self {
-        Utc.timestamp_opt(
-            ts / 1_000_000,
-            ((ts % 1_000_000).unsigned_abs() as u32) * 1_000,
-        )
-        .unwrap()
+        DateTime::from_timestamp_micros(ts).expect("microseconds within DateTime's range")
     }
 }
 
@@ -677,8 +673,7 @@ pub trait FromMillis {
 
 impl FromMillis for DateTime<Utc> {
     fn from_millis(ts: i64) -> Self {
-        Utc.timestamp_opt(ts / 1_000, ((ts % 1_000).unsigned_abs() as u32) * 1_000)
-            .unwrap()
+        DateTime::from_timestamp_millis(ts).expect("milliseconds within DateTime's range")
     }
 }
 
@@ -715,9 +710,16 @@ mod test {
 
     #[test]
     fn test_micros_roundtrip() {
-        let ts_micros: i64 = 1493399581314000;
-        let dt = DateTime::<Utc>::from_micros(ts_micros);
-        assert_eq!(dt.to_micros(), ts_micros);
+        // -1 is one microsecond before 1970: rounding toward zero read it as
+        // one microsecond after.
+        for ts in [1493399581314000, -1, -1_500_000, -1_000_000, 0] {
+            assert_eq!(DateTime::<Utc>::from_micros(ts).to_micros(), ts);
+            assert_eq!(DateTime::<Utc>::from_millis(ts).to_millis(), ts);
+        }
+        assert_eq!(
+            DateTime::<Utc>::from_micros(-1).to_rfc3339(),
+            "1969-12-31T23:59:59.999999+00:00"
+        );
     }
 
     #[test]
