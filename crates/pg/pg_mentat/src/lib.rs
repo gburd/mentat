@@ -898,6 +898,8 @@ mod security_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod speculative_transaction_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod sql_helper_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod stress_scale_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod tempid_not_an_entity_tests;
