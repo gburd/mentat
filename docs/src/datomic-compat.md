@@ -374,6 +374,8 @@ pg_mentat a tx-function can't open any other store or transact; see
 
 ## mentatd HTTP Protocol
 
+The operations match the Datomic client API; the wire protocol does not, so Datomic's own client libraries can't connect.  See [mentatd](mentatd.md).
+
 | Feature | Datomic Client | mentatd | Status |
 |---------|---------------|---------|--------|
 | list-databases | Yes | Yes | **Complete** |
@@ -381,14 +383,16 @@ pg_mentat a tx-function can't open any other store or transact; see
 | delete-database | Yes | Yes | **Complete** |
 | connect | Yes | Yes | **Complete** |
 | transact | Yes | Yes | **Complete** |
-| query | Yes | Yes | **Complete** |
+| query, as-of, since, history | Yes | Yes | **Complete** |
 | pull | Yes | Yes | **Complete** |
-| entity | Yes | Yes | **Complete** |
+| with | Yes | Yes | **Complete** |
+| datoms, index-range, tx-range | Yes | Yes | **Complete** |
+| filter, qseq | Yes | No | Not implemented |
 | EDN serialization | Yes | Yes | **Complete** |
 | Transit+JSON | Yes | Yes | **Complete** |
-| CORS | N/A | Yes | **Complete** |
+| CORS | N/A | Yes | For the origins in `allowed_origins` |
 | HTTP/2 | Yes | No | Not implemented |
-| Streaming responses | Yes | No | Not implemented |
+| Streaming responses | Yes | Partial | `/stream/query` sends batches of a finished result |
 
 ---
 

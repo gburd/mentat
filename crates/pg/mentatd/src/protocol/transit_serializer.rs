@@ -24,33 +24,39 @@
 //! MessagePack encoder (no external crate required) that covers the Transit
 //! value types: nil, bool, integer, string, array, and map-as-array.
 
-use super::{Anomaly, Response, ResponseValue};
+use super::{Response, ResponseValue};
+use base64::Engine;
 use std::fmt::Write;
-
-/// Supported Transit output encodings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransitEncoding {
-    /// Transit+JSON: tagged JSON values (text format, human-readable)
-    Json,
-    /// Transit+MessagePack: tagged values in msgpack binary
-    Msgpack,
-}
 
 // ---------------------------------------------------------------------------
 // Transit+JSON
 // ---------------------------------------------------------------------------
 
-/// Serialize a `Response` to Transit+JSON string.
-pub fn serialize_transit_json(response: &Response) -> String {
-    match response {
-        Response::Success { result } => {
-            let mut output = String::from("[\"^ \",\"~:result\",");
-            value_to_transit_json(result, &mut output);
-            output.push(']');
-            output
-        }
-        Response::Error { anomaly } => anomaly_to_transit_json(anomaly),
+/// Serialize a reply to Transit+JSON, with the request's `:request-id` if it
+/// had one.
+pub fn serialize_transit_json(response: &Response, request_id: Option<&str>) -> String {
+    let mut output = String::from("[\"^ \"");
+    for (key, value) in response.entries(request_id) {
+        write!(output, ",\"~:{key}\",").ok();
+        value_to_transit_json(&value, &mut output);
     }
+    output.push(']');
+    output
+}
+
+/// A string as Transit writes it: `~` escapes a first character that would
+/// otherwise mark a tag or a cache code.
+fn transit_string(s: &str) -> String {
+    if s.starts_with(['~', '^', '`']) {
+        format!("~{s}")
+    } else {
+        s.to_string()
+    }
+}
+
+/// `s` as a JSON string literal.
+fn json_string(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
 }
 
 /// Convert a `ResponseValue` to Transit+JSON and append to the output string.
@@ -58,12 +64,7 @@ fn value_to_transit_json(value: &ResponseValue, output: &mut String) {
     match value {
         ResponseValue::Nil => output.push_str("null"),
         ResponseValue::String(s) => {
-            // Strings starting with ~ or ^ need escaping in Transit
-            if s.starts_with('~') || s.starts_with('^') {
-                write!(output, "\"~{}\"", escape_transit_string(s)).ok();
-            } else {
-                write!(output, "\"{}\"", escape_transit_string(s)).ok();
-            }
+            output.push_str(&json_string(&transit_string(s)));
         }
         ResponseValue::Boolean(b) => {
             output.push_str(if *b { "true" } else { "false" });
@@ -79,11 +80,7 @@ fn value_to_transit_json(value: &ResponseValue, output: &mut String) {
         ResponseValue::Float(f) => {
             // Transit encodes floats as JSON numbers
             if f.is_finite() {
-                if f.fract() == 0.0 {
-                    write!(output, "{:.1}", f).ok();
-                } else {
-                    write!(output, "{}", f).ok();
-                }
+                write!(output, "{:?}", f).ok();
             } else if f.is_nan() {
                 output.push_str("\"~zNaN\"");
             } else if f.is_sign_positive() {
@@ -98,12 +95,15 @@ fn value_to_transit_json(value: &ResponseValue, output: &mut String) {
         }
         ResponseValue::Instant(micros) => {
             // Transit instant: "~m<millis>" (milliseconds since epoch)
-            let millis = micros / 1000;
+            let millis = micros.div_euclid(1000);
             write!(output, "\"~m{}\"", millis).ok();
         }
         ResponseValue::Uuid(u) => {
             // Transit UUID: "~u<uuid-string>"
             write!(output, "\"~u{}\"", u).ok();
+        }
+        ResponseValue::Bytes(b) => {
+            write!(output, "\"~b{}\"", to_base64(b)).ok();
         }
         ResponseValue::List(items) => {
             // Lists are tagged arrays: ["~#list", [items...]]
@@ -140,66 +140,29 @@ fn value_to_transit_json(value: &ResponseValue, output: &mut String) {
         }
         ResponseValue::DbSnapshot { db_id, basis_t } => {
             // DbSnapshot as a tagged value: ["~#db", ["db_id", basis_t]]
-            write!(output, "[\"~#db\",[\"{}\",{}]]", db_id, basis_t).ok();
+            write!(output, "[\"~#db\",[{},{}]]", json_string(db_id), basis_t).ok();
         }
     }
 }
 
-/// Serialize an anomaly (error) to Transit+JSON.
-fn anomaly_to_transit_json(anomaly: &Anomaly) -> String {
-    let mut output = String::from("[\"^ \",\"~:error\",[\"^ \"");
-
-    write!(
-        output,
-        ",\"~:cognitect.anomalies/category\",\"~:{}\"",
-        &anomaly.category.as_keyword()[1..] // strip leading :
-    )
-    .ok();
-
-    write!(
-        output,
-        ",\"~:cognitect.anomalies/message\",\"{}\"",
-        escape_transit_string(&anomaly.message)
-    )
-    .ok();
-
-    if let Some(db_error) = &anomaly.db_error {
-        write!(output, ",\"~:db/error\",\"~:{}\"", db_error).ok();
-    }
-
-    output.push_str("]]");
-    output
-}
-
-fn escape_transit_string(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+fn to_base64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 // ---------------------------------------------------------------------------
 // Transit+MessagePack (minimal encoder, no external crate)
 // ---------------------------------------------------------------------------
 
-/// Serialize a `Response` to Transit+MessagePack bytes.
-///
-/// Uses the same Transit tagging conventions as Transit+JSON but encoded
-/// in the MessagePack binary format for smaller payloads and faster parsing.
-pub fn serialize_transit_msgpack(response: &Response) -> Vec<u8> {
+/// Serialize a reply to Transit+MessagePack, with the request's `:request-id`
+/// if it had one.
+pub fn serialize_transit_msgpack(response: &Response, request_id: Option<&str>) -> Vec<u8> {
+    let entries = response.entries(request_id);
     let mut buf = Vec::with_capacity(256);
-    match response {
-        Response::Success { result } => {
-            // Encode as array: ["^ ", "~:result", <value>]
-            msgpack_write_array_len(&mut buf, 3);
-            msgpack_write_str(&mut buf, "^ ");
-            msgpack_write_str(&mut buf, "~:result");
-            value_to_msgpack(result, &mut buf);
-        }
-        Response::Error { anomaly } => {
-            anomaly_to_msgpack(anomaly, &mut buf);
-        }
+    msgpack_write_array_len(&mut buf, 1 + entries.len() * 2);
+    msgpack_write_str(&mut buf, "^ ");
+    for (key, value) in entries {
+        msgpack_write_str(&mut buf, &format!("~:{key}"));
+        value_to_msgpack(&value, &mut buf);
     }
     buf
 }
@@ -210,12 +173,7 @@ fn value_to_msgpack(value: &ResponseValue, buf: &mut Vec<u8>) {
         ResponseValue::Nil => buf.push(0xc0),
         ResponseValue::Boolean(b) => buf.push(if *b { 0xc3 } else { 0xc2 }),
         ResponseValue::String(s) => {
-            if s.starts_with('~') || s.starts_with('^') {
-                let escaped = format!("~{s}");
-                msgpack_write_str(buf, &escaped);
-            } else {
-                msgpack_write_str(buf, s);
-            }
+            msgpack_write_str(buf, &transit_string(s));
         }
         ResponseValue::Integer(i) => {
             // Transit: large ints are tagged strings; msgpack can handle
@@ -232,7 +190,7 @@ fn value_to_msgpack(value: &ResponseValue, buf: &mut Vec<u8>) {
         }
         ResponseValue::Instant(micros) => {
             // Transit instant: "~m<millis>" as a tagged string
-            let millis = micros / 1000;
+            let millis = micros.div_euclid(1000);
             let tagged = format!("~m{millis}");
             msgpack_write_str(buf, &tagged);
         }
@@ -240,6 +198,9 @@ fn value_to_msgpack(value: &ResponseValue, buf: &mut Vec<u8>) {
             // Transit UUID: "~u<uuid-string>"
             let tagged = format!("~u{u}");
             msgpack_write_str(buf, &tagged);
+        }
+        ResponseValue::Bytes(b) => {
+            msgpack_write_str(buf, &format!("~b{}", to_base64(b)));
         }
         ResponseValue::List(items) => {
             // ["~#list", [items...]]
@@ -274,38 +235,6 @@ fn value_to_msgpack(value: &ResponseValue, buf: &mut Vec<u8>) {
             msgpack_write_str(buf, db_id);
             msgpack_write_i64(buf, *basis_t);
         }
-    }
-}
-
-/// Encode an anomaly as Transit+MessagePack.
-fn anomaly_to_msgpack(anomaly: &Anomaly, buf: &mut Vec<u8>) {
-    // Outer: ["^ ", "~:error", <error-map>]
-    msgpack_write_array_len(buf, 3);
-    msgpack_write_str(buf, "^ ");
-    msgpack_write_str(buf, "~:error");
-
-    // Inner error map: ["^ ", k1, v1, ...]
-    let mut inner_count: usize = 5; // "^ " + category key/val + message key/val
-    if anomaly.db_error.is_some() {
-        inner_count += 2;
-    }
-    msgpack_write_array_len(buf, inner_count);
-    msgpack_write_str(buf, "^ ");
-
-    // category
-    msgpack_write_str(buf, "~:cognitect.anomalies/category");
-    let cat_val = format!("~:{}", &anomaly.category.as_keyword()[1..]);
-    msgpack_write_str(buf, &cat_val);
-
-    // message
-    msgpack_write_str(buf, "~:cognitect.anomalies/message");
-    msgpack_write_str(buf, &anomaly.message);
-
-    // db_error
-    if let Some(db_error) = &anomaly.db_error {
-        msgpack_write_str(buf, "~:db/error");
-        let err_val = format!("~:{db_error}");
-        msgpack_write_str(buf, &err_val);
     }
 }
 
@@ -408,71 +337,13 @@ fn msgpack_write_u64(buf: &mut Vec<u8>, val: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// Content-type negotiation
-// ---------------------------------------------------------------------------
-
-/// Parse the Accept header to determine the preferred response encoding.
-///
-/// Recognizes:
-/// - `application/transit+json` -> `TransitEncoding::Json`
-/// - `application/transit+msgpack` -> `TransitEncoding::Msgpack`
-/// - `application/edn` or anything else -> `None` (use default EDN)
-pub fn parse_accept_encoding(accept: &str) -> Option<TransitEncoding> {
-    let mut best_encoding = None;
-    let mut best_quality: f32 = -1.0;
-
-    for part in accept.split(',') {
-        let part = part.trim();
-        let (media_type, quality) = parse_media_type_with_quality(part);
-
-        let encoding = match media_type {
-            "application/transit+json" => Some(TransitEncoding::Json),
-            "application/transit+msgpack" => Some(TransitEncoding::Msgpack),
-            _ => None,
-        };
-
-        if let Some(enc) = encoding {
-            if quality > best_quality {
-                best_quality = quality;
-                best_encoding = Some(enc);
-            }
-        }
-    }
-
-    best_encoding
-}
-
-/// Parse a media type entry, returning (type, quality).
-fn parse_media_type_with_quality(entry: &str) -> (&str, f32) {
-    let parts: Vec<&str> = entry.split(';').collect();
-    let media_type = parts[0].trim();
-    let mut quality: f32 = 1.0;
-
-    for param in parts.iter().skip(1) {
-        let param = param.trim();
-        if let Some(q_str) = param.strip_prefix("q=") {
-            quality = q_str.parse().unwrap_or(1.0);
-        }
-    }
-
-    (media_type, quality)
-}
-
-/// Returns the Content-Type string for the given encoding.
-pub fn content_type_for_encoding(encoding: TransitEncoding) -> &'static str {
-    match encoding {
-        TransitEncoding::Json => "application/transit+json",
-        TransitEncoding::Msgpack => "application/transit+msgpack",
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::Anomaly;
     use crate::protocol::AnomalyCategory;
 
     // -- Transit+JSON tests ------------------------------------------------
@@ -482,7 +353,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::String("hello".to_string()),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result","hello"]"#);
     }
 
@@ -491,7 +362,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Nil,
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result",null]"#);
     }
 
@@ -500,7 +371,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Boolean(true),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result",true]"#);
     }
 
@@ -509,7 +380,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Integer(42),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result",42]"#);
     }
 
@@ -518,7 +389,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Integer(9_999_999_999),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result","~i9999999999"]"#);
     }
 
@@ -527,7 +398,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Keyword("db/name".to_string()),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result","~:db/name"]"#);
     }
 
@@ -539,7 +410,7 @@ mod tests {
                 ResponseValue::String("two".to_string()),
             ]),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result",[1,"two"]]"#);
     }
 
@@ -548,7 +419,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::List(vec![ResponseValue::Integer(1), ResponseValue::Integer(2)]),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result",["~#list",[1,2]]]"#);
     }
 
@@ -560,7 +431,7 @@ mod tests {
                 ResponseValue::String("abc-123".to_string()),
             )]),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(
             output,
             r#"["^ ","~:result",["^ ","~:connection-id","abc-123"]]"#
@@ -581,7 +452,7 @@ mod tests {
                 ]),
             ]),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(
             output,
             r#"["^ ","~:result",[[10001,"Alice"],[10002,"Bob"]]]"#
@@ -597,7 +468,7 @@ mod tests {
                 db_error: Some("db.error/not-found".to_string()),
             },
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert!(output.contains("~:cognitect.anomalies/not-found"));
         assert!(output.contains("Database not found"));
         assert!(output.contains("~:db.error/not-found"));
@@ -608,7 +479,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::String("~special".to_string()),
         };
-        let output = serialize_transit_json(&response);
+        let output = serialize_transit_json(&response, None);
         assert_eq!(output, r#"["^ ","~:result","~~special"]"#);
     }
 
@@ -619,7 +490,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Integer(42),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(!bytes.is_empty());
         // First byte should be fixarray(3) = 0x93
         assert_eq!(bytes[0], 0x93);
@@ -630,7 +501,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Nil,
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         // fixarray(3), fixstr "^ ", fixstr "~:result", nil
         assert!(bytes.contains(&0xc0));
     }
@@ -640,13 +511,13 @@ mod tests {
         let response_t = Response::Success {
             result: ResponseValue::Boolean(true),
         };
-        let bytes_t = serialize_transit_msgpack(&response_t);
+        let bytes_t = serialize_transit_msgpack(&response_t, None);
         assert!(bytes_t.contains(&0xc3)); // true
 
         let response_f = Response::Success {
             result: ResponseValue::Boolean(false),
         };
-        let bytes_f = serialize_transit_msgpack(&response_f);
+        let bytes_f = serialize_transit_msgpack(&response_f, None);
         assert!(bytes_f.contains(&0xc2)); // false
     }
 
@@ -655,7 +526,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::String("hello".to_string()),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         // "hello" should appear in the binary output
         let hello_bytes = b"hello";
         assert!(bytes.windows(hello_bytes.len()).any(|w| w == hello_bytes));
@@ -666,7 +537,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Keyword("db/name".to_string()),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         // "~:db/name" should appear in binary
         let kw_bytes = b"~:db/name";
         assert!(bytes.windows(kw_bytes.len()).any(|w| w == kw_bytes));
@@ -681,7 +552,7 @@ mod tests {
                 ResponseValue::Integer(3),
             ]),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         // The inner vector [1, 2, 3] should be fixarray(3) = 0x93
         // It appears somewhere in the byte stream
         assert!(bytes.contains(&0x93));
@@ -692,7 +563,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Integer(1_000_000),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(!bytes.is_empty());
         // 1_000_000 = 0x000F_4240, encoded as uint32 (0xce prefix)
         assert!(bytes.contains(&0xce));
@@ -703,7 +574,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Integer(-100),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         // -100 fits in int8 (0xd0 prefix)
         assert!(bytes.contains(&0xd0));
     }
@@ -717,7 +588,7 @@ mod tests {
                 db_error: None,
             },
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(!bytes.is_empty());
         // Should contain the category string
         let cat = b"cognitect.anomalies/fault";
@@ -774,62 +645,4 @@ mod tests {
     }
 
     // -- Content-type negotiation tests ------------------------------------
-
-    #[test]
-    fn test_parse_accept_transit_json() {
-        assert_eq!(
-            parse_accept_encoding("application/transit+json"),
-            Some(TransitEncoding::Json)
-        );
-    }
-
-    #[test]
-    fn test_parse_accept_transit_msgpack() {
-        assert_eq!(
-            parse_accept_encoding("application/transit+msgpack"),
-            Some(TransitEncoding::Msgpack)
-        );
-    }
-
-    #[test]
-    fn test_parse_accept_edn() {
-        assert_eq!(parse_accept_encoding("application/edn"), None);
-    }
-
-    #[test]
-    fn test_parse_accept_with_quality() {
-        assert_eq!(
-            parse_accept_encoding(
-                "application/edn;q=0.8, application/transit+json;q=0.9, application/transit+msgpack;q=1.0"
-            ),
-            Some(TransitEncoding::Msgpack)
-        );
-    }
-
-    #[test]
-    fn test_parse_accept_transit_json_preferred_over_msgpack() {
-        assert_eq!(
-            parse_accept_encoding(
-                "application/transit+json;q=1.0, application/transit+msgpack;q=0.5"
-            ),
-            Some(TransitEncoding::Json)
-        );
-    }
-
-    #[test]
-    fn test_parse_accept_wildcard() {
-        assert_eq!(parse_accept_encoding("*/*"), None);
-    }
-
-    #[test]
-    fn test_content_type_for_encoding() {
-        assert_eq!(
-            content_type_for_encoding(TransitEncoding::Json),
-            "application/transit+json"
-        );
-        assert_eq!(
-            content_type_for_encoding(TransitEncoding::Msgpack),
-            "application/transit+msgpack"
-        );
-    }
 }

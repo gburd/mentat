@@ -3,7 +3,6 @@
 // Tests the WebSocket connection lifecycle, session management, and
 // multiplexed request/response protocol as defined by the Datomic Client API.
 //
-// Reference: tests/datomic_compatibility/README.md Section 2 (Session Protocol)
 //
 // ## Session Protocol
 //
@@ -296,7 +295,7 @@ async fn test_ws_sequential_operations() {
     let server = TestServer::start().await;
     let (mut write, mut read) = ws_connect(&server).await;
 
-    let ops = vec![
+    let ops = [
         r#"["^ ","~:op","~:health"]"#,
         r#"["^ ","~:op","~:list-dbs"]"#,
         r#"["^ ","~:op","~:basis-t"]"#,

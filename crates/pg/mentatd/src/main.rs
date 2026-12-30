@@ -24,16 +24,6 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("  Pool size: {}", config.database.pool_size);
     info!(
-        "  Query cache: {} (capacity: {}, TTL: {}s)",
-        if config.cache.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        config.cache.capacity,
-        config.cache.ttl_secs
-    );
-    info!(
         "  API key auth: {}",
         if config.server.api_key.is_some() {
             "enabled"
@@ -42,11 +32,8 @@ async fn main() -> anyhow::Result<()> {
         }
     );
 
-    let pool = create_pool(
-        &config.database.connection_string,
-        config.database.pool_size,
-    )
-    .map_err(|e| {
+    let timeout = std::time::Duration::from_secs(config.server.timeout);
+    let pool = create_pool(&config.database, timeout).map_err(|e| {
         error!("Failed to create connection pool: {}", e);
         anyhow::anyhow!("Database connection failed: {}", e)
     })?;
@@ -71,29 +58,7 @@ async fn main() -> anyhow::Result<()> {
         version.lines().next().unwrap_or("unknown")
     );
 
-    let state = AppState::new(pool.clone(), config.clone());
-
-    // Spawn background task to clean up expired db snapshots
-    let cleanup_state = state.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60)); // every 60s
-        loop {
-            interval.tick().await;
-            cleanup_state.db_cache().cleanup_expired();
-            tracing::debug!("Cleaned up expired db snapshots");
-        }
-    });
-
-    // Spawn background task to update connection pool metrics (Phase 0 optimization)
-    let pool_clone = pool.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5)); // Update every 5 seconds
-        loop {
-            interval.tick().await;
-            mentatd::pool::update_pool_metrics(&pool_clone);
-        }
-    });
-
+    let state = AppState::new(pool, config.clone());
     let app = create_router(state);
 
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
@@ -112,7 +77,6 @@ async fn main() -> anyhow::Result<()> {
     info!("WebSocket endpoint: ws://{}/ws", addr);
     info!("Health check: http://{}/health", addr);
     info!("Metrics: http://{}/metrics", addr);
-    info!("Ready to accept Datomic client connections");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;

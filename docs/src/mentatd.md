@@ -1,270 +1,179 @@
-# mentatd HTTP Server
+# mentatd HTTP server
 
-`mentatd` is a standalone HTTP server that provides a Datomic client-compatible API on top of pg_mentat. It connects to PostgreSQL (with pg_mentat installed), translates HTTP requests into SQL function calls, and returns results in EDN or Transit+JSON format.
+`mentatd` puts an HTTP and WebSocket API in front of a PostgreSQL database that has pg_mentat installed.  Its operations are modelled on the Datomic client API (`q`, `pull`, `transact`, `as-of`, `datoms`, ...), and it speaks EDN and Transit.  It isn't wire-compatible with Datomic's own client libraries: call it with any HTTP client.
 
-## Architecture
+mentatd keeps no state.  Every request runs in PostgreSQL and sees all committed data, so you can run several copies behind a load balancer.
 
-```
-Client (Datomic SDK / HTTP) --> mentatd (Axum) --> PostgreSQL (pg_mentat extension)
-```
-
-mentatd is built with:
-- **Axum** -- async HTTP framework
-- **Tokio** -- async runtime
-- **deadpool-postgres** -- connection pooling
-- **tower-http** -- CORS, tracing, timeouts
-- **Prometheus** -- metrics collection
-
-## Running mentatd
-
-### From Source
+## Running it
 
 ```bash
-cd mentatd
-cargo run -- --config config.toml
+cargo run --release -p mentatd          # from the repository
+nix build .#mentatd                     # or with Nix
 ```
 
-### With Docker Compose
+The Docker Compose file in `docker/` starts PostgreSQL with pg_mentat, mentatd, Prometheus, and Grafana.
 
-```bash
-cd docker
-docker compose up -d
-```
+mentatd reads the file that `MENTATD_CONFIG` names, else `mentatd.toml` in the current directory, else these environment variables:
 
-This starts PostgreSQL with pg_mentat, mentatd, Prometheus, and Grafana.
+| Variable | Setting in the file | Default |
+|----------|---------------------|---------|
+| `DATABASE_URL` | `[database] connection_string` | `postgresql://localhost/mentat` |
+| `DATABASE_POOL_SIZE` | `[database] pool_size` | 100 |
+| `DATABASE_MAX_LIFETIME` | `[database] max_lifetime_secs` | 1800 |
+| `MENTATD_HOST` | `[server] host` | 127.0.0.1 |
+| `MENTATD_PORT` | `[server] port` | 8080 |
+| `MENTATD_TIMEOUT` | `[server] timeout`, in seconds | 30 |
+| `MENTATD_API_KEY` | `[server] api_key` | none |
+| `MENTATD_ALLOWED_ORIGINS` | `[server] allowed_origins` | none |
+| `RUST_LOG` | `[logging] level` | info |
+| `LOG_FORMAT` | `[logging] format`: `compact`, `pretty`, or `json` | compact |
 
-### Environment Variables
-
-mentatd reads configuration from a TOML file. The path defaults to `config.toml` or can be specified with `--config`.
-
-## Configuration
+`MENTATD_API_KEY` also applies when there is a file, so the key can stay out of it.
 
 ```toml
 [server]
-host = "0.0.0.0"
+host = "127.0.0.1"
 port = 8080
-api_key = "your-secret-key"  # Optional; omit for no auth
+timeout = 30
+allowed_origins = ["https://app.example.com"]
 
 [database]
-host = "localhost"
-port = 5432
-dbname = "postgres"
-user = "postgres"
-password = "secret"
-pool_size = 16
+connection_string = "postgresql://mentat@db.example.com/mentat?sslmode=verify-full"
+pool_size = 20
 
 [logging]
-level = "info"         # trace, debug, info, warn, error
-format = "json"        # json or pretty
+level = "info"
+format = "json"
 ```
 
-## API Endpoints
+`timeout` limits how long a request waits for a free connection, and how long each of its statements may run.  mentatd sets it as `statement_timeout`.
 
-### Unified Endpoint
+## Security
 
-All operations can be dispatched through the root endpoint:
+**API key.**  With a key set, every request except `GET /health` and `GET /metrics` needs the header `Authorization: Bearer <key>`, and so does the WebSocket upgrade at `/ws`.  Other requests get `401`.  Without a key, anyone who can reach the port can read and change the data.  mentatd warns about that when it listens on more than the loopback interface.
 
-```
-POST /
-Content-Type: application/edn
-```
+**Browsers.**  A web page can send requests to any server its visitor can reach.  mentatd refuses requests that carry an `Origin` header with `403`, unless `allowed_origins` lists that origin (or `*`).  Clients that aren't browsers don't send the header.
 
-The request body contains the operation type and parameters in EDN format.
+**TLS to PostgreSQL.**  `sslmode` in the connection string means what it does in libpq.  `require` encrypts but doesn't check the server's certificate; `verify-ca` and `verify-full` check it, against the system's certificates or those in `sslrootcert`.
 
-### RESTful Aliases
-
-mentatd also exposes Datomic-compatible route aliases:
-
-| Endpoint | Operation |
-|----------|-----------|
-| `POST /api/query` | Execute a Datalog query |
-| `POST /api/transact` | Execute a transaction |
-| `POST /api/pull` | Pull entity data |
-| `POST /api/list-dbs` | List available stores |
-| `POST /api/create-db` | Create a new store |
-| `POST /api/delete-db` | Delete a store |
-| `POST /api/db-stats` | Get database statistics |
-| `POST /api/datoms` | Retrieve raw datoms |
-| `POST /stream/query` | Streaming query results |
-
-### Public Endpoints
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /health` | Health check (returns 200 if connected to PostgreSQL) |
-| `GET /metrics` | Prometheus metrics |
-
-### WebSocket
-
-| Endpoint | Description |
-|----------|-------------|
-| `GET /ws` | WebSocket connection for real-time subscriptions |
-
-## Request Format
-
-### Content Types
-
-mentatd accepts:
-- `application/edn` -- EDN format (default)
-- `application/transit+json` -- Transit JSON format
-
-And returns results in the same format as the request, or as specified by the `Accept` header.
-
-### Query Request
-
-```edn
-{:op :query
- :query "[:find ?name :where [?e :person/name ?name]]"
- :args {}
- :db-name "default"}
-```
-
-**HTTP example:**
-
-```bash
-curl -X POST http://localhost:8080/api/query \
-  -H "Content-Type: application/edn" \
-  -H "Authorization: Bearer your-secret-key" \
-  -d '{:op :query
-       :query "[:find ?name ?age :where [?e :person/name ?name] [?e :person/age ?age]]"
-       :args {}
-       :db-name "default"}'
-```
-
-### Transact Request
-
-```edn
-{:op :transact
- :tx-data "[{:db/id \"t1\" :person/name \"Alice\" :person/age 30}]"
- :db-name "default"}
-```
-
-**HTTP example:**
-
-```bash
-curl -X POST http://localhost:8080/api/transact \
-  -H "Content-Type: application/edn" \
-  -H "Authorization: Bearer your-secret-key" \
-  -d '{:op :transact
-       :tx-data "[{:db/id \"t1\" :person/name \"Alice\"}]"
-       :db-name "default"}'
-```
-
-### Pull Request
-
-```edn
-{:op :pull
- :pattern "[:person/name :person/age]"
- :eid 10001
- :db-name "default"}
-```
-
-### List Databases
-
-```edn
-{:op :list-dbs}
-```
-
-### Create Database
-
-```edn
-{:op :create-db
- :db-name "analytics"}
-```
-
-### Delete Database
-
-```edn
-{:op :delete-db
- :db-name "analytics"}
-```
-
-## Authentication
-
-When `api_key` is configured in the server settings, all API endpoints (except `/health` and `/metrics`) require an `Authorization` header:
-
-```
-Authorization: Bearer your-secret-key
-```
-
-Requests without a valid key receive a `401 Unauthorized` response.
-
-## CORS
-
-mentatd enables CORS by default via `tower-http`, allowing cross-origin requests from browser-based clients. The default configuration permits all origins. Restrict this in production by configuring allowed origins in the TOML file.
-
-## Streaming Queries
-
-The `/stream/query` endpoint returns results as a stream of newline-delimited JSON objects, suitable for large result sets:
-
-```bash
-curl -X POST http://localhost:8080/stream/query \
-  -H "Content-Type: application/edn" \
-  -d '{:op :query
-       :query "[:find ?e ?name :where [?e :person/name ?name]]"
-       :db-name "default"}'
-```
-
-Results arrive incrementally rather than buffered into a single response.
-
-## Metrics
-
-mentatd exposes Prometheus metrics at `GET /metrics`:
-
-- `mentatd_requests_total` -- total HTTP requests by operation and status
-- `mentatd_request_duration_seconds` -- request latency histogram
-- `mentatd_active_connections` -- current PostgreSQL pool connections in use
-- `mentatd_pool_size` -- total pool capacity
-
-### Grafana Dashboard
-
-The Docker Compose setup includes a pre-configured Grafana dashboard for mentatd monitoring.
-
-## Connection Pooling
-
-mentatd uses `deadpool-postgres` for connection pooling. The `pool_size` configuration determines the maximum number of concurrent PostgreSQL connections. Each HTTP request acquires a connection from the pool for the duration of the operation.
-
-Recommended pool sizing: 2-4x the number of CPU cores, or match your expected concurrent request volume.
-
-## Production Deployment
-
-### Reverse Proxy
-
-Place mentatd behind nginx or a similar reverse proxy for TLS termination:
+**TLS to clients.**  mentatd serves plain HTTP.  Put a reverse proxy in front of it when requests cross a network:
 
 ```nginx
-server {
-    listen 443 ssl;
-    server_name mentat.example.com;
-
-    ssl_certificate /etc/ssl/cert.pem;
-    ssl_certificate_key /etc/ssl/key.pem;
-
-    location / {
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-    }
+location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
 }
 ```
 
-### Health Checks
+**Database role.**  All requests use the role in the connection string.  Give it access to the stores it should serve and no others; see [multi-tenancy](multi-tenancy.md).
 
-Use `/health` for load balancer health checks. It verifies PostgreSQL connectivity and returns:
-- `200 OK` -- healthy
-- `503 Service Unavailable` -- PostgreSQL connection failed
+## Requests
 
-### Resource Limits
+`POST` a map to `/`:
 
-Configure connection pool size and PostgreSQL timeouts appropriately:
-
-```toml
-[database]
-pool_size = 32  # Match expected concurrency
-
-[server]
-request_timeout_ms = 30000  # Match mentat.query_timeout_ms
+```bash
+curl http://localhost:8080/ \
+  -H 'Content-Type: application/edn' \
+  -H 'Authorization: Bearer <key>' \
+  -d '{:op :q
+       :args {:query [:find ?name :in ?age :where [?e :person/age ?age] [?e :person/name ?name]]
+              :args [30]}}'
 ```
+
+```edn
+{:result [["Alice"]]}
+```
+
+`:op` picks the operation.  `:request-id`, if present, comes back in the reply.  A namespace on the operation is ignored, so `:datomic.catalog/list-dbs` is `:list-dbs`.
+
+`/api/query`, `/api/transact`, `/api/pull`, `/api/datoms`, `/api/db-stats`, `/api/list-dbs`, `/api/create-db`, and `/api/delete-db` are other names for `/`.
+
+**Formats.**  `Content-Type` can be `application/edn`, `application/transit+json` (also the default without the header), or `application/transit+msgpack`.  The reply uses the format that `Accept` prefers, else the request's.  Transit instants are milliseconds; EDN instants keep microseconds.
+
+### Databases
+
+A "database" is a mentat [store](multi-tenancy.md) in the PostgreSQL database mentatd connects to.  An operation uses the store that `:db-name` in its `:args` names, else the one its `:connection-id` came from, else the default store.
+
+| Operation | `:args` | Result |
+|-----------|---------|--------|
+| `:list-dbs` | | the store names |
+| `:create-db` | `:db-name` | `true`, or `false` if it exists |
+| `:delete-db` | `:db-name` | `true`, or `false` if there is none.  Deletes all its data. |
+| `:connect` | `:db-name` | `{:connection-id ... :db-name ... :status "connected"}` |
+| `:db` | | `{:db-id ... :basis-t t :t t :next-t ... :db-name ...}` |
+| `:basis-t` | | the newest transaction id |
+| `:db-stats` | | counts of datoms, transactions, and attributes |
+
+A `:db-id` stands for the store as of that moment.  Pass it to `:q`, `:pull`, or `:pull-many` to make several reads agree with each other.  It doesn't expire.  A transaction that was committing at the very moment of `:db` can still show up in later reads of that `:db-id`; reads that need an exact snapshot belong in one query, or in a PostgreSQL transaction.
+
+### Reading
+
+| Operation | `:args` |
+|-----------|---------|
+| `:q` | `:query`, `:args` (one value per `:in` binding, without `$`), `:limit`, `:offset`, `:timeout` in milliseconds, `:db-id` |
+| `:as-of`, `:since` | as `:q`, and `:t`, a transaction id |
+| `:history` | as `:q`; see [time travel](time-travel.md) |
+| `:pull` | `:pattern`, `:entity-id`, `:db-id` |
+| `:pull-many` | `:pattern`, `:entity-ids`, `:db-id` |
+| `:datoms` | `:index` (`:eavt`, `:aevt`, `:avet`, or `:vaet`), `:components`, `:limit` |
+| `:index-range` | `:attrid`, `:start` (included), `:end` (excluded), `:limit` |
+| `:tx-range` | `:start` (included), `:end` (excluded) |
+| `:entid` | `:ident` |
+| `:ident` | `:entid` |
+
+Queries, patterns, and transaction data can be EDN data, or a string that holds EDN.
+
+`:datoms` and `:index-range` return current datoms as `[e a v tx true]`, in index order.  `:components` are the leading parts of the index, so `{:index :avet :components [:person/age 30]}` finds everyone aged 30.  `:tx-range` returns `{:t tx :data [datom ...]}` for each transaction, retractions included.
+
+### Writing
+
+| Operation | `:args` | Result |
+|-----------|---------|--------|
+| `:transact` | `:tx-data` | `{:db-before {:basis-t ...} :db-after {:basis-t ...} :tx-data [...] :tempids {...}}` |
+| `:with` | `:tx-data` | the same, without saving anything |
+
+mentatd retries a transaction up to three times when it conflicts with another one.
+
+### Errors
+
+A request that mentatd could read gets HTTP status 200, and an error says so in the body:
+
+```edn
+{:error {:cognitect.anomalies/category :cognitect.anomalies/incorrect
+         :cognitect.anomalies/message ":db.error/unknown-attribute Attribute :person/nmae is not registered in the schema. ..."
+         :db/error :db.error/unknown-attribute}}
+```
+
+| Category | Meaning |
+|----------|---------|
+| `incorrect` | the request is wrong; the message says how |
+| `not-found` | no such store, ident, or entity |
+| `forbidden` | the database role isn't allowed to do this |
+| `unavailable` | no database connection, or a conflict that outlasted the retries; try again later |
+| `interrupted` | the time limit ran out |
+| `fault` | a bug, or damaged data |
+
+After more than 50 failures to reach the database within a minute, mentatd refuses requests until the minute is over (`[circuit_breaker] error_threshold` and `window_secs`).  Requests that the database rejects don't count.
+
+## Streaming
+
+`POST /stream/query` takes a `:q`, `:as-of`, `:since`, or `:history` request and answers with Server-Sent Events: `columns`, then `batch` with up to 1000 rows each, then `done`; or `error`.  The data of each event is EDN.  PostgreSQL computes the whole result before the first batch, so streaming saves memory in the client, not in the server.
+
+## WebSocket
+
+`GET /ws` upgrades to a WebSocket.  Text messages hold requests in Transit+JSON or EDN, and binary messages hold Transit+MessagePack.  mentatd answers them in order with Transit+JSON text.  It greets the client with one message first, and closes a connection that has been silent for five minutes.  There is no server push; for change notifications use [subscriptions](sql-functions.md) in SQL.
+
+## Monitoring
+
+`GET /health` returns 200 when a query gets through to PostgreSQL within two seconds, and 503 otherwise.
+
+`GET /metrics` serves Prometheus metrics.  The most useful ones:
+
+| Metric | |
+|--------|---|
+| `mentatd_requests_total`, `mentatd_errors_total` | requests, and those that failed |
+| `mentatd_operation_duration_seconds{operation}` | latency for each operation |
+| `mentatd_connection_pool_size`, `_available`, `_waiting` | connections open, idle, and waited for |
+| `mentatd_transaction_conflicts_total`, `mentatd_transaction_retry_exhausted_total` | conflicts, and those that outlasted the retries |

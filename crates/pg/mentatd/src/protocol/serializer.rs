@@ -1,16 +1,18 @@
-use super::{Anomaly, Response, ResponseValue};
+//! EDN replies.
+
+use super::{Response, ResponseValue};
 use std::fmt::Write;
 
-pub fn serialize_response(response: &Response) -> String {
-    match response {
-        Response::Success { result } => {
-            let mut output = String::from("{:result ");
-            serialize_value(result, &mut output);
-            output.push('}');
-            output
-        }
-        Response::Error { anomaly } => serialize_anomaly(anomaly),
+/// Serialize a reply as EDN, with the request's `:request-id` if it had one.
+pub fn serialize_response(response: &Response, request_id: Option<&str>) -> String {
+    let mut output = String::from("{");
+    for (i, (key, value)) in response.entries(request_id).iter().enumerate() {
+        let space = if i > 0 { " " } else { "" };
+        write!(output, "{space}:{key} ").ok();
+        serialize_value(value, &mut output);
     }
+    output.push('}');
+    output
 }
 
 fn serialize_value(value: &ResponseValue, output: &mut String) {
@@ -28,11 +30,13 @@ fn serialize_value(value: &ResponseValue, output: &mut String) {
             write!(output, "{}", i).ok();
         }
         ResponseValue::Float(f) => {
-            // EDN floats: if the value has no fractional part, append .0
-            if f.fract() == 0.0 && f.is_finite() {
-                write!(output, "{:.1}", f).ok();
+            if f.is_finite() {
+                // Debug keeps the ".0" of a whole number and prints an exponent.
+                write!(output, "{:?}", f).ok();
+            } else if f.is_nan() {
+                output.push_str("##NaN");
             } else {
-                write!(output, "{}", f).ok();
+                output.push_str(if *f > 0.0 { "##Inf" } else { "##-Inf" });
             }
         }
         ResponseValue::Keyword(k) => {
@@ -40,19 +44,19 @@ fn serialize_value(value: &ResponseValue, output: &mut String) {
             output.push_str(k);
         }
         ResponseValue::Instant(micros) => {
-            // EDN instant: #inst "ISO-8601"
-            let secs = micros / 1_000_000;
-            let remainder_micros = (micros % 1_000_000).unsigned_abs() as u32;
-            let nanos = remainder_micros * 1000;
-            if let Some(dt) = chrono::DateTime::from_timestamp(secs, nanos) {
-                write!(output, "#inst \"{}\"", dt.format("%Y-%m-%dT%H:%M:%S%.3fZ")).ok();
-            } else {
-                // Fallback: raw microseconds
-                write!(output, "#inst \"1970-01-01T00:00:00.000Z\"").ok();
-            }
+            match edn::DateTime::from_timestamp_micros(*micros) {
+                Some(t) if micros % 1000 == 0 => {
+                    write!(output, "#inst \"{}\"", t.format("%Y-%m-%dT%H:%M:%S%.3fZ")).ok()
+                }
+                Some(t) => write!(output, "#inst \"{}\"", t.format("%Y-%m-%dT%H:%M:%S%.6fZ")).ok(),
+                None => write!(output, "#instmicros {}", micros).ok(),
+            };
         }
         ResponseValue::Uuid(u) => {
             write!(output, "#uuid \"{}\"", u).ok();
+        }
+        ResponseValue::Bytes(b) => {
+            write!(output, "#bytes \"{}\"", hex::encode(b)).ok();
         }
         ResponseValue::List(items) => {
             output.push('(');
@@ -87,34 +91,15 @@ fn serialize_value(value: &ResponseValue, output: &mut String) {
             output.push('}');
         }
         ResponseValue::DbSnapshot { db_id, basis_t } => {
-            write!(output, "#datom/db [\"{}\" {}]", db_id, basis_t).ok();
+            write!(
+                output,
+                "#datom/db [\"{}\" {}]",
+                escape_string(db_id),
+                basis_t
+            )
+            .ok();
         }
     }
-}
-
-fn serialize_anomaly(anomaly: &Anomaly) -> String {
-    let mut output = String::from("{:error {");
-
-    write!(
-        output,
-        ":cognitect.anomalies/category {} ",
-        anomaly.category.as_keyword()
-    )
-    .ok();
-
-    write!(
-        output,
-        r#":cognitect.anomalies/message "{}""#,
-        escape_string(&anomaly.message)
-    )
-    .ok();
-
-    if let Some(db_error) = &anomaly.db_error {
-        write!(output, " :db/error :{}", db_error).ok();
-    }
-
-    output.push_str("}}");
-    output
 }
 
 fn escape_string(s: &str) -> String {
@@ -128,14 +113,14 @@ fn escape_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::AnomalyCategory;
+    use crate::protocol::{Anomaly, AnomalyCategory};
 
     #[test]
     fn test_serialize_string() {
         let response = Response::Success {
             result: ResponseValue::String("hello".to_string()),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, r#"{:result "hello"}"#);
     }
 
@@ -144,7 +129,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Boolean(true),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result true}");
     }
 
@@ -153,7 +138,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Integer(42),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result 42}");
     }
 
@@ -162,7 +147,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Nil,
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result nil}");
     }
 
@@ -171,7 +156,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Keyword("db/name".to_string()),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result :db/name}");
     }
 
@@ -183,7 +168,7 @@ mod tests {
                 ResponseValue::String("db2".to_string()),
             ]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, r#"{:result ["db1" "db2"]}"#);
     }
 
@@ -195,7 +180,7 @@ mod tests {
                 ResponseValue::String("Alice".to_string()),
             ]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, r#"{:result [10001 "Alice"]}"#);
     }
 
@@ -213,7 +198,7 @@ mod tests {
                 ]),
             ]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, r#"{:result [[10001 "Alice"] [10002 "Bob"]]}"#);
     }
 
@@ -225,7 +210,7 @@ mod tests {
                 ResponseValue::String("abc-123".to_string()),
             )]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, r#"{:result {:connection-id "abc-123"}}"#);
     }
 
@@ -247,7 +232,7 @@ mod tests {
                 ),
             ]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(
             output,
             r#"{:result {:tx-id 12345 :status "committed" :tx-instant nil}}"#
@@ -263,7 +248,7 @@ mod tests {
                 db_error: Some("db.error/not-found".to_string()),
             },
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert!(output.contains(":cognitect.anomalies/not-found"));
         assert!(output.contains("Database not found"));
         assert!(output.contains(":db.error/not-found"));
@@ -288,7 +273,7 @@ mod tests {
                 ResponseValue::Integer(3),
             ]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result (1 2 3)}");
     }
 
@@ -297,7 +282,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Vector(vec![]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result []}");
     }
 
@@ -306,7 +291,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Map(vec![]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result {}}");
     }
 
@@ -315,7 +300,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::List(vec![]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result ()}");
     }
 
@@ -325,7 +310,7 @@ mod tests {
         let mid = ResponseValue::Vector(vec![inner]);
         let outer = ResponseValue::Vector(vec![mid]);
         let response = Response::Success { result: outer };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result [[[42]]]}");
     }
 
@@ -337,7 +322,7 @@ mod tests {
                 ResponseValue::String("Alice".to_string()),
             )])]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, r#"{:result [{:name "Alice"}]}"#);
     }
 
@@ -346,7 +331,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::String("line1\nline2\ttab".to_string()),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert!(output.contains("\\n"));
         assert!(output.contains("\\t"));
     }
@@ -356,7 +341,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::String(r#"say "hello""#.to_string()),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert!(output.contains(r#"\""#));
     }
 
@@ -365,7 +350,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Integer(-42),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result -42}");
     }
 
@@ -374,7 +359,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Integer(i64::MAX),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert!(output.contains(&i64::MAX.to_string()));
     }
 
@@ -383,7 +368,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Boolean(false),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result false}");
     }
 
@@ -396,7 +381,7 @@ mod tests {
                 db_error: None,
             },
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert!(output.contains(":cognitect.anomalies/fault"));
         assert!(output.contains("internal error"));
         assert!(!output.contains(":db/error"));
@@ -421,7 +406,7 @@ mod tests {
                     db_error: None,
                 },
             };
-            let output = serialize_response(&response);
+            let output = serialize_response(&response, None);
             assert!(
                 output.contains(expected),
                 "Expected output to contain '{}', got: {}",
@@ -440,7 +425,7 @@ mod tests {
                 db_error: None,
             },
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert!(output.contains(r#"\""#));
         assert!(output.contains("\\n"));
     }
@@ -450,7 +435,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::String(String::new()),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, r#"{:result ""}"#);
     }
 
@@ -459,7 +444,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Vector(vec![ResponseValue::Nil, ResponseValue::Nil]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result [nil nil]}");
     }
 
@@ -486,10 +471,10 @@ mod tests {
     #[test]
     fn test_serialize_float() {
         let response = Response::Success {
-            result: ResponseValue::Float(3.14),
+            result: ResponseValue::Float(2.75),
         };
-        let output = serialize_response(&response);
-        assert_eq!(output, "{:result 3.14}");
+        let output = serialize_response(&response, None);
+        assert_eq!(output, "{:result 2.75}");
     }
 
     #[test]
@@ -498,7 +483,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Float(42.0),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(output, "{:result 42.0}");
     }
 
@@ -509,7 +494,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Instant(micros),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert!(
             output.starts_with("{:result #inst \""),
             "Output: {}",
@@ -532,7 +517,7 @@ mod tests {
         let response = Response::Success {
             result: ResponseValue::Uuid("550e8400-e29b-41d4-a716-446655440000".to_string()),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert_eq!(
             output,
             "{:result #uuid \"550e8400-e29b-41d4-a716-446655440000\"}"
@@ -574,7 +559,7 @@ mod tests {
                 ),
             ]),
         };
-        let output = serialize_response(&response);
+        let output = serialize_response(&response, None);
         assert!(
             output.contains(":db-before {:basis-t 100}"),
             "EDN: {}",

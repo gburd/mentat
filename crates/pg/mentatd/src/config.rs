@@ -16,8 +16,6 @@ pub struct Config {
     pub database: DatabaseConfig,
     pub logging: LoggingConfig,
     #[serde(default)]
-    pub cache: CacheConfig,
-    #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
 }
 
@@ -27,6 +25,8 @@ pub struct ServerConfig {
     pub host: String,
     #[serde(default = "default_port")]
     pub port: u16,
+    /// Seconds a request may spend waiting for a connection, and again
+    /// running in the database.
     #[serde(default = "default_timeout")]
     pub timeout: u64,
     /// Optional API key for request authentication.
@@ -45,6 +45,8 @@ pub struct ServerConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DatabaseConfig {
+    /// A PostgreSQL URL or `key=value` string. `sslmode` takes libpq's
+    /// `disable`, `prefer`, `require`, `verify-ca` and `verify-full`.
     pub connection_string: String,
     #[serde(default = "default_pool_size")]
     pub pool_size: usize,
@@ -58,16 +60,6 @@ pub struct LoggingConfig {
     pub level: String,
     #[serde(default = "default_log_format")]
     pub format: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CacheConfig {
-    #[serde(default = "default_cache_enabled")]
-    pub enabled: bool,
-    #[serde(default = "default_cache_capacity")]
-    pub capacity: usize,
-    #[serde(default = "default_cache_ttl_secs")]
-    pub ttl_secs: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -97,28 +89,6 @@ fn default_cb_window_secs() -> u64 {
     60
 }
 
-impl Default for CacheConfig {
-    fn default() -> Self {
-        Self {
-            enabled: default_cache_enabled(),
-            capacity: default_cache_capacity(),
-            ttl_secs: default_cache_ttl_secs(),
-        }
-    }
-}
-
-fn default_cache_enabled() -> bool {
-    true
-}
-
-fn default_cache_capacity() -> usize {
-    1000
-}
-
-fn default_cache_ttl_secs() -> u64 {
-    300
-}
-
 fn default_host() -> String {
     "127.0.0.1".to_string()
 }
@@ -132,7 +102,7 @@ fn default_timeout() -> u64 {
 }
 
 fn default_pool_size() -> usize {
-    100 // Increased from 10 to 100 for better concurrency (Phase 0 optimization)
+    100
 }
 
 fn default_max_lifetime() -> u64 {
@@ -202,20 +172,6 @@ impl Config {
                 level: std::env::var("RUST_LOG").unwrap_or_else(|_| default_log_level()),
                 format: std::env::var("LOG_FORMAT").unwrap_or_else(|_| default_log_format()),
             },
-            cache: CacheConfig {
-                enabled: std::env::var("MENTATD_CACHE_ENABLED")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(default_cache_enabled),
-                capacity: std::env::var("MENTATD_CACHE_CAPACITY")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(default_cache_capacity),
-                ttl_secs: std::env::var("MENTATD_CACHE_TTL")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(default_cache_ttl_secs),
-            },
             circuit_breaker: CircuitBreakerConfig {
                 error_threshold: std::env::var("MENTATD_CB_THRESHOLD")
                     .ok()
@@ -240,9 +196,6 @@ mod tests {
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.server.port, 8080);
         assert_eq!(config.database.pool_size, 100);
-        assert!(config.cache.enabled);
-        assert_eq!(config.cache.capacity, 1000);
-        assert_eq!(config.cache.ttl_secs, 300);
     }
 
     #[test]
@@ -277,14 +230,6 @@ mod tests {
     }
 
     #[test]
-    fn test_cache_config_default() {
-        let cache = CacheConfig::default();
-        assert!(cache.enabled);
-        assert_eq!(cache.capacity, 1000);
-        assert_eq!(cache.ttl_secs, 300);
-    }
-
-    #[test]
     fn test_config_from_toml_string() {
         let toml_str = r#"
             [server]
@@ -301,10 +246,6 @@ mod tests {
             level = "debug"
             format = "json"
 
-            [cache]
-            enabled = false
-            capacity = 500
-            ttl_secs = 120
         "#;
 
         let config: Config = toml::from_str(toml_str).expect("should parse");
@@ -319,9 +260,6 @@ mod tests {
         assert_eq!(config.database.max_lifetime_secs, 3600);
         assert_eq!(config.logging.level, "debug");
         assert_eq!(config.logging.format, "json");
-        assert!(!config.cache.enabled);
-        assert_eq!(config.cache.capacity, 500);
-        assert_eq!(config.cache.ttl_secs, 120);
     }
 
     #[test]
@@ -340,9 +278,6 @@ mod tests {
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.server.port, 8080);
         assert_eq!(config.database.pool_size, 100);
-        // Cache should use Default impl
-        assert!(config.cache.enabled);
-        assert_eq!(config.cache.capacity, 1000);
     }
 
     #[test]

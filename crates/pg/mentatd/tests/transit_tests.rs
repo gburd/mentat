@@ -12,9 +12,6 @@
 // - Content-type negotiation (Accept header parsing)
 // - MessagePack binary format basics
 //
-// Reference: tests/datomic_compatibility/README.md Section 1 (Wire Protocol)
-
-mod helpers;
 
 // ============================================================================
 // Section 1: Transit+JSON Serialization
@@ -33,7 +30,7 @@ mod transit_json_tests {
             result: ResponseValue::Nil,
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result",null]"#
         );
     }
@@ -45,7 +42,7 @@ mod transit_json_tests {
             result: ResponseValue::Boolean(true),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result",true]"#
         );
     }
@@ -56,7 +53,7 @@ mod transit_json_tests {
             result: ResponseValue::Boolean(false),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result",false]"#
         );
     }
@@ -68,7 +65,7 @@ mod transit_json_tests {
             result: ResponseValue::String("hello world".to_string()),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result","hello world"]"#
         );
     }
@@ -79,7 +76,10 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Integer(42),
         };
-        assert_eq!(serialize_transit_json(&response), r#"["^ ","~:result",42]"#);
+        assert_eq!(
+            serialize_transit_json(&response, None),
+            r#"["^ ","~:result",42]"#
+        );
     }
 
     #[test]
@@ -87,7 +87,10 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Integer(0),
         };
-        assert_eq!(serialize_transit_json(&response), r#"["^ ","~:result",0]"#);
+        assert_eq!(
+            serialize_transit_json(&response, None),
+            r#"["^ ","~:result",0]"#
+        );
     }
 
     #[test]
@@ -96,7 +99,7 @@ mod transit_json_tests {
             result: ResponseValue::Integer(-100),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result",-100]"#
         );
     }
@@ -108,7 +111,7 @@ mod transit_json_tests {
             result: ResponseValue::Integer(9_999_999_999),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result","~i9999999999"]"#
         );
     }
@@ -119,7 +122,7 @@ mod transit_json_tests {
             result: ResponseValue::Integer(-3_000_000_000),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result","~i-3000000000"]"#
         );
     }
@@ -130,14 +133,14 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Integer(2_147_483_647),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result",2147483647]"#);
 
         // One beyond i32 max
         let response = Response::Success {
             result: ResponseValue::Integer(2_147_483_648),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result","~i2147483648"]"#);
     }
 
@@ -150,7 +153,7 @@ mod transit_json_tests {
             result: ResponseValue::Keyword("name".to_string()),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result","~:name"]"#
         );
     }
@@ -161,7 +164,7 @@ mod transit_json_tests {
             result: ResponseValue::Keyword("db/ident".to_string()),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result","~:db/ident"]"#
         );
     }
@@ -172,7 +175,7 @@ mod transit_json_tests {
             result: ResponseValue::Keyword("person/first-name".to_string()),
         };
         assert_eq!(
-            serialize_transit_json(&response),
+            serialize_transit_json(&response, None),
             r#"["^ ","~:result","~:person/first-name"]"#
         );
     }
@@ -185,7 +188,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Uuid("550e8400-e29b-41d4-a716-446655440000".to_string()),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(
             json,
             r#"["^ ","~:result","~u550e8400-e29b-41d4-a716-446655440000"]"#
@@ -201,7 +204,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Instant(1_714_000_000_000),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result","~m1714000000"]"#);
     }
 
@@ -210,10 +213,10 @@ mod transit_json_tests {
     #[test]
     fn test_float_with_fraction() {
         let response = Response::Success {
-            result: ResponseValue::Float(3.14),
+            result: ResponseValue::Float(2.75),
         };
-        let json = serialize_transit_json(&response);
-        assert!(json.contains("3.14"));
+        let json = serialize_transit_json(&response, None);
+        assert!(json.contains("2.75"));
     }
 
     #[test]
@@ -221,7 +224,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Float(42.0),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("42.0"));
     }
 
@@ -231,7 +234,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Float(f64::NAN),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~zNaN\""));
     }
 
@@ -240,7 +243,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Float(f64::INFINITY),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~zINF\""));
     }
 
@@ -249,7 +252,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Float(f64::NEG_INFINITY),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~z-INF\""));
     }
 
@@ -261,7 +264,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::String("~special".to_string()),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result","~~special"]"#);
     }
 
@@ -271,7 +274,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::String("^caret".to_string()),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result","~^caret"]"#);
     }
 
@@ -281,7 +284,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::String(r#"say "hello""#.to_string()),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains(r#"say \"hello\""#));
     }
 
@@ -291,7 +294,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::String("line1\nline2".to_string()),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("line1\\nline2"));
     }
 
@@ -307,7 +310,7 @@ mod transit_json_tests {
                 ResponseValue::Boolean(true),
             ]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result",[1,"two",true]]"#);
     }
 
@@ -317,7 +320,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Vector(vec![]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result",[]]"#);
     }
 
@@ -327,7 +330,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::List(vec![ResponseValue::Integer(1), ResponseValue::Integer(2)]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result",["~#list",[1,2]]]"#);
     }
 
@@ -340,7 +343,7 @@ mod transit_json_tests {
                 ResponseValue::String("Alice".to_string()),
             )]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result",["^ ","~:name","Alice"]]"#);
     }
 
@@ -350,7 +353,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Map(vec![]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result",["^ "]]"#);
     }
 
@@ -369,7 +372,7 @@ mod transit_json_tests {
                 ),
             ]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~:db/id\",42"));
         assert!(json.contains("\"~:person/name\",\"Alice\""));
     }
@@ -391,7 +394,7 @@ mod transit_json_tests {
                 ]),
             ]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result",[[10001,"Alice"],[10002,"Bob"]]]"#);
     }
 
@@ -413,7 +416,7 @@ mod transit_json_tests {
                 ),
             ]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~:chunks\",[[1,2]]"));
         assert!(json.contains("\"~:total-count\",2"));
     }
@@ -428,7 +431,7 @@ mod transit_json_tests {
                 basis_t: 1000042,
             },
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("~#db"));
         assert!(json.contains("snap-123"));
         assert!(json.contains("1000042"));
@@ -446,7 +449,7 @@ mod transit_json_tests {
                 db_error: Some("db.error/not-found".to_string()),
             },
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~:cognitect.anomalies/category\""));
         assert!(json.contains("\"~:cognitect.anomalies/not-found\""));
         assert!(json.contains("\"~:cognitect.anomalies/message\""));
@@ -465,7 +468,7 @@ mod transit_json_tests {
                 db_error: None,
             },
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~:cognitect.anomalies/incorrect\""));
         assert!(json.contains("Bad request"));
         assert!(!json.contains("~:db/error"));
@@ -490,7 +493,7 @@ mod transit_json_tests {
                     db_error: None,
                 },
             };
-            let json = serialize_transit_json(&response);
+            let json = serialize_transit_json(&response, None);
             let expected = format!("\"~:cognitect.anomalies/{}\"", name);
             assert!(
                 json.contains(&expected),
@@ -518,7 +521,7 @@ mod transit_json_tests {
                 ),
             ]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~:datoms\",5000"));
         assert!(json.contains("\"~:transactions\",42"));
     }
@@ -528,7 +531,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Integer(73),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result",73]"#);
     }
 
@@ -537,7 +540,7 @@ mod transit_json_tests {
         let response = Response::Success {
             result: ResponseValue::Keyword("person/name".to_string()),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert_eq!(json, r#"["^ ","~:result","~:person/name"]"#);
     }
 
@@ -555,7 +558,7 @@ mod transit_json_tests {
                 )]),
             ]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~:db/id\",42"));
         assert!(json.contains("\"~:db/id\",43"));
     }
@@ -581,7 +584,7 @@ mod transit_json_tests {
                 ),
             ]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~:chunks\""));
         assert!(json.contains("\"~:total-count\",2"));
         assert!(json.contains("\"~:chunk-size\",1000"));
@@ -598,7 +601,7 @@ mod transit_json_tests {
                 ResponseValue::Boolean(true),
             ])]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("42"));
         assert!(json.contains("73"));
         assert!(json.contains("\"Alice\""));
@@ -620,7 +623,7 @@ mod transit_json_tests {
                 ),
             ]),
         };
-        let json = serialize_transit_json(&response);
+        let json = serialize_transit_json(&response, None);
         assert!(json.contains("\"~:db-name\",\"my-db\""));
         assert!(json.contains("\"~:type\",\"~:datomic.client/connection\""));
     }
@@ -640,7 +643,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Integer(42),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert_eq!(bytes[0], 0x93, "Should start with fixarray(3)");
     }
 
@@ -650,7 +653,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Nil,
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(
             bytes.windows(2).any(|w| w == b"^ "),
             "Should contain cmap marker '^ '"
@@ -663,7 +666,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Nil,
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.windows(8).any(|w| w == b"~:result"));
     }
 
@@ -673,7 +676,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Nil,
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.contains(&0xC0));
     }
 
@@ -686,8 +689,8 @@ mod transit_msgpack_tests {
         let false_resp = Response::Success {
             result: ResponseValue::Boolean(false),
         };
-        assert!(serialize_transit_msgpack(&true_resp).contains(&0xC3));
-        assert!(serialize_transit_msgpack(&false_resp).contains(&0xC2));
+        assert!(serialize_transit_msgpack(&true_resp, None).contains(&0xC3));
+        assert!(serialize_transit_msgpack(&false_resp, None).contains(&0xC2));
     }
 
     /// Strings appear as byte content in the msgpack output.
@@ -696,7 +699,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::String("hello".to_string()),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.windows(5).any(|w| w == b"hello"));
     }
 
@@ -706,7 +709,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Keyword("db/name".to_string()),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.windows(9).any(|w| w == b"~:db/name"));
     }
 
@@ -716,7 +719,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Integer(1_000_000),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.contains(&0xCE));
     }
 
@@ -726,7 +729,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Integer(-100),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.contains(&0xD0));
     }
 
@@ -740,7 +743,7 @@ mod transit_msgpack_tests {
                 ResponseValue::Integer(3),
             ]),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         // Inner vector [1, 2, 3] should have fixarray(3) = 0x93
         assert!(bytes.contains(&0x93));
     }
@@ -755,7 +758,7 @@ mod transit_msgpack_tests {
                 db_error: None,
             },
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         let cat = b"cognitect.anomalies/fault";
         assert!(bytes.windows(cat.len()).any(|w| w == cat));
     }
@@ -770,7 +773,7 @@ mod transit_msgpack_tests {
                 db_error: None,
             },
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.windows(16).any(|w| w == b"entity not found"));
     }
 
@@ -780,7 +783,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Uuid("550e8400-e29b-41d4-a716-446655440000".to_string()),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.windows(3).any(|w| w == b"~u5"));
     }
 
@@ -790,7 +793,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::Instant(1_714_000_000_000),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.windows(2).any(|w| w == b"~m"));
     }
 
@@ -800,7 +803,7 @@ mod transit_msgpack_tests {
         let response = Response::Success {
             result: ResponseValue::List(vec![ResponseValue::Integer(1), ResponseValue::Integer(2)]),
         };
-        let bytes = serialize_transit_msgpack(&response);
+        let bytes = serialize_transit_msgpack(&response, None);
         assert!(bytes.windows(6).any(|w| w == b"~#list"));
     }
 }
@@ -810,209 +813,31 @@ mod transit_msgpack_tests {
 // ============================================================================
 
 mod content_type_tests {
-    use mentatd::protocol::transit_serializer::{
-        content_type_for_encoding, parse_accept_encoding, TransitEncoding,
-    };
+    use mentatd::protocol::Format;
 
     #[test]
-    fn test_accept_transit_json() {
-        assert_eq!(
-            parse_accept_encoding("application/transit+json"),
-            Some(TransitEncoding::Json)
-        );
-    }
-
-    #[test]
-    fn test_accept_transit_msgpack() {
-        assert_eq!(
-            parse_accept_encoding("application/transit+msgpack"),
-            Some(TransitEncoding::Msgpack)
-        );
-    }
-
-    #[test]
-    fn test_accept_edn_returns_none() {
-        assert_eq!(parse_accept_encoding("application/edn"), None);
-    }
-
-    #[test]
-    fn test_accept_wildcard_returns_none() {
-        assert_eq!(parse_accept_encoding("*/*"), None);
-    }
-
-    #[test]
-    fn test_accept_quality_negotiation() {
-        assert_eq!(
-            parse_accept_encoding(
-                "application/transit+json;q=0.8, application/transit+msgpack;q=1.0"
+    fn test_accept() {
+        for (accept, format) in [
+            ("application/transit+json", Some(Format::TransitJson)),
+            ("application/edn", Some(Format::Edn)),
+            ("*/*", None),
+            (
+                "application/transit+json;q=0.8, application/transit+msgpack",
+                Some(Format::TransitMsgpack),
             ),
-            Some(TransitEncoding::Msgpack)
-        );
-    }
-
-    #[test]
-    fn test_accept_json_preferred_by_quality() {
-        assert_eq!(
-            parse_accept_encoding(
-                "application/transit+json;q=1.0, application/transit+msgpack;q=0.5"
+            (
+                "application/edn;q=1.0, application/transit+json;q=0.9",
+                Some(Format::Edn),
             ),
-            Some(TransitEncoding::Json)
-        );
+        ] {
+            assert_eq!(Format::accepted(accept), format, "{accept}");
+        }
     }
 
     #[test]
-    fn test_accept_multiple_with_edn() {
-        // EDN is not a transit encoding, so the best transit one wins
-        assert_eq!(
-            parse_accept_encoding("application/edn;q=1.0, application/transit+json;q=0.9"),
-            Some(TransitEncoding::Json)
-        );
+    fn test_content_type() {
+        let json = "application/transit+json; charset=utf-8";
+        assert_eq!(Format::of_content_type(json), Format::TransitJson);
+        assert_eq!(Format::of_content_type("text/plain"), Format::Edn);
     }
-
-    #[test]
-    fn test_content_type_for_json() {
-        assert_eq!(
-            content_type_for_encoding(TransitEncoding::Json),
-            "application/transit+json"
-        );
-    }
-
-    #[test]
-    fn test_content_type_for_msgpack() {
-        assert_eq!(
-            content_type_for_encoding(TransitEncoding::Msgpack),
-            "application/transit+msgpack"
-        );
-    }
-}
-
-// ============================================================================
-// Section 4: Transit+MessagePack over HTTP Integration
-// ============================================================================
-
-use helpers::TestServer;
-
-#[tokio::test]
-async fn test_transit_msgpack_health_request() {
-    let server = TestServer::start().await;
-
-    // Build msgpack-encoded Transit request: ["^ ", "~:op", "~:health"]
-    let mut buf = Vec::new();
-    buf.push(0x93); // fixarray(3)
-    buf.push(0xa2); // fixstr(2)
-    buf.extend_from_slice(b"^ ");
-    buf.push(0xa4); // fixstr(4)
-    buf.extend_from_slice(b"~:op");
-    buf.push(0xa8); // fixstr(8)
-    buf.extend_from_slice(b"~:health");
-
-    let response = server.client.post_transit_msgpack("/", buf).await;
-    assert_eq!(response.status, 200);
-    assert_eq!(
-        response.content_type.as_deref(),
-        Some("application/transit+msgpack")
-    );
-    assert!(
-        !response.body.is_empty(),
-        "MessagePack response should not be empty"
-    );
-}
-
-#[tokio::test]
-async fn test_transit_msgpack_list_dbs_request() {
-    let server = TestServer::start().await;
-
-    // ["^ ", "~:op", "~:list-dbs"]
-    let mut buf = Vec::new();
-    buf.push(0x93);
-    buf.push(0xa2);
-    buf.extend_from_slice(b"^ ");
-    buf.push(0xa4);
-    buf.extend_from_slice(b"~:op");
-    buf.push(0xa9); // fixstr(9)
-    buf.extend_from_slice(b"~:list-dbs");
-
-    let response = server.client.post_transit_msgpack("/", buf).await;
-    assert_eq!(response.status, 200);
-    assert_eq!(
-        response.content_type.as_deref(),
-        Some("application/transit+msgpack")
-    );
-    assert!(!response.body.is_empty());
-}
-
-// ============================================================================
-// Section 5: Transit+JSON over HTTP Integration
-// ============================================================================
-
-#[tokio::test]
-async fn test_transit_json_health() {
-    let server = TestServer::start().await;
-    let response = server
-        .client
-        .post_transit_json("/", r#"["^ ","~:op","~:health"]"#)
-        .await;
-    assert_eq!(response.status, 200);
-    assert_eq!(
-        response.content_type.as_deref(),
-        Some("application/transit+json")
-    );
-    assert!(response.body.contains("result"));
-}
-
-#[tokio::test]
-async fn test_transit_json_list_dbs() {
-    let server = TestServer::start().await;
-    let response = server
-        .client
-        .post_transit_json("/", r#"["^ ","~:op","~:list-dbs"]"#)
-        .await;
-    assert_eq!(response.status, 200);
-    // Without a database, server returns anomaly error in Datomic format
-    assert!(
-        response.body.contains("~:result") || response.body.contains("~:error"),
-        "list-dbs should return ~:result or ~:error in Transit format: {}",
-        response.body
-    );
-}
-
-#[tokio::test]
-async fn test_transit_json_connect() {
-    let server = TestServer::start().await;
-    let response = server
-        .client
-        .post_transit_json(
-            "/",
-            r#"["^ ","~:op","~:connect","~:args",["^ ","~:db-name","postgres"]]"#,
-        )
-        .await;
-    assert_eq!(response.status, 200);
-    // Without a database, server returns anomaly error in Datomic format
-    assert!(
-        response.body.contains("~:result") || response.body.contains("~:error"),
-        "Connect should return ~:result or ~:error in Transit format: {}",
-        response.body
-    );
-}
-
-#[tokio::test]
-async fn test_transit_json_invalid_operation() {
-    let server = TestServer::start().await;
-    let response = server
-        .client
-        .post_transit_json("/", r#"["^ ","~:op","~:nonexistent-xyz"]"#)
-        .await;
-    assert_eq!(response.status, 200);
-    assert!(response.body.contains("error"));
-}
-
-#[tokio::test]
-async fn test_transit_json_malformed() {
-    let server = TestServer::start().await;
-    let response = server
-        .client
-        .post_transit_json("/", "this is not valid transit json")
-        .await;
-    assert_eq!(response.status, 200);
-    assert!(response.body.contains("error"));
 }
