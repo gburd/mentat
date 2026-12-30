@@ -3391,8 +3391,9 @@ pub(crate) fn get_store_id_from_schema(
         .into());
     };
 
+    // An aggregate always returns a row; Spi::get_one is an error on none.
     let store_id: Option<i64> = Spi::get_one_with_args(
-        "SELECT store_id FROM mentat.stores WHERE store_name = $1",
+        "SELECT pg_catalog.min(store_id) FROM mentat.stores WHERE store_name = $1",
         &[DatumWithOid::from(store_name)],
     )?;
 

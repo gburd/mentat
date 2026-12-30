@@ -2591,6 +2591,29 @@ mod tests {
         .expect("disconnect");
     }
 
+    // Every function that takes a store names an unknown one, instead of an
+    // SPI error or "relation ... does not exist".
+    #[pg_test]
+    fn an_unknown_store_is_store_not_found() {
+        setup();
+        for call in [
+            r#"t('nosuch', '[{:db/doc "x"}]')"#,
+            r#""with"('nosuch', '[{:db/doc "x"}]')"#,
+            "q('nosuch', '[:find ?e :where [?e :db/doc _]]', '{}'::jsonb)",
+            "pull('nosuch', '[*]', 100)",
+            "mentat_excise(ARRAY[1000001]::bigint[], 'nosuch')",
+        ] {
+            let err = text(&format!(
+                "SELECT pg_temp.capture({})",
+                pgrx::spi::quote_literal(&format!("SELECT {call}"))
+            ));
+            assert!(
+                err.contains(":db.error/store-not-found Store 'nosuch' not found."),
+                "{call}: {err}"
+            );
+        }
+    }
+
     // edn_t and t() record their transaction's tx, by schema, for the
     // subscription trigger's token (mentat.current_tx, transaction-local).
     #[pg_test]

@@ -223,6 +223,20 @@ impl SchemaCache {
             return;
         }
 
+        // A store that doesn't exist, not a missing relation. (Checks USAGE on
+        // the schema, as the load below would.)
+        // SAFETY: the C string outlives the call.
+        if unsafe { pg_sys::LookupExplicitNamespace(self.nsp_name.as_ptr(), true) }
+            == pg_sys::InvalidOid
+        {
+            error!(
+                "{}",
+                crate::error::MentatError::StoreNotFound {
+                    store_name: self.store_name.clone()
+                }
+            );
+        }
+
         let schema = &self.db_schema;
         let access_key = access_key();
         // Before loading: a load that fails halfway leaves what it read.

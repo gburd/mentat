@@ -277,9 +277,8 @@ fn resolve_store_id(schema_prefix: &str) -> Result<i64, Box<dyn std::error::Erro
     );
 
     store_id.ok_or_else(|| {
-        Box::new(MentatError::InvalidQuery {
-            message: format!("Store '{}' not found in mentat.stores", store_name),
-            suggestion: Some("Create the store first with mentat_create_store()".to_string()),
+        Box::new(MentatError::StoreNotFound {
+            store_name: store_name.to_string(),
         }) as Box<dyn std::error::Error + Send + Sync>
     })
 }
