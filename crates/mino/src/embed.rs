@@ -123,6 +123,13 @@ impl Interpreter {
         self.eval(src).map(|v| print_str(&v))
     }
 
+    /// Run `f` on the underlying [`Interp`] as one top-level eval: a fresh
+    /// step/heap budget covers everything `f` does. For a host that builds or
+    /// reads [`Value`]s itself instead of going through source text.
+    pub fn run<R>(&mut self, f: impl FnOnce(&mut Interp) -> Result<R, Throw>) -> Result<R, String> {
+        self.it.top_level(f).map_err(|t| t.to_string())
+    }
+
     /// Register a native primitive under `name`. A `ns/name` spelling binds a
     /// namespaced key; a bare name binds a bare key (matching the internal
     /// prim registration). This is how a host injects its own native

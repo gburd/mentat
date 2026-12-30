@@ -241,39 +241,29 @@ impl Printer {
     }
 }
 
-/// If `m` carries the `:mino/instant true` metadata marker, render its
+/// If `m` is an instant (see [`crate::instant`]), render its
 /// `#inst "YYYY-MM-DDTHH:MM:SS.mmm±HH:MM"` reader literal (ports print.c
-/// print_instant_literal); else None (fall through to the generic map printer).
-/// The component fields mirror clojure.instant/read-instant-date; missing
-/// fields take their documented defaults.
+/// print_instant_literal); else None (fall through to the generic map
+/// printer). Microseconds and nanoseconds print when there are any.
 fn instant_literal(m: &crate::collections::map::PMap) -> Option<String> {
-    use crate::symbol::Symbol;
-    // The marker lives in the map's metadata, not its entries.
-    let meta = m.meta.as_ref()?;
-    let marker = meta.get(&Value::Keyword(Symbol::namespaced("mino", "instant")))?;
-    if !marker.is_truthy() {
-        return None;
-    }
-    let field = |name: &str, dflt: i64| -> i64 {
-        match m.get(&Value::Keyword(Symbol::plain(name))) {
-            Some(Value::Int(n)) => *n,
-            _ => dflt,
-        }
+    let i = crate::instant::Instant::of(m)?;
+    let nanos = i.nanoseconds;
+    let fraction = match (nanos % 1_000_000, nanos % 1_000) {
+        (0, _) => format!("{:03}", nanos / 1_000_000),
+        (_, 0) => format!("{:06}", nanos / 1_000),
+        _ => format!("{nanos:09}"),
     };
-    let years = field("years", 1970);
-    let months = field("months", 1);
-    let days = field("days", 1);
-    let hours = field("hours", 0);
-    let minutes = field("minutes", 0);
-    let seconds = field("seconds", 0);
-    let nanos = field("nanoseconds", 0);
-    let osign = field("offset-sign", 1);
-    let ohours = field("offset-hours", 0);
-    let ominutes = field("offset-minutes", 0);
-    let millis = nanos / 1_000_000;
     Some(format!(
-        "#inst \"{years:04}-{months:02}-{days:02}T{hours:02}:{minutes:02}:{seconds:02}.{millis:03}{sign}{ohours:02}:{ominutes:02}\"",
-        sign = if osign < 0 { '-' } else { '+' },
+        "#inst \"{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{fraction}{}{:02}:{:02}\"",
+        i.years,
+        i.months,
+        i.days,
+        i.hours,
+        i.minutes,
+        i.seconds,
+        if i.offset_sign < 0 { '-' } else { '+' },
+        i.offset_hours,
+        i.offset_minutes,
     ))
 }
 

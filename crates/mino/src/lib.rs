@@ -7,6 +7,7 @@
 
 pub mod collections;
 pub mod depth;
+pub mod instant;
 pub mod symbol;
 pub mod value;
 

@@ -67,7 +67,11 @@ pub fn build_interpreter_for(store: &str, pinned: bool) -> mino_rs::Interpreter 
             stores: vec![store.to_string()],
             pinned,
         }));
-    mentat_script::install(&mut it, backend);
+    if pinned {
+        mentat_script::install_for_tx_fn(&mut it, backend);
+    } else {
+        mentat_script::install(&mut it, backend);
+    }
     it.set_limits(mino_rs::Limits {
         steps: Some(SCRIPT_MAX_STEPS.get() as u64),
         heap_bytes: Some(SCRIPT_MAX_HEAP_BYTES.get() as u64),
@@ -127,8 +131,7 @@ COMMENT ON FUNCTION public.mentat_eval(TEXT) IS 'Deprecated since 1.9.0: use edn
 struct PgBackend {
     stores: Vec<String>,
     /// A transaction function's backend: `stores` stays `[its store]`, so
-    /// every handle and db value reaches that store or none, and
-    /// transact/with are refused (it returns tx-data instead).
+    /// every handle and db value reaches that store or none.
     pinned: bool,
 }
 
@@ -141,20 +144,6 @@ impl PgBackend {
             .and_then(|i| self.stores.get(i))
             .map(String::as_str)
             .ok_or_else(|| format!("no open store for handle {conn}"))
-    }
-
-    /// Issue #405: a tx-fn transacting its own store re-ran itself until the
-    /// stack depth limit. Datomic's tx-fns can't transact either.
-    fn refuse_if_pinned(&self) -> Result<(), String> {
-        if self.pinned {
-            return Err(
-                ":db.error/txfn-transact a transaction function can't transact or \
-                        call with: return the tx-data, and it is added to the transaction \
-                        that invoked the function"
-                    .into(),
-            );
-        }
-        Ok(())
     }
 }
 
@@ -201,13 +190,11 @@ impl ScriptBackend for PgBackend {
     }
 
     fn transact(&mut self, conn: i64, edn: &str) -> Result<TxReport, String> {
-        self.refuse_if_pinned()?;
         let report = super::transact::t(self.store(conn)?, edn).map_err(|e| e.to_string())?;
         json_to_tx_report(&report)
     }
 
     fn with(&mut self, db: &DbRef, edn: &str) -> Result<(i64, TxReport), String> {
-        self.refuse_if_pinned()?;
         let report = super::transact::mentat_with_store(self.store(db.conn)?, edn)
             .map_err(|e| e.to_string())?;
         let j: J = serde_json::from_str(&report).map_err(|e| format!("bad engine JSON: {e}"))?;
@@ -328,38 +315,25 @@ impl ScriptBackend for PgBackend {
         Ok(Value::Vector(Gc::new(PVec::from_vec(tuples))))
     }
 
-    fn resolve_eid(&self, db: &DbRef, arg: &Value) -> Result<i64, String> {
+    fn resolve_eid(&self, db: &DbRef, arg: &edn::Value) -> Result<i64, String> {
         match arg {
-            Value::Int(n) => Ok(*n),
-            Value::Keyword(sym) => {
-                let ident = sym_to_kw_str(sym);
-                crate::cache::get_cache_for_store(self.store(db.conn)?)
-                    .resolve_ident(&ident)
-                    .ok_or_else(|| format!("unknown ident {ident}"))
-            }
-            Value::Vector(v) if v.len() == 2 => {
-                // Lookup ref [:attr val] -> [:find ?e . :where [?e :attr val]].
-                let attr = v.nth(0).unwrap();
-                let val = v.nth(1).unwrap();
-                let attr_kw = match attr {
-                    Value::Keyword(sym) => sym_to_kw_str(sym),
-                    _ => return Err("lookup-ref attr must be a keyword".into()),
-                };
-                let query = format!(
-                    "[:find ?e . :where [?e {attr_kw} {}]]",
-                    mino_rs::printer::print_str(val)
-                );
+            edn::Value::Integer(n) => Ok(*n),
+            edn::Value::Keyword(kw) => crate::cache::get_cache_for_store(self.store(db.conn)?)
+                .resolve_ident(&kw.to_string())
+                .ok_or_else(|| format!("unknown ident {kw}")),
+            edn::Value::Vector(v) if v.len() == 2 => {
+                let (attr, val) = (&v[0], &v[1]);
+                if !matches!(attr, edn::Value::Keyword(_)) {
+                    return Err("lookup-ref attr must be a keyword".into());
+                }
+                let query = format!("[:find ?e . :where [?e {attr} {val}]]");
                 let out = run_q(self.store(db.conn)?, &query, temporal_inputs(db))?;
-                out.get("result").and_then(J::as_i64).ok_or_else(|| {
-                    format!(
-                        "lookup-ref {} resolved to no entity",
-                        mino_rs::printer::print_str(arg)
-                    )
-                })
+                out.get("result")
+                    .and_then(J::as_i64)
+                    .ok_or_else(|| format!("lookup-ref {arg} resolved to no entity"))
             }
             _ => Err(format!(
-                "eid must be an integer, ident keyword, or [:attr val] lookup-ref, got {}",
-                mino_rs::printer::print_str(arg)
+                "eid must be an integer, ident keyword, or [:attr val] lookup-ref, got {arg}"
             )),
         }
     }
@@ -496,15 +470,6 @@ fn kw_from_str(s: &str) -> Symbol {
     }
 }
 
-/// `:ns/name` / `:name` text for a mino keyword symbol (the ABI fed to the
-/// engine).
-fn sym_to_kw_str(sym: &Symbol) -> String {
-    match sym.ns.as_deref() {
-        Some(ns) => format!(":{ns}/{}", sym.name),
-        None => format!(":{}", sym.name),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pure-value-conversion unit tests (no Postgres/SPI). These exercise the JSON
 // -> mino bridge, which is the non-trivial logic that stays in this module.
@@ -600,15 +565,6 @@ mod value_tests {
         let s = edn(&json_to_mino(&j));
         assert!(s.starts_with('['), "{s}");
         assert!(s.contains(":a 1") && s.contains(":a 2"), "{s}");
-    }
-
-    #[test]
-    fn keyword_arg_prints_back_as_ident_text() {
-        assert_eq!(
-            sym_to_kw_str(&Symbol::namespaced("person", "name")),
-            ":person/name"
-        );
-        assert_eq!(sym_to_kw_str(&Symbol::plain("name")), ":name");
     }
 
     #[test]

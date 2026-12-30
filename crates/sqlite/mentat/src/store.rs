@@ -109,18 +109,11 @@ impl Store {
             // changing every store's bootstrap.
             self.transact_raw(DB_FN_ATTRIBUTE)?;
         }
-        // Only a store that has (or is about to have) `:db/fn` can hold a
-        // transaction function, so other stores skip the interpreter entirely.
+        // Without `:db/fn` before this transaction there are no functions.
         #[cfg(feature = "mino")]
-        if has_db_fn_attr || transaction.contains(":db/fn") {
-            // ponytail: swaps in a throwaway in-memory Store (~ms) to move this
-            // one into the script backend; only paid by transactions that could
-            // invoke a function. Borrowing it instead needs a non-'static
-            // ScriptBackend.
-            let store = std::mem::replace(self, Store::open("")?);
-            let (store, expanded) = crate::script::expand_tx_fns(store, transaction);
-            *self = store;
-            return expanded.map_err(public_traits::errors::MentatError::TransactionFunction);
+        if has_db_fn_attr {
+            return crate::script::expand_tx_fns(self, transaction)
+                .map_err(public_traits::errors::MentatError::TransactionFunction);
         }
         Ok(transaction.to_string())
     }

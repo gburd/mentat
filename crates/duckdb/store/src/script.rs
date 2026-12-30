@@ -182,40 +182,29 @@ impl ScriptBackend for DuckBackend {
         Ok(Value::Vector(Gc::new(PVec::from_vec(tuples))))
     }
 
-    fn resolve_eid(&self, db: &DbRef, arg: &Value) -> Result<i64, String> {
+    fn resolve_eid(&self, db: &DbRef, arg: &edn::Value) -> Result<i64, String> {
         match arg {
-            Value::Int(n) => Ok(*n),
-            Value::Keyword(sym) => {
-                let kw = sym_to_keyword(sym);
-                let schema = self
-                    .store(db.conn)?
-                    .current_schema()
-                    .map_err(|e| e.to_string())?;
-                schema
-                    .get_entid(&kw)
-                    .map(|k| k.0)
-                    .ok_or_else(|| format!("unknown ident {kw}"))
-            }
-            Value::Vector(v) if v.len() == 2 => {
-                let attr_kw = match v.nth(0).unwrap() {
-                    Value::Keyword(sym) => sym_to_keyword(sym),
-                    _ => return Err("lookup-ref attr must be a keyword".into()),
-                };
-                let query = format!(
-                    "[:find ?e . :where [?e {attr_kw} {}]]",
-                    mino_rs::printer::print_str(v.nth(1).unwrap())
-                );
+            edn::Value::Integer(n) => Ok(*n),
+            edn::Value::Keyword(kw) => self
+                .store(db.conn)?
+                .current_schema()
+                .map_err(|e| e.to_string())?
+                .get_entid(kw)
+                .map(|k| k.0)
+                .ok_or_else(|| format!("unknown ident {kw}")),
+            edn::Value::Vector(v) if v.len() == 2 => {
+                let (attr, val) = (&v[0], &v[1]);
+                if !matches!(attr, edn::Value::Keyword(_)) {
+                    return Err("lookup-ref attr must be a keyword".into());
+                }
+                let query = format!("[:find ?e . :where [?e {attr} {val}]]");
                 match self.query(db, &query, &[])?.results {
                     QueryResults::Scalar(Some(Binding::Scalar(TypedValue::Ref(e)))) => Ok(e),
-                    _ => Err(format!(
-                        "lookup-ref {} resolved to no entity",
-                        mino_rs::printer::print_str(arg)
-                    )),
+                    _ => Err(format!("lookup-ref {arg} resolved to no entity")),
                 }
             }
             _ => Err(format!(
-                "eid must be an integer, ident keyword, or [:attr val] lookup-ref, got {}",
-                mino_rs::printer::print_str(arg)
+                "eid must be an integer, ident keyword, or [:attr val] lookup-ref, got {arg}"
             )),
         }
     }
@@ -283,12 +272,16 @@ fn expand_tx_fns(
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(mentat_script::txfn::DEFAULT_MAX_DEPTH);
-    let mut it = interpreter(conn, store);
+    let mut interpreter = None;
     let expanded = mentat_script::txfn::expand_str(
         edn,
         max_depth,
         |ident| db_fn_source(s, ident),
-        |form| it.eval_to_string(form),
+        |source, args| {
+            let it = interpreter
+                .get_or_insert_with(|| build(conn, store, mentat_script::install_for_tx_fn));
+            mentat_script::txfn::call(it, source, args)
+        },
     )
     .map_err(public_traits::errors::MentatError::TransactionFunction)?;
     Ok((false, expanded))
@@ -317,6 +310,14 @@ fn db_fn_source(s: &DuckStore<'_>, ident: &str) -> Result<Option<String>, String
 /// A sandboxed, limited interpreter with the `mentat.store/*` prims over
 /// DuckDB stores; a no-arg `(mentat.store/open)` opens `store`.
 pub fn interpreter(conn: &'static dyn SqlConn, store: &str) -> mino_rs::Interpreter {
+    build(conn, store, mentat_script::install)
+}
+
+fn build(
+    conn: &'static dyn SqlConn,
+    store: &str,
+    install: fn(&mut mino_rs::Interpreter, std::rc::Rc<RefCell<dyn ScriptBackend>>),
+) -> mino_rs::Interpreter {
     let mut it = mino_rs::Interpreter::sandboxed();
     it.set_limits(SCRIPT_LIMITS);
     let backend = std::rc::Rc::new(RefCell::new(DuckBackend {
@@ -325,7 +326,7 @@ pub fn interpreter(conn: &'static dyn SqlConn, store: &str) -> mino_rs::Interpre
         stores: RefCell::new(HashMap::new()),
         next_id: Cell::new(1),
     }));
-    mentat_script::install(&mut it, backend);
+    install(&mut it, backend);
     it
 }
 
@@ -388,15 +389,8 @@ fn typed_value(tv: TypedValue) -> Value {
         TypedValue::String(s) => mentat_script::str_val(s.as_str()),
         TypedValue::Keyword(k) => Value::Keyword(keyword_to_sym(&k)),
         TypedValue::Uuid(u) => mentat_script::values::uuid_value(&u.to_string()),
-        TypedValue::Instant(t) => mentat_script::inst_value(&t.to_rfc3339()),
+        TypedValue::Instant(t) => mentat_script::inst_value(&t),
         TypedValue::Bytes(b) => mentat_script::str_val(&format!("{b:?}")),
-    }
-}
-
-fn sym_to_keyword(sym: &Symbol) -> Keyword {
-    match sym.ns.as_deref() {
-        Some(ns) => Keyword::namespaced(ns, &*sym.name),
-        None => Keyword::plain(&*sym.name),
     }
 }
 

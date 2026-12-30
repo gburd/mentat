@@ -292,16 +292,13 @@ impl ScriptBackend for Fake {
         Ok(Value::Vector(Gc::new(PVec::from_vec(tuples))))
     }
 
-    fn resolve_eid(&self, db: &DbRef, arg: &Value) -> Result<i64, String> {
+    fn resolve_eid(&self, db: &DbRef, arg: &edn::Value) -> Result<i64, String> {
         match arg {
-            Value::Int(n) => Ok(*n),
-            Value::Vector(v) if v.len() == 2 => {
+            edn::Value::Integer(n) => Ok(*n),
+            edn::Value::Vector(v) if v.len() == 2 => {
                 // [:attr val] lookup ref.
-                let attr = match v.nth(0) {
-                    Some(Value::Keyword(s)) => kw_text(s),
-                    _ => return Err("lookup-ref attr must be a keyword".into()),
-                };
-                let val = v.nth(1).cloned().unwrap_or(Value::Nil);
+                let attr = v[0].to_string();
+                let val = mentat_script::from_edn(&v[1])?;
                 self.rows(db)
                     .iter()
                     .find(|(_, a, v)| *a == attr && print_str(v) == print_str(&val))

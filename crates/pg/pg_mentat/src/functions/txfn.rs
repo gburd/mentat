@@ -51,9 +51,11 @@ pub fn expand_user_tx_fns(value: edn::Value, qs: &str, store: &str) -> Result<ed
         value,
         TXFN_MAX_DEPTH.get().max(1) as usize,
         |ident| lookup_db_fn(qs, ident).map_err(|e| e.to_string()),
-        |form| {
-            it.get_or_insert_with(|| crate::functions::script::build_interpreter_for(store, true))
-                .eval_to_string(form)
+        |source, args| {
+            let it = it.get_or_insert_with(|| {
+                crate::functions::script::build_interpreter_for(store, true)
+            });
+            mentat_script::txfn::call(it, source, args)
         },
     )
     .map_err(|e| e.into())

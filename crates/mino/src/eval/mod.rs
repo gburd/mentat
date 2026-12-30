@@ -462,20 +462,37 @@ impl Interp {
     /// step/heap budget and clears a previous limit trip.
     pub fn eval_str(&mut self, src: &str) -> Result<Value, Throw> {
         if self.depth == 0 {
-            self.steps = 0;
-            self.heap = 0;
-            self.tripped = None;
+            return self.top_level(|it| it.eval_forms(src));
         }
+        self.eval_forms(src)
+    }
+
+    fn eval_forms(&mut self, src: &str) -> Result<Value, Throw> {
         let forms = read_all(src).map_err(|e| throw_str(&format!("read error: {e:?}")))?;
         let mut last = Value::Nil;
         let env = self.root.clone();
         for form in &forms {
             last = self.eval(form, &env)?;
         }
+        Ok(last)
+    }
+
+    /// Run `f` under a fresh step/heap budget. It holds one depth level, so an
+    /// [`Interp::eval_str`] inside `f` shares the budget instead of resetting it.
+    pub fn top_level<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, Throw>,
+    ) -> Result<R, Throw> {
+        self.steps = 0;
+        self.heap = 0;
+        self.tripped = None;
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
         // Safety net: a trip swallowed by some prim still fails the eval.
         match &self.tripped {
             Some(p) => Err(Throw(p.clone())),
-            None => Ok(last),
+            None => r,
         }
     }
 
@@ -512,7 +529,7 @@ impl Interp {
     /// Charge `elements` against the step budget and `bytes` against the heap
     /// budget BEFORE a bulk allocation, so an argument-driven size (`(range
     /// 1e11)`) fails up front instead of allocating.
-    pub(crate) fn charge(&mut self, elements: u64, bytes: u64) -> Result<(), Throw> {
+    pub fn charge(&mut self, elements: u64, bytes: u64) -> Result<(), Throw> {
         if let Some(p) = &self.tripped {
             return Err(Throw(p.clone()));
         }
@@ -532,7 +549,7 @@ impl Interp {
     }
 
     /// Charge `n` elements of `Value` (steps + `n * size_of::<Value>()` bytes).
-    pub(crate) fn charge_values(&mut self, n: usize) -> Result<(), Throw> {
+    pub fn charge_values(&mut self, n: usize) -> Result<(), Throw> {
         let n = n as u64;
         self.charge(n, n.saturating_mul(std::mem::size_of::<Value>() as u64))
     }

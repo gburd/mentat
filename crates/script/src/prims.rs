@@ -9,10 +9,9 @@ use std::rc::Rc;
 use mino_rs::collections::vector::PVec;
 use mino_rs::error::throw_str;
 use mino_rs::printer::print_str;
-use mino_rs::symbol::Symbol;
-use mino_rs::{Gc, Throw, Value};
+use mino_rs::{Gc, Interp, Throw, Value};
 
-use crate::values::{db_value, destructure_db, kw_ns, tx_report_value};
+use crate::values::{db_value, destructure_db, kw_ns, to_edn, tx_report_value};
 use crate::ScriptBackend;
 
 type Backend = Rc<RefCell<dyn ScriptBackend>>;
@@ -71,12 +70,12 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     // transact: (transact conn tx-data) -> tx report map. Commits.
     {
         let b = backend.clone();
-        it.register_prim_fn("mentat.store/transact", move |_it, args| {
+        it.register_prim_fn("mentat.store/transact", move |it, args| {
             let id = conn_handle("mentat.store/transact", args.first())?;
             let tx = args
                 .get(1)
                 .ok_or_else(|| throw_str("mentat.store/transact: expected (conn tx-data)"))?;
-            let edn = print_str(tx);
+            let edn = to_edn(it, tx)?.to_string();
             let report = thr("mentat.store/transact", b.borrow_mut().transact(id, &edn))?;
             // A tx-report carries its resulting basis as :mentat.store/db-after
             // (Datomic shape), so a committed transact and a speculative `with`
@@ -90,7 +89,7 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     // Speculative: does NOT commit.
     {
         let b = backend.clone();
-        it.register_prim_fn("mentat.store/with", move |_it, args| {
+        it.register_prim_fn("mentat.store/with", move |it, args| {
             let db = destructure_db("mentat.store/with", args.first())?;
             let tx = args
                 .get(1)
@@ -101,7 +100,7 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
                      basis, not an as-of/since db.",
                 ));
             }
-            let edn = print_str(tx);
+            let edn = to_edn(it, tx)?.to_string();
             let (basis_after, report) = thr("mentat.store/with", b.borrow_mut().with(&db, &edn))?;
             let db_after = db_value(db.conn, basis_after, None, None);
             let report_val = tx_report_value(&report, Some(db_after.clone()));
@@ -118,17 +117,17 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     // as-of/since handling is the backend's.
     for name in ["mentat.store/q", "mentat.store/q-once"] {
         let b = backend.clone();
-        it.register_prim_fn(name, move |_it, args| {
+        it.register_prim_fn(name, move |it, args| {
             let db = destructure_db("mentat.store/q", args.first())?;
             let query = args
                 .get(1)
                 .ok_or_else(|| throw_str("mentat.store/q: expected (db query & inputs)"))?;
-            let edn = print_str(query);
+            let edn = to_edn(it, query)?.to_string();
             let inputs = args
                 .get(2..)
                 .unwrap_or_default()
                 .iter()
-                .map(|v| input_json("mentat.store/q", v))
+                .map(|v| input_json("mentat.store/q", it, v))
                 .collect::<Result<Vec<_>, _>>()?;
             thr(
                 "mentat.store/q",
@@ -140,7 +139,7 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     // pull: (pull db eid pattern) -> a map, or (pull db [eids] pattern) -> vec.
     {
         let b = backend.clone();
-        it.register_prim_fn("mentat.store/pull", move |_it, args| {
+        it.register_prim_fn("mentat.store/pull", move |it, args| {
             let db = destructure_db("mentat.store/pull", args.first())?;
             let eid_arg = args
                 .get(1)
@@ -148,19 +147,21 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
             let pattern = args
                 .get(2)
                 .ok_or_else(|| throw_str("mentat.store/pull: expected (db eid pattern)"))?;
-            let pat_edn = print_str(pattern);
+            let pat_edn = to_edn(it, pattern)?.to_string();
             let be = b.borrow();
             match eid_arg {
                 Value::Vector(v) => {
                     let mut out = Vec::with_capacity(v.len());
                     for e in v.iter() {
-                        let eid = thr("mentat.store/pull", be.resolve_eid(&db, e))?;
+                        let e = to_edn(it, e)?;
+                        let eid = thr("mentat.store/pull", be.resolve_eid(&db, &e))?;
                         out.push(thr("mentat.store/pull", be.pull(&db, eid, &pat_edn))?);
                     }
                     Ok(Value::Vector(Gc::new(PVec::from_vec(out))))
                 }
                 other => {
-                    let eid = thr("mentat.store/pull", be.resolve_eid(&db, other))?;
+                    let e = to_edn(it, other)?;
+                    let eid = thr("mentat.store/pull", be.resolve_eid(&db, &e))?;
                     thr("mentat.store/pull", be.pull(&db, eid, &pat_edn))
                 }
             }
@@ -170,13 +171,14 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     // entity: (entity db eid) -> {:db/id eid, :attr v, ...}.
     {
         let b = backend.clone();
-        it.register_prim_fn("mentat.store/entity", move |_it, args| {
+        it.register_prim_fn("mentat.store/entity", move |it, args| {
             let db = destructure_db("mentat.store/entity", args.first())?;
             let eid_arg = args
                 .get(1)
                 .ok_or_else(|| throw_str("mentat.store/entity: expected (db eid)"))?;
+            let e = to_edn(it, eid_arg)?;
             let be = b.borrow();
-            let eid = thr("mentat.store/entity", be.resolve_eid(&db, eid_arg))?;
+            let eid = thr("mentat.store/entity", be.resolve_eid(&db, &e))?;
             thr("mentat.store/entity", be.entity(&db, eid))
         });
     }
@@ -184,7 +186,7 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     // read: (read db eid attr) -> the value(s) for that eid/attr.
     {
         let b = backend.clone();
-        it.register_prim_fn("mentat.store/read", move |_it, args| {
+        it.register_prim_fn("mentat.store/read", move |it, args| {
             let db = destructure_db("mentat.store/read", args.first())?;
             let eid_arg = args
                 .get(1)
@@ -192,9 +194,10 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
             let attr_arg = args
                 .get(2)
                 .ok_or_else(|| throw_str("mentat.store/read: expected (db eid attr)"))?;
-            let attr = keyword_arg("mentat.store/read", attr_arg)?;
+            let attr = keyword_arg("mentat.store/read", it, attr_arg)?;
+            let e = to_edn(it, eid_arg)?;
             let be = b.borrow();
-            let eid = thr("mentat.store/read", be.resolve_eid(&db, eid_arg))?;
+            let eid = thr("mentat.store/read", be.resolve_eid(&db, &e))?;
             thr("mentat.store/read", be.read(&db, eid, &attr))
         });
     }
@@ -202,12 +205,12 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     // entities: (entities db attr) -> a set of eids having that attr.
     {
         let b = backend.clone();
-        it.register_prim_fn("mentat.store/entities", move |_it, args| {
+        it.register_prim_fn("mentat.store/entities", move |it, args| {
             let db = destructure_db("mentat.store/entities", args.first())?;
             let attr_arg = args
                 .get(1)
                 .ok_or_else(|| throw_str("mentat.store/entities: expected (db attr)"))?;
-            let attr = keyword_arg("mentat.store/entities", attr_arg)?;
+            let attr = keyword_arg("mentat.store/entities", it, attr_arg)?;
             thr("mentat.store/entities", b.borrow().entities(&db, &attr))
         });
     }
@@ -236,53 +239,54 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     });
 }
 
+/// [`install`] for an interpreter that runs transaction functions: they read
+/// the database and return tx-data, so `transact` and `with` are errors. A
+/// function that transacted its own store re-ran itself until the stack
+/// overflowed, and Datomic's transaction functions can't transact either.
+pub fn install_for_tx_fn(it: &mut mino_rs::Interpreter, backend: Backend) {
+    install(it, backend);
+    for name in ["mentat.store/transact", "mentat.store/with"] {
+        it.register_prim_fn(name, |_it, _args| {
+            Err(throw_str(
+                ":db.error/txfn-transact a transaction function can't transact or call with: \
+                 return the tx-data, and it is added to the transaction that invoked the \
+                 function",
+            ))
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Argument helpers
 // ---------------------------------------------------------------------------
 
 /// A `q` input as JSON, the `"inputs"` element shape: keywords as `":ns/n"`
 /// text, vectors/lists/sets as arrays (collection, tuple, relation).
-fn input_json(prim: &str, v: &Value) -> Result<serde_json::Value, Throw> {
+fn input_json(prim: &str, it: &mut Interp, v: &Value) -> Result<serde_json::Value, Throw> {
+    use edn::Value as E;
     use serde_json::Value as J;
-    let seq = |items: Vec<Value>| -> Result<J, Throw> {
-        items
-            .iter()
-            .map(|x| input_json(prim, x))
-            .collect::<Result<Vec<_>, _>>()
-            .map(J::Array)
-    };
-    Ok(match v {
-        Value::Bool(b) => J::Bool(*b),
-        Value::Int(n) => J::from(*n),
-        Value::Float(f) => J::from(*f),
-        Value::Str(s) => J::String(s.as_str().to_string()),
-        Value::Keyword(sym) => J::String(sym_to_kw_str(sym)),
-        Value::Vector(xs) => seq(xs.iter().cloned().collect())?,
-        Value::Set(xs) => seq(xs.iter().cloned().collect())?,
-        Value::EmptyList => J::Array(vec![]),
-        Value::Cons(_) => {
-            let mut items = Vec::new();
-            let mut cur = v.clone();
-            while let Value::Cons(c) = &cur {
-                items.push(c.0.clone());
-                let next = c.1.clone();
-                cur = next;
-            }
-            seq(items)?
-        }
-        // A db value / conn handle can't be a data input (only one source).
-        Value::Map(m) if m.get(&kw_ns("mentat.store", "db")).is_some() => {
-            return Err(throw_str(&format!(
-                "{prim}: only one db source is supported; pass it first"
-            )))
-        }
-        other => {
-            return Err(throw_str(&format!(
-                "{prim}: unsupported :in value {}",
-                print_str(other)
-            )))
-        }
-    })
+    fn json(v: &E) -> Option<J> {
+        let all = |items: &mut dyn Iterator<Item = &E>| items.map(json).collect::<Option<Vec<_>>>();
+        Some(match v {
+            E::Boolean(b) => J::Bool(*b),
+            E::Integer(n) => J::from(*n),
+            E::Float(f) => J::from(f.into_inner()),
+            E::Text(s) => J::String(s.clone()),
+            E::Keyword(k) => J::String(k.to_string()),
+            E::Vector(xs) => J::Array(all(&mut xs.iter())?),
+            E::List(xs) => J::Array(all(&mut xs.iter())?),
+            E::Set(xs) => J::Array(all(&mut xs.iter())?),
+            _ => return None,
+        })
+    }
+    // A db value / conn handle can't be a data input (only one source).
+    if matches!(v, Value::Map(m) if m.get(&kw_ns("mentat.store", "db")).is_some()) {
+        return Err(throw_str(&format!(
+            "{prim}: only one db source is supported; pass it first"
+        )));
+    }
+    let v = to_edn(it, v)?;
+    json(&v).ok_or_else(|| throw_str(&format!("{prim}: unsupported :in value {v}")))
 }
 
 /// Extract an integer connection handle from a prim argument.
@@ -305,20 +309,11 @@ fn int_arg(prim: &str, arg: Option<&Value>) -> Result<i64, Throw> {
 
 /// A mino keyword argument as `:ns/name` / `:name` text (the ABI both backends
 /// feed to their query/lookup layers).
-fn keyword_arg(prim: &str, arg: &Value) -> Result<String, Throw> {
-    match arg {
-        Value::Keyword(sym) => Ok(sym_to_kw_str(sym)),
-        _ => Err(throw_str(&format!(
-            "{prim}: expected an attribute keyword, got {}",
-            print_str(arg)
+fn keyword_arg(prim: &str, it: &mut Interp, arg: &Value) -> Result<String, Throw> {
+    match to_edn(it, arg)? {
+        edn::Value::Keyword(k) => Ok(k.to_string()),
+        other => Err(throw_str(&format!(
+            "{prim}: expected an attribute keyword, got {other}"
         ))),
-    }
-}
-
-/// `:ns/name` / `:name` text for a mino keyword symbol.
-pub fn sym_to_kw_str(sym: &Symbol) -> String {
-    match sym.ns.as_deref() {
-        Some(ns) => format!(":{ns}/{}", sym.name),
-        None => format!(":{}", sym.name),
     }
 }

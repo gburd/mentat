@@ -5,10 +5,12 @@
 //! db-value map shape, the tx-report projection, and the tagged inst/uuid
 //! builders live here so the two backends stop drifting (§ 1.19).
 
-use mino_rs::collections::map::PMap;
+use mino_rs::collections::map::{PMap, PSet};
+use mino_rs::collections::vector::PVec;
 use mino_rs::error::throw_str;
+use mino_rs::instant::Instant;
 use mino_rs::symbol::Symbol;
-use mino_rs::{Gc, Throw, Value};
+use mino_rs::{Gc, Interp, Throw, Value};
 
 /// A destructured db value: which conn, its basis tx, and any temporal bound.
 ///
@@ -128,15 +130,176 @@ pub fn tx_report_value(report: &TxReport, db_after: Option<Value>) -> Value {
     Value::Map(Gc::new(m))
 }
 
-/// The instant reader form `(clojure.instant/read-instant-date "RFC3339")` —
-/// the exact value `read_one("#inst \"RFC3339\"")` yields, so it round-trips
-/// through the reader. (mino has no distinct `Value::Instant`; `#inst` expands
-/// to this constructor call at read time — see `crates/mino/src/reader.rs`.)
-pub fn inst_value(rfc3339: &str) -> Value {
-    cons_call(
-        Symbol::namespaced("clojure.instant", "read-instant-date"),
-        str_val(rfc3339),
-    )
+/// An instant `Value`: what the literal `#inst "..."` evaluates to, so it
+/// equals one a script writes, and prints back as `#inst`.
+pub fn inst_value(t: &edn::DateTime<edn::Utc>) -> Value {
+    let text = t.format("%Y %m %d %H %M %S %f").to_string();
+    let mut parts = text
+        .split(' ')
+        .map(|n| n.parse().expect("chrono prints numbers"));
+    let mut next = || parts.next().expect("seven components");
+    Instant {
+        years: next(),
+        months: next(),
+        days: next(),
+        hours: next(),
+        minutes: next(),
+        seconds: next(),
+        nanoseconds: next(),
+        offset_sign: 1,
+        offset_hours: 0,
+        offset_minutes: 0,
+    }
+    .value()
+}
+
+/// `v` as an interpreter value.  The result is data: nothing in it can be read
+/// as code, whatever its strings and names contain.  Bytes have no mino type.
+pub fn from_edn(v: &edn::Value) -> Result<Value, String> {
+    use edn::Value as E;
+    let all = |items: &mut dyn DoubleEndedIterator<Item = &E>| {
+        items.map(from_edn).collect::<Result<Vec<_>, _>>()
+    };
+    Ok(match v {
+        E::Nil => Value::Nil,
+        E::Boolean(b) => Value::Bool(*b),
+        E::Integer(n) => Value::Int(*n),
+        E::BigInteger(n) => Value::BigInt(Gc::new(mino_rs::value::BigIntVal(n.clone()))),
+        E::Float(f) => Value::Float(f.into_inner()),
+        E::Instant(t) => inst_value(t),
+        E::Text(s) => str_val(s),
+        E::Uuid(u) => Value::Uuid(Gc::new(mino_rs::value::UuidVal(*u.as_bytes()))),
+        E::PlainSymbol(s) => Value::Sym(Symbol::plain(&s.to_string())),
+        E::NamespacedSymbol(s) => Value::Sym(Symbol::namespaced(s.namespace(), s.name())),
+        E::Keyword(k) => Value::Keyword(match k.namespace() {
+            Some(ns) => Symbol::namespaced(ns, k.name()),
+            None => Symbol::plain(k.name()),
+        }),
+        E::Vector(items) => Value::Vector(Gc::new(PVec::from_vec(all(&mut items.iter())?))),
+        E::List(items) => all(&mut items.iter())?
+            .into_iter()
+            .rev()
+            .fold(Value::EmptyList, |tail, x| Value::Cons(Gc::new((x, tail)))),
+        E::Set(items) => Value::Set(Gc::new(
+            all(&mut items.iter())?
+                .into_iter()
+                .fold(PSet::empty(), |s, x| s.conj(x)),
+        )),
+        E::Map(entries) => {
+            let mut m = PMap::empty();
+            for (k, v) in entries {
+                m = m.assoc(from_edn(k)?, from_edn(v)?);
+            }
+            Value::Map(Gc::new(m))
+        }
+        E::Bytes(_) => return Err(format!("{v}: scripts have no bytes type")),
+    })
+}
+
+/// `v` as EDN, for the engine: transaction data, a query, a pull pattern.
+///
+/// A script can build a keyword or symbol from any string (`(keyword "a 1} {")`),
+/// and the engine may be handed the printed value, so a name that wouldn't read
+/// back as itself is an error.
+pub fn to_edn(it: &mut Interp, v: &Value) -> Result<edn::Value, Throw> {
+    to_edn_at(it, v, 0)
+}
+
+fn to_edn_at(it: &mut Interp, v: &Value, depth: usize) -> Result<edn::Value, Throw> {
+    use edn::Value as E;
+    // A few cells can print as exponentially many values, by sharing.
+    it.charge_values(1)?;
+    if depth > edn::MAX_NESTING {
+        return Err(throw_str("data nested too deeply to send to the store"));
+    }
+    let mut all = |items: &mut dyn Iterator<Item = &Value>| -> Result<Vec<E>, Throw> {
+        items.map(|x| to_edn_at(it, x, depth + 1)).collect()
+    };
+    Ok(match v {
+        Value::Nil => E::Nil,
+        Value::Bool(b) => E::Boolean(*b),
+        Value::Int(n) => E::Integer(*n),
+        Value::BigInt(n) => E::BigInteger(n.0.clone()),
+        Value::Float(f) => E::from_float(*f),
+        // By way of the shortest decimal: (float 0.1) is 0.1, not 0.10000000149.
+        Value::Float32(f) => E::from_float(f.to_string().parse().unwrap_or(f64::from(*f))),
+        Value::Str(s) => {
+            it.charge(0, s.len() as u64)?;
+            E::Text(s.to_string())
+        }
+        Value::Uuid(u) => E::Uuid(edn::Uuid::from_bytes(u.0)),
+        Value::Sym(s) => name_to_edn(&s.to_string())?,
+        Value::Keyword(s) => name_to_edn(&format!(":{s}"))?,
+        Value::EmptyList => E::List(Default::default()),
+        Value::Cons(_) => match quoted_instant(v) {
+            Some(text) => literal_to_edn(&format!("#inst {}", E::Text(text)))?,
+            None => {
+                let mut items = Vec::new();
+                let mut cur = v;
+                while let Value::Cons(cell) = cur {
+                    items.append(&mut all(&mut std::iter::once(&cell.0))?);
+                    cur = &cell.1;
+                }
+                E::List(items.into_iter().collect())
+            }
+        },
+        Value::Vector(items) => E::Vector(all(&mut items.iter())?),
+        Value::Set(items) => E::Set(all(&mut items.iter())?.into_iter().collect()),
+        Value::Map(m) if Instant::of(m).is_some() => {
+            literal_to_edn(&mino_rs::printer::print_str(v))?
+        }
+        Value::Map(m) => {
+            let keys = all(&mut m.keys())?;
+            let vals = all(&mut m.vals())?;
+            E::Map(keys.into_iter().zip(vals).collect())
+        }
+        other => {
+            return Err(throw_str(&format!(
+                "a {} can't be sent to the store: {}",
+                mino_rs::eval::type_tag_of(other),
+                mino_rs::printer::print_str(other)
+            )))
+        }
+    })
+}
+
+/// The text of `(clojure.instant/read-instant-date "...")`, which is what an
+/// `#inst` literal inside a quoted form reads as.
+fn quoted_instant(v: &Value) -> Option<String> {
+    let Value::Cons(call) = v else { return None };
+    match (&call.0, &call.1) {
+        (Value::Sym(f), Value::Cons(args))
+            if f.ns.as_deref() == Some("clojure.instant") && &*f.name == "read-instant-date" =>
+        {
+            match (&args.0, &args.1) {
+                (Value::Str(text), Value::EmptyList) => Some(text.to_string()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A symbol or keyword, if `text` reads as exactly that name.
+fn name_to_edn(text: &str) -> Result<edn::Value, Throw> {
+    use edn::Value as E;
+    match edn::parse::value(text).map(|v| v.without_spans()) {
+        Ok(v @ (E::PlainSymbol(_) | E::NamespacedSymbol(_) | E::Keyword(_)))
+            if v.to_string() == text =>
+        {
+            Ok(v)
+        }
+        _ => Err(throw_str(&format!(
+            "not a valid EDN name: {}",
+            E::Text(text.to_string())
+        ))),
+    }
+}
+
+fn literal_to_edn(text: &str) -> Result<edn::Value, Throw> {
+    edn::parse::value(text)
+        .map(|v| v.without_spans())
+        .map_err(|e| throw_str(&format!("{text}: {e}")))
 }
 
 /// A real UUID `Value` — the same value `read_one("#uuid \"…\"")` yields since
@@ -191,15 +354,73 @@ mod tests {
         assert_eq!(print_str(&from_lit), print_str(&built));
     }
 
+    fn edn(text: &str) -> edn::Value {
+        edn::parse::value(text).unwrap().without_spans()
+    }
+
     #[test]
-    fn inst_builder_matches_the_reader_form() {
-        let built = inst_value("2017-01-01T00:00:00Z");
-        assert_eq!(
-            print_str(&built),
-            "(clojure.instant/read-instant-date \"2017-01-01T00:00:00Z\")"
+    fn instants_equal_the_evaluated_literal() {
+        let mut it = mino_rs::Interpreter::sandboxed();
+        for (text, printed) in [
+            ("2017-01-01T00:00:00Z", "2017-01-01T00:00:00.000+00:00"),
+            (
+                "1969-12-31T23:59:59.999999Z",
+                "1969-12-31T23:59:59.999999+00:00",
+            ),
+        ] {
+            let built = from_edn(&edn(&format!("#inst \"{text}\""))).unwrap();
+            assert_eq!(print_str(&built), format!("#inst \"{printed}\""));
+            it.def_global("built", built);
+            let same = it.eval_to_string(&format!("(= built #inst \"{text}\")"));
+            assert_eq!(same.unwrap(), "true");
+        }
+    }
+
+    #[test]
+    fn edn_values_survive_the_interpreter() {
+        let v = edn(
+            r##"[nil true -5 12345678901234567890N 5.0 #f NaN "a\"b\\c)" sym n/s :k :n/s-1
+                 #uuid "12345678-1234-5678-1234-567812345678" (1 [2] ()) #{1 2} {:a {"b" [nil]}}
+                 #inst "2020-01-01T00:00:00.000001Z" #inst "1969-12-31T23:59:59.5Z"]"##,
         );
-        let (from_lit, _) = read_one(r#"#inst "2017-01-01T00:00:00Z""#).unwrap();
-        assert_eq!(print_str(&from_lit), print_str(&built));
+        let mut it = mino_rs::Interpreter::sandboxed();
+        let back = it.run(|it| to_edn(it, &from_edn(&v).unwrap())).unwrap();
+        assert_eq!(back, v);
+        assert!(from_edn(&edn("#bytes 01")).is_err());
+    }
+
+    #[test]
+    fn what_isnt_edn_is_an_error() {
+        let mut it = mino_rs::Interpreter::sandboxed();
+        let mut check = |src: &str| {
+            it.run(|it| {
+                let v = it.eval_str(src)?;
+                to_edn(it, &v)
+            })
+        };
+        for src in [
+            r#"(keyword "a 1} {:s/admin true")"#,
+            r#"(keyword "a ;")"#,
+            r#"(keyword " a")"#,
+            r#"(keyword "")"#,
+            r#"(keyword "a/b/c")"#,
+            r#"(symbol "nil")"#,
+            r#"(symbol "7")"#,
+            r#"(symbol "a] [b")"#,
+            "1/3",
+            "inc",
+            "(atom 1)",
+            "\\a",
+            "(assoc #inst \"2020-01-01\" :months 13)",
+            "(assoc #inst \"2020-01-01\" :hours -1)",
+        ] {
+            assert!(check(src).is_err(), "{src}: {:?}", check(src));
+        }
+        assert_eq!(
+            check("'[#inst \"2020-01-01T00:00:00.000001Z\"]").unwrap(),
+            edn("[#inst \"2020-01-01T00:00:00.000001Z\"]")
+        );
+        assert_eq!(check("(float 0.1)").unwrap(), edn("0.1"));
     }
 
     #[test]

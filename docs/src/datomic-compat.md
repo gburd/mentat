@@ -201,8 +201,13 @@ bootstraps it. Use `:db.fn/cas` in the returned tx-data for an
 atomic read-modify-write, as above. On pg_mentat a tx-function invoked on a
 named store (`t('acme', ...)`, `with('acme', ...)`) is looked up in that
 store, and its `db` reads that store (since 1.19.0; 1.18.0 refused it). On
-pg_mentat a tx-function can't open any other store or transact; see
-[Scripting](scripting.md#security--edn_eval).
+pg_mentat a tx-function can't open any other store; see
+[Scripting](scripting.md#security--edn_eval).  On no backend can it transact.
+
+Arguments arrive as data, as in Datomic: a string is that string, whatever it
+contains, and a list or a symbol is not evaluated.  `#inst` keeps its
+microseconds in both directions.  A `#bytes` argument is an error, because mino
+has no type for it.
 
 ---
 

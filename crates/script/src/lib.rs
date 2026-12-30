@@ -24,9 +24,10 @@ pub mod prims;
 pub mod txfn;
 pub mod values;
 
-pub use prims::install;
+pub use prims::{install, install_for_tx_fn};
 pub use values::{
-    db_value, destructure_db, inst_value, kw_ns, str_val, tx_report_value, DbRef, TxReport,
+    db_value, destructure_db, from_edn, inst_value, kw_ns, str_val, to_edn, tx_report_value, DbRef,
+    TxReport,
 };
 
 use mino_rs::Value;
@@ -88,7 +89,7 @@ pub trait ScriptBackend {
     /// Resolve an eid argument (integer, ident keyword, or `[:attr val]`
     /// lookup-ref) to a numeric entid. Backend-specific because it consults the
     /// schema / a lookup query.
-    fn resolve_eid(&self, db: &DbRef, arg: &Value) -> Result<i64, String>;
+    fn resolve_eid(&self, db: &DbRef, arg: &edn::Value) -> Result<i64, String>;
 
     /// `(entity db eid)` → `{:db/id eid :attr v …}`. Default: pull `[*]`,
     /// then splice in `:db/id`. A backend whose historical reads reconstruct

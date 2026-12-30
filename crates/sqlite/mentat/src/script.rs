@@ -27,16 +27,18 @@
 //!
 //! # inst/uuid representation
 //!
-//! Since the mino refresh (Task 8), `#uuid` reads to a real `Value::Uuid` and
-//! `#inst` to the `clojure.instant/read-instant-date` constructor form; the
-//! shared `inst_value`/`uuid_value` builders emit exactly those, so a
-//! `TypedValue::Instant`/`Uuid` round-trips through the reader.
+//! A `#uuid` is a `Value::Uuid`, and an `#inst` is the marked component map
+//! that `clojure.instant/read-instant-date` returns; the shared
+//! `inst_value`/`uuid_value` builders make exactly those, so a value read from
+//! the store equals the literal and prints as it.
 //!
 //! Gated behind the `mino` feature.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 use mino_rs::collections::map::{PMap, PSet};
@@ -70,10 +72,53 @@ struct MentatBackend {
     next_id: Cell<i64>,
     /// What a no-arg `(mentat.store/open)` opens; `None` = in-memory (`""`).
     default_path: Option<String>,
-    /// When set, a no-arg `(mentat.store/open)` returns this already-open
-    /// handle instead of opening a store: transaction functions read the store
-    /// that is being transacted (see `Store::expand_tx_fns`).
-    pinned: Option<i64>,
+    /// The store being transacted, for transaction functions: handle
+    /// [`PINNED`], which a no-arg `(mentat.store/open)` returns. Set only
+    /// through [`Pin`].
+    pinned: Rc<Cell<Option<NonNull<Store>>>>,
+}
+
+/// The handle of the pinned store.
+const PINNED: i64 = 0;
+
+/// Lends a store to a backend. The backend is reachable from the interpreter's
+/// garbage-collected heap, which can outlive this borrow, so dropping the pin
+/// (also while unwinding) takes the store away from it.
+struct Pin<'a> {
+    slot: Rc<Cell<Option<NonNull<Store>>>>,
+    _store: PhantomData<&'a Store>,
+}
+
+impl<'a> Pin<'a> {
+    fn new(backend: &MentatBackend, store: &'a Store) -> Self {
+        backend.pinned.set(Some(NonNull::from(store)));
+        Pin {
+            slot: backend.pinned.clone(),
+            _store: PhantomData,
+        }
+    }
+}
+
+impl Drop for Pin<'_> {
+    fn drop(&mut self) {
+        self.slot.set(None);
+    }
+}
+
+/// A store a handle names: one of the backend's own, or the pinned one.
+enum StoreRef<'a> {
+    Own(Ref<'a, Store>),
+    Pinned(&'a Store),
+}
+
+impl std::ops::Deref for StoreRef<'_> {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        match self {
+            StoreRef::Own(s) => s,
+            StoreRef::Pinned(s) => s,
+        }
+    }
 }
 
 impl MentatBackend {
@@ -82,54 +127,52 @@ impl MentatBackend {
             stores: RefCell::new(HashMap::new()),
             next_id: Cell::new(1),
             default_path,
-            pinned: None,
+            pinned: Default::default(),
         }
+    }
+
+    fn store(&self, conn: i64) -> Result<StoreRef<'_>, String> {
+        if let (PINNED, Some(store)) = (conn, self.pinned.get()) {
+            // SAFETY: `Pin` borrows the store for as long as the slot is set,
+            // and a `StoreRef` lives only within one call from the interpreter,
+            // which runs while the pin is held.
+            return Ok(StoreRef::Pinned(unsafe { store.as_ref() }));
+        }
+        Ref::filter_map(self.stores.borrow(), |stores| stores.get(&conn))
+            .map(StoreRef::Own)
+            .map_err(|_| no_open_store(conn))
     }
 }
 
-/// Expand user-defined transaction functions (issue #333) in `edn_tx` against
-/// `store`, the store about to be transacted. `store` is moved into a private
-/// sandboxed interpreter for the expansion and always handed back, success or
-/// failure. Called only when the transaction contains a candidate invocation.
-pub(crate) fn expand_tx_fns(store: Store, edn_tx: &str) -> (Store, Result<String, String>) {
-    let mut inner = mino_rs::Interpreter::sandboxed();
-    inner.set_limits(SCRIPT_LIMITS);
-    let mut backend = MentatBackend::new(None);
-    backend.stores.borrow_mut().insert(1, store);
-    backend.next_id.set(2);
-    backend.pinned = Some(1);
-    let backend = Rc::new(RefCell::new(backend));
-    mentat_script::install(&mut inner, backend.clone());
+fn no_open_store(conn: i64) -> String {
+    format!("no open store for handle {conn}")
+}
 
+/// Expand the user-defined transaction functions invoked in `edn_tx` against
+/// `store`, the store about to be transacted. The interpreter is built when the
+/// first invocation is found.
+pub(crate) fn expand_tx_fns(store: &Store, edn_tx: &str) -> Result<String, String> {
     let max_depth = std::env::var("MENTAT_TXFN_MAX_DEPTH")
         .ok()
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(mentat_script::txfn::DEFAULT_MAX_DEPTH);
-    let lookup_backend = backend.clone();
-    let result = mentat_script::txfn::expand_str(
+    let mut interpreter = None;
+    mentat_script::txfn::expand_str(
         edn_tx,
         max_depth,
-        |ident| {
-            let b = lookup_backend.borrow();
-            let map = b.stores.borrow();
-            let store = map.get(&1).expect("pinned store");
-            crate::store::db_fn_source(store, ident)
+        |ident| crate::store::db_fn_source(store, ident),
+        |source, args| {
+            let (it, _pin) = interpreter.get_or_insert_with(|| {
+                let mut it = mino_rs::Interpreter::sandboxed();
+                it.set_limits(SCRIPT_LIMITS);
+                let backend = MentatBackend::new(None);
+                let pin = Pin::new(&backend, store);
+                mentat_script::install_for_tx_fn(&mut it, Rc::new(RefCell::new(backend)));
+                (it, pin)
+            });
+            mentat_script::txfn::call(it, source, args)
         },
-        |form| inner.eval_to_string(form),
-    );
-
-    // Take the store back. The interpreter's prim closures are GC-managed and
-    // may keep their `Rc` clones of the backend alive past `drop`, so the
-    // store is removed from the shared table rather than by unwrapping the
-    // `Rc`; whatever lingers is an empty backend.
-    drop(inner);
-    let store = backend
-        .borrow()
-        .stores
-        .borrow_mut()
-        .remove(&1)
-        .expect("the pinned store is never closed");
-    (store, result)
+    )
 }
 
 /// A Mentat scripting interpreter: an embedded mino-rs interpreter whose
@@ -198,8 +241,8 @@ impl Default for Interpreter {
 
 impl ScriptBackend for MentatBackend {
     fn open(&mut self, path: Option<&str>) -> Result<i64, String> {
-        if let (None, Some(id)) = (path, self.pinned) {
-            return Ok(id);
+        if path.is_none() && self.pinned.get().is_some() {
+            return Ok(PINNED);
         }
         let path = path.or(self.default_path.as_deref()).unwrap_or("");
         let store = Store::open(path).map_err(|e| e.to_string())?;
@@ -210,26 +253,17 @@ impl ScriptBackend for MentatBackend {
     }
 
     fn close(&mut self, conn: i64) -> Result<(), String> {
-        if self.pinned == Some(conn) {
-            return Ok(()); // the store being transacted isn't the script's to close
-        }
         self.stores.borrow_mut().remove(&conn);
         Ok(())
     }
 
     fn basis_tx(&self, conn: i64) -> Result<i64, String> {
-        let map = self.stores.borrow();
-        let store = map
-            .get(&conn)
-            .ok_or_else(|| format!("no open store for handle {conn}"))?;
-        Ok(store.last_tx_id())
+        Ok(self.store(conn)?.last_tx_id())
     }
 
     fn transact(&mut self, conn: i64, edn: &str) -> Result<TxReport, String> {
         let mut map = self.stores.borrow_mut();
-        let store = map
-            .get_mut(&conn)
-            .ok_or_else(|| format!("no open store for handle {conn}"))?;
+        let store = map.get_mut(&conn).ok_or_else(|| no_open_store(conn))?;
         let report = store.transact(edn).map_err(|e| e.to_string())?;
         Ok(to_tx_report(&report))
     }
@@ -238,7 +272,7 @@ impl ScriptBackend for MentatBackend {
         let mut map = self.stores.borrow_mut();
         let store = map
             .get_mut(&db.conn)
-            .ok_or_else(|| format!("no open store for handle {}", db.conn))?;
+            .ok_or_else(|| no_open_store(db.conn))?;
         let report = store.with_speculative(edn).map_err(|e| e.to_string())?;
         Ok((report.tx_id, to_tx_report(&report)))
     }
@@ -253,10 +287,7 @@ impl ScriptBackend for MentatBackend {
         query_edn: &str,
         inputs: &[serde_json::Value],
     ) -> Result<Value, String> {
-        let map = self.stores.borrow();
-        let store = map
-            .get(&db.conn)
-            .ok_or_else(|| format!("no open store for handle {}", db.conn))?;
+        let store = self.store(db.conn)?;
         let query_inputs: Option<crate::QueryInputs> = if inputs.is_empty() {
             None
         } else {
@@ -282,10 +313,7 @@ impl ScriptBackend for MentatBackend {
     }
 
     fn pull(&self, db: &DbRef, eid: i64, pattern_edn: &str) -> Result<Value, String> {
-        let map = self.stores.borrow();
-        let store = map
-            .get(&db.conn)
-            .ok_or_else(|| format!("no open store for handle {}", db.conn))?;
+        let store = self.store(db.conn)?;
         // An as-of / since db pulls that basis (before 1.18.0 this refused).
         let basis = crate::TemporalBound::new(db.as_of, db.since);
         let sm = store
@@ -295,11 +323,8 @@ impl ScriptBackend for MentatBackend {
     }
 
     fn datoms(&self, db: &DbRef) -> Result<Value, String> {
-        let map = self.stores.borrow();
-        let store = map
-            .get(&db.conn)
-            .ok_or_else(|| format!("no open store for handle {}", db.conn))?;
-        let rows = basis_datoms(db, store)?;
+        let store = self.store(db.conn)?;
+        let rows = basis_datoms(db, &store)?;
         let tuples: Vec<Value> = rows
             .into_iter()
             .map(|(e, a, v)| {
@@ -314,11 +339,8 @@ impl ScriptBackend for MentatBackend {
     }
 
     fn entity(&self, db: &DbRef, eid: i64) -> Result<Value, String> {
-        let map = self.stores.borrow();
-        let store = map
-            .get(&db.conn)
-            .ok_or_else(|| format!("no open store for handle {}", db.conn))?;
-        let rows = basis_datoms(db, store)?;
+        let store = self.store(db.conn)?;
+        let rows = basis_datoms(db, &store)?;
         // Group values by attribute for this eid, preserving first-seen order.
         let mut by_attr: Vec<(Keyword, Vec<edn::Value>)> = Vec::new();
         for (e, a, v) in rows {
@@ -353,10 +375,7 @@ impl ScriptBackend for MentatBackend {
 
     fn read(&self, db: &DbRef, eid: i64, attr: &str) -> Result<Value, String> {
         let kw = parse_kw(attr);
-        let map = self.stores.borrow();
-        let store = map
-            .get(&db.conn)
-            .ok_or_else(|| format!("no open store for handle {}", db.conn))?;
+        let store = self.store(db.conn)?;
         let schema = store.current_schema().map_err(|e| e.to_string())?;
         let many = schema
             .attribute_for_ident(&kw)
@@ -381,7 +400,7 @@ impl ScriptBackend for MentatBackend {
                 Ok(v.map(typed_value).unwrap_or(Value::Nil))
             }
         } else {
-            let rows = basis_datoms(db, store)?;
+            let rows = basis_datoms(db, &store)?;
             let target = kw.to_string();
             let vals: Vec<edn::Value> = rows
                 .into_iter()
@@ -412,47 +431,31 @@ impl ScriptBackend for MentatBackend {
         Ok(Value::Set(Gc::new(set)))
     }
 
-    fn resolve_eid(&self, db: &DbRef, arg: &Value) -> Result<i64, String> {
-        let map = self.stores.borrow();
-        let store = map
-            .get(&db.conn)
-            .ok_or_else(|| format!("no open store for handle {}", db.conn))?;
+    fn resolve_eid(&self, db: &DbRef, arg: &edn::Value) -> Result<i64, String> {
+        let store = self.store(db.conn)?;
         match arg {
-            Value::Int(n) => Ok(*n),
-            Value::Keyword(sym) => {
-                let kw = sym_to_keyword(sym);
-                store
-                    .current_schema()
-                    .map_err(|e| e.to_string())?
-                    .get_entid(&kw)
-                    .map(|k| k.0)
-                    .ok_or_else(|| format!("unknown ident {kw}"))
-            }
-            Value::Vector(v) if v.len() == 2 => {
-                let attr = v.nth(0).unwrap();
-                let val = v.nth(1).unwrap();
-                let attr_kw = match attr {
-                    Value::Keyword(sym) => sym_to_keyword(sym),
-                    _ => return Err("lookup-ref attr must be a keyword".into()),
-                };
-                let query = format!(
-                    "[:find ?e . :where [?e {} {}]]",
-                    attr_kw,
-                    mino_rs::printer::print_str(val)
-                );
+            edn::Value::Integer(n) => Ok(*n),
+            edn::Value::Keyword(kw) => store
+                .current_schema()
+                .map_err(|e| e.to_string())?
+                .get_entid(kw)
+                .map(|k| k.0)
+                .ok_or_else(|| format!("unknown ident {kw}")),
+            edn::Value::Vector(v) if v.len() == 2 => {
+                let (attr, val) = (&v[0], &v[1]);
+                if !matches!(attr, edn::Value::Keyword(_)) {
+                    return Err("lookup-ref attr must be a keyword".into());
+                }
+                let query = format!("[:find ?e . :where [?e {attr} {val}]]");
                 let out = store.q_once(&query, None).map_err(|e| e.to_string())?;
                 match out.results {
                     QueryResults::Scalar(Some(Binding::Scalar(TypedValue::Ref(e)))) => Ok(e),
                     QueryResults::Scalar(Some(Binding::Scalar(TypedValue::Long(e)))) => Ok(e),
-                    _ => Err(format!(
-                        "lookup-ref {} resolved to no entity",
-                        mino_rs::printer::print_str(arg)
-                    )),
+                    _ => Err(format!("lookup-ref {arg} resolved to no entity")),
                 }
             }
             _ => Err(format!(
-                "eid must be an integer, ident keyword, or [:attr val] lookup-ref, got {}",
-                mino_rs::printer::print_str(arg)
+                "eid must be an integer, ident keyword, or [:attr val] lookup-ref, got {arg}"
             )),
         }
     }
@@ -494,7 +497,7 @@ fn basis_datoms(db: &DbRef, store: &Store) -> Result<Vec<(i64, Keyword, edn::Val
                 }
                 let e = eid(&d.e);
                 let a = to_kw(&d.a);
-                let key = (e, a.to_string(), print_edn(&d.v));
+                let key = (e, a.to_string(), d.v.to_string());
                 match d.added {
                     Some(false) => {
                         live.remove(&key);
@@ -593,8 +596,7 @@ fn structured_map_value(sm: &StructuredMap) -> Value {
     Value::Map(Gc::new(m))
 }
 
-/// A Mentat `TypedValue` as a mino `Value`. Instant/Uuid use the shared
-/// builders (which emit the reader-round-tripping forms).
+/// A Mentat `TypedValue` as a mino `Value`.
 fn typed_value(tv: TypedValue) -> Value {
     match tv {
         TypedValue::Ref(e) => Value::Int(e),
@@ -604,60 +606,23 @@ fn typed_value(tv: TypedValue) -> Value {
         TypedValue::String(s) => mentat_script::str_val(s.as_str()),
         TypedValue::Keyword(k) => Value::Keyword(keyword_to_sym(&k)),
         TypedValue::Uuid(u) => mentat_script::values::uuid_value(&u.to_string()),
-        TypedValue::Instant(t) => mentat_script::inst_value(&t.to_rfc3339()),
+        TypedValue::Instant(t) => mentat_script::inst_value(&t),
         TypedValue::Bytes(b) => mentat_script::str_val(&format!("{b:?}")),
     }
 }
 
-/// An `edn::Value` (as carried by a `Datom`) as a mino `Value`.
+/// An `edn::Value` (as carried by a `Datom`) as a mino `Value`. Bytes, which
+/// mino lacks, show as [`typed_value`] shows them.
 fn edn_value(v: &edn::Value) -> Value {
-    use edn::Value as E;
     match v {
-        E::Nil => Value::Nil,
-        E::Boolean(b) => Value::Bool(*b),
-        E::Integer(n) => Value::Int(*n),
-        E::BigInteger(_) => mentat_script::str_val(&print_edn(v)),
-        E::Float(f) => Value::Float(f.into_inner()),
-        E::Text(s) => mentat_script::str_val(s),
-        E::Instant(t) => mentat_script::inst_value(&t.to_rfc3339()),
-        E::Uuid(u) => mentat_script::values::uuid_value(&u.to_string()),
-        E::Keyword(k) => Value::Keyword(keyword_to_sym(k)),
-        E::PlainSymbol(s) => Value::Sym(Symbol::plain(s.to_string().trim_start_matches('\''))),
-        E::NamespacedSymbol(_) => mentat_script::str_val(&print_edn(v)),
-        E::Vector(items) => Value::Vector(Gc::new(PVec::from_vec(
-            items.iter().map(edn_value).collect(),
-        ))),
-        E::List(items) => Value::Vector(Gc::new(PVec::from_vec(
-            items.iter().map(edn_value).collect(),
-        ))),
-        E::Set(items) => {
-            let mut set = PSet::empty();
-            for i in items {
-                set = set.conj(edn_value(i));
-            }
-            Value::Set(Gc::new(set))
-        }
-        E::Map(entries) => {
-            let mut m = PMap::empty();
-            for (k, val) in entries {
-                m = m.assoc(edn_value(k), edn_value(val));
-            }
-            Value::Map(Gc::new(m))
-        }
-        E::Bytes(b) => mentat_script::str_val(&format!("{b:?}")),
+        edn::Value::Bytes(b) => mentat_script::str_val(&format!("{b:?}")),
+        _ => mentat_script::from_edn(v).expect("a datom's value is a scalar"),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Keyword helpers
 // ---------------------------------------------------------------------------
-
-fn sym_to_keyword(sym: &Symbol) -> Keyword {
-    match sym.ns.as_deref() {
-        Some(ns) => Keyword::namespaced(ns, &*sym.name),
-        None => Keyword::plain(&*sym.name),
-    }
-}
 
 fn keyword_to_sym(k: &Keyword) -> Symbol {
     match k.namespace() {
@@ -674,9 +639,4 @@ fn parse_kw(text: &str) -> Keyword {
         Some((ns, name)) if !ns.is_empty() && !name.is_empty() => Keyword::namespaced(ns, name),
         _ => Keyword::plain(rest),
     }
-}
-
-/// `edn::Value` -> its pretty EDN text (for bigints/symbols and datom keys).
-fn print_edn(v: &edn::Value) -> String {
-    v.to_pretty(200).unwrap_or_else(|_| format!("{v:?}"))
 }

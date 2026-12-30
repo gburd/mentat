@@ -130,9 +130,10 @@ just a careless one.
   code with the privileges of the role that invokes it, so on PostgreSQL it
   reads only the store it runs on (the store being transacted):
   `(mentat.store/open)` and `(mentat.store/open "<that store>")` open it, and
-  any other name is `:db.error/txfn-store-scope`. It can't transact or call
-  `with` (`:db.error/txfn-transact`): it returns tx-data, which joins the
-  invoking transaction. An `edn_eval` script runs the caller's own code, so it
+  any other name is `:db.error/txfn-store-scope`. On every backend it can't
+  transact or call `with` (`:db.error/txfn-transact`): it returns tx-data, which
+  joins the invoking transaction. The function's source is the only text the
+  interpreter reads: arguments and results cross as values. An `edn_eval` script runs the caller's own code, so it
   may open every store the caller can reach.
 
 The embedded `ScriptInterpreter` uses the same sandboxed interpreter with

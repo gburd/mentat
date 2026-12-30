@@ -279,15 +279,13 @@ pub fn inst_and_uuid_builders_round_trip_through_the_reader() {
         print_str(&uuid),
         "#uuid \"12345678-1234-5678-1234-567812345678\""
     );
-    let inst = crate::values::inst_value("2017-01-01T00:00:00Z");
+    let (v2, _) = read_one(&print_str(&uuid)).unwrap();
+    assert_eq!(print_str(&uuid), print_str(&v2));
+    let noon: edn::DateTime<edn::Utc> = "2017-01-01T12:00:00Z".parse().unwrap();
     assert_eq!(
-        print_str(&inst),
-        "(clojure.instant/read-instant-date \"2017-01-01T00:00:00Z\")"
+        print_str(&crate::values::inst_value(&noon)),
+        "#inst \"2017-01-01T12:00:00.000+00:00\""
     );
-    for v in [uuid, inst] {
-        let (v2, _) = read_one(&print_str(&v)).unwrap();
-        assert_eq!(print_str(&v), print_str(&v2));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,6 +537,140 @@ pub fn transaction_functions(it: &mut Interpreter) {
         .eval_to_string("(mentat.store/transact c [[:person/escape]])")
         .expect_err("slurp must be unavailable");
     assert!(err.contains("txfn-error"), "{err}");
+}
+
+/// Strings that end a string, a form or a transaction early if any layer pastes
+/// them into source or EDN text without escaping them.
+const HOSTILE: &[&str] = &[
+    r#"x")) ((fn [a b] a) (quote [[:db/add "evil" :h/admin true]]) (quote ""#,
+    r#"x"] [:db/add "evil" :h/admin true] [:db/add "e" :h/s "y"#,
+    r#"x"} {:h/admin true :h/s "y"#,
+    r#"x" :h/admin true :h/s "y"#,
+    r#"a\" :h/admin true :h/s \"b"#,
+    r#"say "hi" bob"#,
+    r"C:\new\table",
+    r"ends with a backslash\",
+    r#"\""#,
+    r#"\\""#,
+    "line\nbreak\r\n\ttab",
+    "; a comment\n{:h/admin true}",
+    "#_ #inst #uuid \"",
+    "(mentat.store/transact (mentat.store/open) [{:h/admin true}])",
+    "~(throw 1) ~@[1] `x @y ^z",
+    "[[:h/set :h/admin true]]",
+    ":h/admin",
+    ":h/admin true",
+    "nil",
+    "true",
+    "5.0",
+    "##NaN",
+    "\u{1b}[31m\u{7f}\u{2028}",
+    "é漢🦀",
+    "' OR 1=1; DROP TABLE datoms; --",
+    "$1 %s {} $$ \\u0022",
+    "",
+];
+
+/// The arguments of a transaction function, its result, and the items next to
+/// the call are data. Each value is written by a function and by a plain map in
+/// the same transaction, and both must store exactly it.
+pub fn transaction_function_arguments_are_data(it: &mut Interpreter) {
+    it.eval("(def c (mentat.store/open))").expect("open");
+    let attrs = [
+        ("s", "string"),
+        ("d", "double"),
+        ("n", "long"),
+        ("t", "instant"),
+        ("u", "uuid"),
+        ("k", "keyword"),
+        ("admin", "boolean"),
+    ];
+    let schema: String = attrs
+        .iter()
+        .map(|(a, ty)| {
+            format!(
+                "{{:db/ident :h/{a} :db/valueType :db.type/{ty} \
+                   :db/cardinality :db.cardinality/one}}"
+            )
+        })
+        .collect();
+    it.eval(&format!("(mentat.store/transact c [{schema}])"))
+        .expect("schema");
+    it.eval(
+        r#"(mentat.store/transact c
+             [{:db/ident :h/set :db/fn "(fn [db a v] [[:db/add \"made\" a v]])"}
+              {:db/ident :h/same :db/fn "(fn [db x]
+                 [{:h/s (if (= x '[sym n/s :k (1 [2.5 nil]) #{:a} {\"q\\\"\" [true]}]) \"same\" (pr-str x))}])"}])"#,
+    )
+    .expect("install");
+
+    let strings = HOSTILE.iter().map(|s| ("s", crate::str_val(s)));
+    let mut others = Vec::new();
+    for (attr, literal) in [
+        ("d", "5.0"),
+        ("d", "-0.5"),
+        ("d", "1e300"),
+        ("n", "-9223372036854775808"),
+        ("t", "#inst \"2020-01-01T00:00:00.700001Z\""),
+        ("t", "#inst \"1969-12-31T23:59:59.999999Z\""),
+        ("u", "#uuid \"00000000-0000-4000-8000-0000000000ff\""),
+        ("k", ":n.s/nil?"),
+    ] {
+        let v = edn::parse::value(literal).unwrap().without_spans();
+        others.push((attr, crate::from_edn(&v).unwrap()));
+    }
+    for (attr, v) in strings.chain(others) {
+        let shown = mino_rs::printer::print_str(&v);
+        it.def_global("v", v);
+        it.eval(&format!(
+            "(mentat.store/transact c [[:h/set :h/{attr} v] {{:h/{attr} v}}])"
+        ))
+        .unwrap_or_else(|e| panic!("{shown}: {e}"));
+        let found = it.eval_to_string(&format!(
+            "(count (mentat.store/q (mentat.store/db c) \
+                [:find '?e :where ['?e :h/{attr} v]]))"
+        ));
+        assert_eq!(found.unwrap(), "2", "{shown}");
+    }
+
+    it.eval(
+        r#"(mentat.store/transact c
+             [[:h/same '[sym n/s :k (1 [2.5 nil]) #{:a} {"q\"" [true]}]]])"#,
+    )
+    .expect("collections as arguments");
+    for (count, query) in [
+        (1, r#"[:find ?e :where [?e :h/s "same"]]"#),
+        (0, "[:find ?e :where [?e :h/admin _]]"),
+        (
+            2 * HOSTILE.len() + 1,
+            "[:find ?e ?s :where [?e :h/s ?s] [?e :h/s _]]",
+        ),
+    ] {
+        let found = it.eval_to_string(&format!(
+            "(count (mentat.store/q (mentat.store/db c) '{query}))"
+        ));
+        assert_eq!(found.unwrap(), count.to_string(), "{query}");
+    }
+
+    // A script can build a keyword out of any string; it can't become tx-data.
+    for tx in [
+        r#"[[(keyword "db/add \"e\" :h/admin true] [:db/add") "x" :h/s "y"]]"#,
+        r#"[{(keyword "h/s \"\" :h/admin") true}]"#,
+        r#"[[:h/set (keyword "h/admin true] [:db/add \"z\" :h/s") "y"]]"#,
+    ] {
+        it.eval_to_string(&format!("(mentat.store/transact c {tx})"))
+            .expect_err(tx);
+    }
+    // Nor can a function transact on its own.
+    it.eval(
+        r#"(mentat.store/transact c [{:db/ident :h/self :db/fn
+             "(fn [db] (mentat.store/transact (mentat.store/open) [[:h/self]]) [])"}])"#,
+    )
+    .expect("install :h/self");
+    let e = it
+        .eval_to_string("(mentat.store/transact c [[:h/self]])")
+        .expect_err("a function can't transact");
+    assert!(e.contains("txfn-transact"), "{e}");
 }
 
 /// `pull`, `entities` and a find-pull `q` on an as-of / since db read that

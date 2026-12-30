@@ -9,6 +9,7 @@
 #![cfg(feature = "mino")]
 
 use mentat::script::Interpreter;
+use mentat::Queryable;
 
 /// Open an in-memory store, define `:person/name`, and insert Alice.
 fn seeded() -> Interpreter {
@@ -98,10 +99,10 @@ fn inst_and_uuid_representations_round_trip_through_the_reader() {
 
 /// The instant OUTPUT path is real: an as-of `datoms` reconstruction replays
 /// the `transactions` table, which carries the per-tx `:db/txInstant`
-/// (instant-typed) datom. That instant is emitted as the tagged reader form,
-/// proving `typed_value`/`edn_value` map `Instant` to `(clojure.instant/...)`.
+/// (instant-typed) datom. It comes out as an instant value: it prints as an
+/// `#inst` literal, and `inst?` holds.
 #[test]
-fn instant_output_path_emits_tagged_form() {
+fn instants_read_from_the_store_are_instants() {
     let mut it = seeded();
     let basis: i64 = it
         .eval_to_string("(:mentat.store/basis-tx (mentat.store/db c))")
@@ -114,8 +115,8 @@ fn instant_output_path_emits_tagged_form() {
         ))
         .expect("as-of datoms failed");
     assert!(
-        ds.contains("(clojure.instant/read-instant-date"),
-        "as-of datoms should carry a tagged instant (:db/txInstant): {ds}"
+        ds.contains(":db/txInstant #inst \""),
+        "as-of datoms should carry an instant (:db/txInstant): {ds}"
     );
 }
 
@@ -156,4 +157,36 @@ fn with_default_path_makes_no_arg_open_use_that_file() {
         )
         .unwrap_or_default();
     assert!(!r.contains("Zed"), "in-memory store leaked: {r}");
+}
+
+/// A transaction that fails while its functions are looked up leaves the store
+/// alone. The store used to be swapped for an empty in-memory one meanwhile,
+/// and stayed swapped when the parser panicked: later writes returned `Ok` and
+/// were lost.
+#[test]
+fn a_failed_expansion_keeps_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db").display().to_string();
+    let mut store = mentat::Store::open(&path).unwrap();
+    store
+        .transact(
+            r#"[{:db/ident :m/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                {:db/ident :fn/f :db/fn "(fn [db] [{:m/n 1}])"}]"#,
+        )
+        .unwrap();
+    store.transact("[[:fn/f] {:m/n 2}]").unwrap();
+    for bad in [
+        "[[:db/add \"c\" :m/n 9223372036854775808]]",
+        "[[:fn/f] [:fn/f 1]]",
+        "[[:fn/f]",
+    ] {
+        store.transact(bad).expect_err(bad);
+    }
+    store.transact("[{:m/n 3}]").unwrap();
+    drop(store);
+    let store = mentat::Store::open(&path).unwrap();
+    let out = store
+        .q_once("[:find [?n ...] :where [_ :m/n ?n]]", None)
+        .unwrap();
+    assert_eq!(out.into_coll().unwrap().len(), 3);
 }
