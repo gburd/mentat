@@ -228,10 +228,9 @@ pub fn mentat_slow_queries(
                    total_time::DOUBLE PRECISION,
                    self_time::DOUBLE PRECISION
             FROM pg_stat_user_functions
-            WHERE funcname LIKE 'mentat_%' OR funcname IN ('edn_t', 'edn_q', 'edn_pull', 'edn_eval')
-              AND calls > 0
-              AND (total_time / calls) > {threshold}
-            ORDER BY (total_time / calls) DESC
+            WHERE (funcname LIKE 'mentat_%' OR funcname IN ('edn_t', 'edn_q', 'edn_pull', 'edn_eval'))
+              AND total_time / NULLIF(calls, 0) > {threshold}
+            ORDER BY total_time / NULLIF(calls, 0) DESC
             ",
         );
 
@@ -391,7 +390,7 @@ pub fn mentat_storage_stats() -> Result<JsonB, Box<dyn std::error::Error + Send 
         // Index sizes
         let mut indexes_arr = Vec::new();
         let idx_query = r"
-            SELECT indexrelname AS index_name,
+            SELECT indexrelname::TEXT AS index_name,
                    pg_size_pretty(pg_relation_size(indexrelid)) AS index_size
             FROM pg_stat_user_indexes
             WHERE schemaname = 'mentat'

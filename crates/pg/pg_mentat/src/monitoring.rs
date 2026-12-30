@@ -303,7 +303,7 @@ pub fn mentat_index_health() -> Result<
         let query = r"
             SELECT
                 i.schemaname || '.' || i.relname AS table_name,
-                i.indexrelname AS index_name,
+                i.indexrelname::TEXT AS index_name,
                 pg_size_pretty(pg_relation_size(i.indexrelid)) AS index_size,
                 pg_size_pretty(pg_relation_size(i.relid)) AS table_size,
                 i.idx_scan AS index_scans,
@@ -312,11 +312,11 @@ pub fn mentat_index_health() -> Result<
                 CASE
                     WHEN pg_relation_size(i.relid) > 8192 AND t.n_live_tup > 0 THEN
                         ROUND(
-                            (t.n_dead_tup::FLOAT / GREATEST(t.n_live_tup + t.n_dead_tup, 1)) * 100,
+                            (t.n_dead_tup::NUMERIC / GREATEST(t.n_live_tup + t.n_dead_tup, 1)) * 100,
                             1
                         )
                     ELSE 0
-                END AS bloat_estimate_pct
+                END::DOUBLE PRECISION AS bloat_estimate_pct
             FROM pg_stat_user_indexes i
             JOIN pg_stat_user_tables t ON t.relid = i.relid
             WHERE i.schemaname = 'mentat'
@@ -449,79 +449,4 @@ pub fn mentat_health_check() -> Result<pgrx::JsonB, Box<dyn std::error::Error + 
     })?;
 
     Ok(pgrx::JsonB(result))
-}
-
-// ============================================================================
-// Index Health SQL View Creation
-// ============================================================================
-
-/// Generate the SQL to create the `mentat.index_health` view.
-///
-/// This view provides a persistent, queryable interface to index bloat
-/// and usage statistics. It's created during `CREATE EXTENSION` and
-/// can be refreshed at any time.
-pub fn index_health_view_sql() -> &'static str {
-    r"
-    CREATE OR REPLACE VIEW mentat.index_health AS
-    SELECT
-        i.schemaname || '.' || i.relname AS table_name,
-        i.indexrelname AS index_name,
-        pg_size_pretty(pg_relation_size(i.indexrelid)) AS index_size,
-        pg_size_pretty(pg_relation_size(i.relid)) AS table_size,
-        i.idx_scan AS index_scans,
-        i.idx_tup_fetch AS rows_fetched,
-        t.n_dead_tup AS dead_tuples,
-        t.n_live_tup AS live_tuples,
-        CASE
-            WHEN t.n_live_tup + t.n_dead_tup > 0 THEN
-                ROUND(
-                    (t.n_dead_tup::FLOAT / (t.n_live_tup + t.n_dead_tup)) * 100,
-                    1
-                )
-            ELSE 0
-        END AS bloat_estimate_pct,
-        t.last_vacuum,
-        t.last_autovacuum,
-        t.last_analyze,
-        t.last_autoanalyze
-    FROM pg_stat_user_indexes i
-    JOIN pg_stat_user_tables t ON t.relid = i.relid
-    WHERE i.schemaname = 'mentat'
-    ORDER BY pg_relation_size(i.indexrelid) DESC
-    "
-}
-
-/// Generate the SQL to create the `mentat.table_health` view.
-///
-/// Shows table-level statistics including row counts, dead tuples,
-/// sizes, and maintenance timestamps.
-pub fn table_health_view_sql() -> &'static str {
-    r"
-    CREATE OR REPLACE VIEW mentat.table_health AS
-    SELECT
-        schemaname || '.' || relname AS table_name,
-        n_live_tup AS live_tuples,
-        n_dead_tup AS dead_tuples,
-        CASE
-            WHEN n_live_tup + n_dead_tup > 0 THEN
-                ROUND(
-                    (n_dead_tup::FLOAT / (n_live_tup + n_dead_tup)) * 100,
-                    1
-                )
-            ELSE 0
-        END AS dead_pct,
-        pg_size_pretty(pg_relation_size(relid)) AS table_size,
-        pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
-        last_vacuum,
-        last_autovacuum,
-        last_analyze,
-        last_autoanalyze,
-        vacuum_count,
-        autovacuum_count,
-        analyze_count,
-        autoanalyze_count
-    FROM pg_stat_user_tables
-    WHERE schemaname = 'mentat'
-    ORDER BY pg_total_relation_size(relid) DESC
-    "
 }
