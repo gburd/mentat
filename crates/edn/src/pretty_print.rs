@@ -292,9 +292,9 @@ mod test {
 
     #[test]
     fn test_large_collection() {
-        let n = 300_000;
-        let data = crate::Value::Vector(vec![crate::Value::Nil; n]);
-        assert_eq!(data.to_pretty(80).unwrap().len(), 4 * n + 1);
+        let data = crate::Value::Vector(vec![crate::Value::Nil; 300_000]);
+        let printed = data.to_pretty(80).unwrap();
+        assert!(parse::value(&printed).unwrap().without_spans() == data);
     }
 
     /// Printing then reparsing must be the identity. The printer emitted the
