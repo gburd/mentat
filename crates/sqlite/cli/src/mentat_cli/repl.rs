@@ -167,6 +167,9 @@ pub struct Repl {
     timer_on: bool,
     /// Commands that failed (batch mode exits non-zero if any did).
     pub errors: usize,
+    batch: bool,
+    /// The last command was to open a database, and failed.
+    open_failed: bool,
 }
 
 /// Print an error and count it.
@@ -219,18 +222,25 @@ impl Repl {
             store,
             timer_on: false,
             errors: 0,
+            batch,
+            open_failed: false,
         })
     }
 
     /// Runs the REPL: the startup commands (echoed if `echo`), then input
-    /// until EOF.
-    pub fn run(&mut self, startup_commands: Option<Vec<Command>>, echo: bool) {
+    /// until EOF. Returns false, without going on, if a startup command or a
+    /// batch script couldn't open its database: what follows is meant for
+    /// that database, not for the one open now.
+    pub fn run(&mut self, startup_commands: Option<Vec<Command>>, echo: bool) -> bool {
         if let Some(cmds) = startup_commands {
             for command in cmds.iter() {
                 if echo {
                     println!("{}", command.output());
                 }
                 self.handle_command(command.clone());
+                if self.open_failed {
+                    return false;
+                }
             }
         }
 
@@ -240,8 +250,12 @@ impl Repl {
             match res {
                 Ok(MetaCommand(cmd)) => {
                     debug!("read command: {:?}", cmd);
+                    self.open_failed = false;
                     if !self.handle_command(cmd) {
                         break;
+                    }
+                    if self.batch && self.open_failed {
+                        return false;
                     }
                 }
                 Ok(Empty) | Ok(More) => (),
@@ -249,7 +263,9 @@ impl Repl {
                     if self.input_reader.is_tty() {
                         println!();
                     }
-                    if self.input_reader.has_pending() {
+                    if let Some(e) = self.input_reader.take_error() {
+                        fail!(self, "Error reading input: {}", e);
+                    } else if self.input_reader.has_pending() {
                         fail!(self, "Incomplete command at end of input");
                     }
                     break;
@@ -259,16 +275,17 @@ impl Repl {
         }
 
         self.input_reader.save_history();
+        true
     }
 
     fn cache(&mut self, attr: String, direction: CacheDirection) {
         if let Some(kw) = parse_namespaced_keyword(attr.as_str()) {
             match self.store.cache(&kw, direction) {
                 Result::Ok(_) => (),
-                Result::Err(e) => eprintln!("Couldn't cache attribute: {}", e),
+                Result::Err(e) => fail!(self, "Couldn't cache attribute: {}", e),
             };
         } else {
-            eprintln!("Invalid attribute {}", attr);
+            fail!(self, "Invalid attribute {}", attr);
         }
     }
 
@@ -299,7 +316,10 @@ impl Repl {
             Command::Open(db) => {
                 match self.open(db) {
                     Ok(_) => println!("Database {:?} opened", self.db_name()),
-                    Err(e) => fail!(self, "{}", e),
+                    Err(e) => {
+                        fail!(self, "{}", e);
+                        self.open_failed = true;
+                    }
                 };
             }
             Command::Eval(src) => self.eval(&src),
@@ -312,7 +332,10 @@ impl Repl {
                         self.db_name(),
                         encryption_key
                     ),
-                    Err(e) => eprintln!("{}", e),
+                    Err(e) => {
+                        fail!(self, "{}", e);
+                        self.open_failed = true;
+                    }
                 }
             }
             Command::Query(query) => {
@@ -328,7 +351,8 @@ impl Repl {
                 self.explain_query(query);
             }
             Command::QueryPrepared(query) => {
-                self.store
+                let r = self
+                    .store
                     .q_prepare(query.as_str(), None)
                     .and_then(|mut p| {
                         let prepare_end = Instant::now();
@@ -343,19 +367,19 @@ impl Repl {
                         end = Some(Instant::now());
                         r
                     })
-                    .map(|o| self.print_results(o))
-                    .map_err(|err| {
-                        eprintln!("{:?}.", err);
-                    })
-                    .ok();
+                    .map_err(Error::from)
+                    .and_then(|o| self.print_results(o));
+                if let Err(err) = r {
+                    fail!(self, "{}.", err);
+                }
             }
             Command::Schema => {
                 match self.store.current_schema() {
                     Ok(schema) => match schema.to_edn_value().to_pretty(120) {
                         Ok(s) => println!("{}", s),
-                        Err(e) => eprintln!("{}", e),
+                        Err(e) => fail!(self, "{}", e),
                     },
-                    Err(e) => eprintln!("{}", e),
+                    Err(e) => fail!(self, "{}", e),
                 };
             }
 
@@ -508,7 +532,7 @@ impl Repl {
         let old_db_name = self.db_name();
         match self.open("") {
             Ok(_) => println!("Database {:?} closed.", old_db_name),
-            Err(e) => eprintln!("{}", e),
+            Err(e) => fail!(self, "{}", e),
         };
     }
 
@@ -516,7 +540,7 @@ impl Repl {
         self.timer_on = on;
     }
 
-    fn help_command(&self, args: Vec<String>) {
+    fn help_command(&mut self, args: Vec<String>) {
         let stdout = ::std::io::stdout();
         let mut output = TabWriter::new(stdout.lock());
         if args.is_empty() {
@@ -533,8 +557,7 @@ impl Repl {
                     write!(output, ".{}\t", cmd).unwrap();
                     writeln!(output, "{}", msg).unwrap();
                 } else {
-                    eprintln!("Unrecognised command {}", arg);
-                    return;
+                    return fail!(self, "Unrecognised command {}", arg);
                 }
             }
         }
@@ -595,9 +618,9 @@ impl Repl {
         Ok(())
     }
 
-    pub fn explain_query(&self, query: String) {
+    pub fn explain_query(&mut self, query: String) {
         match self.store.q_explain(query.as_str(), None) {
-            Result::Err(err) => println!("{:?}.", err),
+            Result::Err(err) => fail!(self, "{}.", err),
             Result::Ok(QueryExplanation::KnownConstant) => println!("Query is known constant!"),
             Result::Ok(QueryExplanation::KnownEmpty(empty_because)) => {
                 println!("Query is known empty: {:?}", empty_because)

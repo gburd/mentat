@@ -81,19 +81,19 @@ pub fn run() -> i32 {
     opts.optmulti(
         "q",
         "query",
-        "Execute a query on startup. Queries are executed after any transacts.",
+        "Execute a query on startup. Queries, transacts and imports run in the order given.",
         "QUERY",
     );
     opts.optmulti(
         "t",
         "transact",
-        "Execute a transact on startup. Transacts are executed before queries.",
+        "Execute a transact on startup.",
         "TRANSACT",
     );
     opts.optmulti(
         "i",
         "import",
-        "Execute an import on startup. Imports are executed before queries.",
+        "Transact the contents of a file on startup.",
         "PATH",
     );
     opts.optmulti(
@@ -139,39 +139,24 @@ pub fn run() -> i32 {
         false => None,
     };
 
-    let mut last_arg: Option<&str> = None;
-
-    let cmds: Vec<command_parser::Command> = args
-        .iter()
-        .filter_map(|arg| match last_arg {
-            Some("-d") => {
-                last_arg = None;
-                if let Some(ref k) = key {
-                    Some(command_parser::Command::OpenEncrypted(
-                        arg.clone(),
-                        k.clone(),
-                    ))
-                } else {
-                    Some(command_parser::Command::Open(arg.clone()))
-                }
-            }
-            Some("-q") => {
-                last_arg = None;
-                Some(command_parser::Command::Query(arg.clone()))
-            }
-            Some("-i") => {
-                last_arg = None;
-                Some(command_parser::Command::Import(arg.clone()))
-            }
-            Some("-t") => {
-                last_arg = None;
-                Some(command_parser::Command::Transact(arg.clone()))
-            }
-            Some(_) | None => {
-                last_arg = Some(arg);
-                None
-            }
-        })
+    // The database first, whatever its place on the command line, then the rest in order.
+    let mut cmds: Vec<(usize, command_parser::Command)> = vec![];
+    for (opt, command) in [
+        ("q", command_parser::Command::Query as fn(String) -> _),
+        ("t", command_parser::Command::Transact),
+        ("i", command_parser::Command::Import),
+    ] {
+        let given = matches.opt_strs_pos(opt).into_iter();
+        cmds.extend(given.map(|(pos, arg)| (pos, command(arg))));
+    }
+    cmds.sort_by_key(|(pos, _)| *pos);
+    let open = matches.opt_str("d").map(|path| match key {
+        Some(key) => command_parser::Command::OpenEncrypted(path, key),
+        None => command_parser::Command::Open(path),
+    });
+    let cmds: Vec<_> = open
+        .into_iter()
+        .chain(cmds.into_iter().map(|(_, cmd)| cmd))
         .collect();
 
     // Batch mode: -e commands, else --file, else a non-TTY stdin. Commands
@@ -207,9 +192,10 @@ pub fn run() -> i32 {
         }
     };
 
-    repl.run(Some(cmds), !is_batch);
-
-    if is_batch && repl.errors > 0 {
+    // An interactive session has shown its errors, but one that couldn't open its database never
+    // started.
+    let opened = repl.run(Some(cmds), !is_batch);
+    if !opened || (is_batch && repl.errors > 0) {
         1
     } else {
         0
@@ -227,7 +213,8 @@ fn print_usage(arg0: &str, opts: &Options) {
         opts.usage(&format!(
             "Usage: {} [OPTIONS]\n\n\
              With -e, --file, or piped stdin, runs REPL commands non-interactively\n\
-             (no prompts) and exits 1 if any failed. Example:\n  \
+             (no prompts) and exits 1 if any failed. A database that can't be opened ends\n\
+             the run. Example:\n  \
              {} -d my.db -e '.q [:find ?n :in ?e :where [?e :person/name ?n]] {{\"inputs\": [65536]}}'",
             arg0, arg0
         ))
