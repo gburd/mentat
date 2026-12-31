@@ -47,6 +47,34 @@ mod tests {
         assert!(obj.get("generated_sql").is_some(), "generated_sql key");
     }
 
+    /// Every format mentat.explain_format takes. json always failed with
+    /// "EXPLAIN returned no rows": its one row has the type json, not text.
+    #[pg_test]
+    fn test_explain_formats() {
+        setup();
+        let plan = |format: &str| {
+            Spi::run(&format!("SET LOCAL mentat.explain_format = '{format}'")).expect("guc");
+            let r = crate::functions::query::mentat_explain(
+                "[:find ?e :in ?n :where [?e :ex/name ?n]]",
+                JsonB(serde_json::json!({"inputs": ["x"]})),
+            );
+            r.unwrap_or_else(|e| panic!("{format}: {e}")).0["explain_plan"].clone()
+        };
+        let json = plan("json");
+        assert!(json[0]["Plan"]["Node Type"].is_string(), "{json}");
+        for (format, want) in [
+            ("text", "cost="),
+            ("yaml", "Node Type:"),
+            ("xml", "<Node-Type>"),
+        ] {
+            let got = plan(format);
+            assert!(
+                got.as_str().is_some_and(|p| p.contains(want)),
+                "{format}: {got}"
+            );
+        }
+    }
+
     // Issue #330: mentat_explain and mentat_query_sql must honour collection
     // `[?x ...]` :in inputs. Before the fix they compiled the query with the
     // collection silently dropped, so the SQL (and its plan) had no filter on

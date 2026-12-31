@@ -221,4 +221,61 @@ mod tests {
             json!(31)
         );
     }
+
+    /// Full-text and trigram search read the query's basis, with the values
+    /// of that time: they searched current values whatever the basis was.
+    /// A search that has only current values refuses another basis.
+    #[pg_test]
+    fn search_reads_the_basis() {
+        crate::ensure_extension_loaded();
+        Spi::run("SELECT bootstrap_schema()").expect("bootstrap");
+        Spi::run("CREATE EXTENSION IF NOT EXISTS pg_trgm").expect("pg_trgm");
+        let tx = |edn: &str| {
+            let r = crate::functions::transact::mentat_transact(edn).expect(edn);
+            serde_json::from_str::<serde_json::Value>(&r).expect("report")
+        };
+        tx(
+            "[{:db/ident :sb/bio :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+              :db/fulltext true}]",
+        );
+        let r = tx("[{:db/id \"b\" :sb/bio \"lazy dog\"} {:sb/bio \"quick dog\"}]");
+        let (b, t1) = (&r["tempids"]["b"], &r["db-after"]["basis-t"]);
+        let t2 = &tx(&format!("[[:db/add {b} :sb/bio \"changed text\"]]"))["db-after"]["basis-t"];
+        for (search, more) in [("fulltext", ""), ("similar-to", " 0.3")] {
+            for (words, opts, want) in [
+                ("dog", serde_json::json!({}), &["quick dog"][..]),
+                (
+                    "dog",
+                    serde_json::json!({"asOf": t1}),
+                    &["lazy dog", "quick dog"],
+                ),
+                ("changed", serde_json::json!({}), &["changed text"]),
+                ("changed", serde_json::json!({"asOf": t1}), &[]),
+                (
+                    "changed",
+                    serde_json::json!({"since": t1}),
+                    &["changed text"],
+                ),
+                ("dog", serde_json::json!({"since": t1}), &[]),
+                ("dog", serde_json::json!({"asOf": t2}), &["quick dog"]),
+            ] {
+                let query = format!(
+                    "[:find [?v ...] :where [({search} $ :sb/bio \"{words}\"{more}) [[?e ?v]]] \
+                     :order ?v]"
+                );
+                let r = crate::functions::query::mentat_query(&query, pgrx::JsonB(opts.clone()));
+                assert_eq!(
+                    r.expect(&query).0["result"],
+                    serde_json::json!(want),
+                    "{query} {opts}"
+                );
+            }
+        }
+        let err = crate::functions::query::mentat_query(
+            "[:find ?e :where [(bm25-match $ :sb/bio \"dog\" 5) [[?e ?s]]]]",
+            pgrx::JsonB(serde_json::json!({"asOf": t1})),
+        );
+        let err = err.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(":db.error/unsupported-basis"), "{err}");
+    }
 }
