@@ -1,0 +1,106 @@
+// Copyright 2026 Greg Burd
+//
+// Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+// this file except in compliance with the License. You may obtain a copy of the
+// License at http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing, software distributed
+// under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+
+//! Queries whose answer depends on the type or the scope of a variable: values of different types
+//! that SQL takes for equal, fulltext values in the log, variables local to an `or-join` or
+//! `not-join`, and constants.
+
+use mentat::{Binding, QueryInputs, QueryResults, Queryable, Store, TypedValue, Variable};
+
+const SCHEMA: &str = r#"[
+  {:db/ident :v/id :db/valueType :db.type/string  :db/cardinality :db.cardinality/one
+   :db/unique :db.unique/identity :db/index true}
+  {:db/ident :v/l  :db/valueType :db.type/long    :db/cardinality :db.cardinality/one}
+  {:db/ident :v/l2 :db/valueType :db.type/long    :db/cardinality :db.cardinality/one}
+  {:db/ident :v/d  :db/valueType :db.type/double  :db/cardinality :db.cardinality/one}
+  {:db/ident :v/b  :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
+  {:db/ident :v/r  :db/valueType :db.type/ref     :db/cardinality :db.cardinality/one}
+  {:db/ident :v/i  :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
+  {:db/ident :v/s  :db/valueType :db.type/string  :db/cardinality :db.cardinality/one}
+  {:db/ident :v/k  :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
+  {:db/ident :v/ft :db/valueType :db.type/string  :db/cardinality :db.cardinality/one
+   :db/fulltext true :db/index true}]"#;
+
+/// Entity "one" has the value 1 of every type stored as a number.
+fn setup() -> Store {
+    let mut s = Store::open("").expect("opened");
+    s.transact(SCHEMA).expect("schema");
+    s.transact(
+        r#"[{:db/id "one" :v/id "one" :v/l 1 :v/l2 1 :v/d 1.0 :v/b true :v/r 1 :v/s "1" :v/k :k/x
+             :v/i #inst "1970-01-01T00:00:00.000001Z"}
+            {:v/id "five" :v/l 5 :v/r "one"}]"#,
+    )
+    .expect("data");
+    s
+}
+
+fn text(b: &Binding) -> String {
+    match b {
+        Binding::Scalar(TypedValue::String(s)) => s.to_string(),
+        Binding::Scalar(TypedValue::Keyword(k)) => k.to_string(),
+        Binding::Scalar(TypedValue::Long(n)) => n.to_string(),
+        Binding::Scalar(TypedValue::Boolean(n)) => n.to_string(),
+        Binding::Scalar(TypedValue::Double(n)) => format!("{:?}", n.0),
+        b => format!("{b:?}"),
+    }
+}
+
+/// The rows, each as text, sorted.
+fn rows(results: QueryResults) -> Vec<String> {
+    let mut v: Vec<String> = match results {
+        QueryResults::Scalar(b) => b.iter().map(text).collect(),
+        QueryResults::Coll(bs) => bs.iter().map(text).collect(),
+        QueryResults::Tuple(t) => t
+            .iter()
+            .map(|bs| bs.iter().map(text).collect::<Vec<_>>().join(" "))
+            .collect(),
+        QueryResults::Rel(r) => r
+            .rows()
+            .map(|bs| bs.iter().map(text).collect::<Vec<_>>().join(" "))
+            .collect(),
+    };
+    v.sort();
+    v
+}
+
+fn expect(s: &Store, query: &str, want: &[&str]) {
+    let out = s
+        .q_once(query, None)
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+    assert_eq!(rows(out.results), want, "{query}");
+}
+
+fn expect_in(s: &Store, query: &str, inputs: QueryInputs, want: &[&str]) {
+    let out = s
+        .q_once(query, inputs)
+        .unwrap_or_else(|e| panic!("{query}: {e}"));
+    assert_eq!(rows(out.results), want, "{query}");
+}
+
+fn var(name: &str) -> Variable {
+    Variable::from_valid_name(name)
+}
+
+/// -1 is no entity id, but it is a long.
+#[test]
+fn negative_integers_can_be_bound() {
+    let s = setup();
+    expect(&s, "[:find ?l . :where [(ground -1) ?l]]", &["-1"]);
+    expect(
+        &s,
+        "[:find [?l ...] :where [(ground [5 -1]) [?l ...]]]",
+        &["-1", "5"],
+    );
+    expect(
+        &s,
+        "[:find ?i ?l :where [?e :v/id ?i] [(get-else $ ?e :v/l2 -1) ?l]]",
+        &["five -1", "one 1"],
+    );
+}
