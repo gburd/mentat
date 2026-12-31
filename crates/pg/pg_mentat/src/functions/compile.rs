@@ -7,7 +7,6 @@
 //! together, never edited.  An `or` is gone before that ([`disjuncts`]).
 
 use crate::cache::{AttributeInfo, SchemaCache};
-use crate::functions::pull::live_table;
 use crate::functions::query::TemporalOption;
 use crate::functions::scope::{disjuncts, shown};
 use crate::functions::term::{ColTy, Term, FALSE, TAG};
@@ -373,19 +372,20 @@ impl<'q> Compiler<'q> {
         let Some(value) = self.lit_as(&Lit::from_json(value)?, attr.ty)? else {
             return Ok(None);
         };
-        let table = live_table(
-            self.prefix.trim_end_matches('.'),
-            attr.ty.table(),
-            self.temporal.as_of,
-            self.temporal.since,
+        let mut c = Compiler::new(
+            &self.prefix,
+            &self.store_name,
+            self.store_id,
+            self.temporal,
+            &[],
         );
-        let mut params = Params::default();
-        let v = params.scalar(value);
-        let sql = format!(
-            "SELECT e FROM {table} AS l WHERE store_id = {} AND a = {} AND v = {v} LIMIT 1",
-            self.store_id, attr.entid
-        );
-        Ok(crate::functions::query::select_one_i64_ro(&sql, &params.0))
+        let v = c.params.scalar(value);
+        let datoms = c.datoms(attr.ty, Some(attr.entid), false);
+        let sql = format!("SELECT e FROM ({datoms}) AS t WHERE v = {v} LIMIT 1");
+        Ok(crate::functions::query::select_one_i64_ro(
+            &sql,
+            &c.params.0,
+        ))
     }
 
     /// `lit` as a value of type `ty`, or None if it is no such value.

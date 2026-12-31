@@ -201,9 +201,12 @@ pub static QUERY_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(30_000);
 /// Prevents cartesian explosion from consuming all memory.
 pub static MAX_RESULT_ROWS: GucSetting<i32> = GucSetting::<i32>::new(100_000);
 
-/// Maximum recursion depth for recursive rule evaluation (WITH RECURSIVE).
-/// Limits CTE depth to prevent infinite loops from self-referential rules.
-/// Default 100. Applied via SET LOCAL max_recursive_iterations.
+/// The most levels an unbounded pull recursion (`{:attr ...}`) follows. A
+/// deeper one is an error. Default 100.
+///
+/// It does not apply to rules. A recursive rule ends when a round finds no
+/// new rows, so a cycle in the data does not make it endless. Only a rule that
+/// computes new values can run on, and mentat.query_timeout_ms stops that.
 pub static MAX_RECURSION_DEPTH: GucSetting<i32> = GucSetting::<i32>::new(100);
 
 /// Temp file limit for intermediate results during query execution.
@@ -254,10 +257,6 @@ pub fn max_result_rows() -> i32 {
 }
 
 /// Read the current value of `mentat.max_recursion_depth`.
-#[expect(
-    dead_code,
-    reason = "GUC reader; may be used by future rule invocation paths"
-)]
 pub fn max_recursion_depth() -> i32 {
     MAX_RECURSION_DEPTH.get()
 }
@@ -336,8 +335,8 @@ pub unsafe fn init_planner_hooks() {
 
     GucRegistry::define_int_guc(
         c"mentat.max_recursion_depth",
-        c"Maximum recursion depth for rules.",
-        c"Limits WITH RECURSIVE CTE depth to prevent infinite loops from self-referential rules. Default 100.",
+        c"Maximum depth of an unbounded recursion in a pull pattern.",
+        c"A pull with {:attr ...} that goes deeper than this is an error. Default 100. Recursive rules are not limited by it: they end when they find no new rows, and mentat.query_timeout_ms stops one that computes new values for ever.",
         &MAX_RECURSION_DEPTH,
         1,
         10_000,

@@ -145,6 +145,15 @@ fn execute_cached_query<'a>(
     Ok(result)
 }
 
+/// Run `sql` with a cached plan.
+pub(crate) fn select_cached<'a>(
+    client: &pgrx::spi::SpiClient<'a>,
+    sql: &str,
+    params: &[DatumWithOid<'_>],
+) -> Result<pgrx::spi::SpiTupleTable<'a>, pgrx::spi::SpiError> {
+    execute_cached_query(client, sql, params, &QueryComplexity::default())
+}
+
 /// The plan cache key: the SQL text, then a NUL, the parameter type OIDs, a
 /// NUL and the user's OID (SQL text holds no NUL, so the stats' SQL prefix is
 /// the text itself).
@@ -201,7 +210,9 @@ pub(crate) fn ext_operator(ext: &str, op: &str) -> String {
 ///
 /// The result is cached in a thread-local to avoid repeated SPI lookups within
 /// the same backend session.
-fn resolve_store_id(schema_prefix: &str) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn resolve_store_id(
+    schema_prefix: &str,
+) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
     // Extract schema name: "mentat." -> "mentat", "\"mentat_foo\"." -> "mentat_foo"
     let schema = schema_prefix.trim_end_matches('.');
     let schema = schema.trim_matches('"');
@@ -633,7 +644,7 @@ fn window(parsed: &ParsedQuery, inputs: &Inputs, options: Window) -> Result<Wind
 /// Resolve a store name to a qualified schema prefix (e.g., "mentat." or "mentat_my_store.").
 ///
 /// The prefix includes the trailing dot, ready to be prepended to table names.
-fn resolve_schema_prefix(store_name: &str) -> String {
+pub(crate) fn resolve_schema_prefix(store_name: &str) -> String {
     let schema = get_schema_for_store(store_name);
     format!("{}.", quote_ident(&schema))
 }
@@ -745,12 +756,17 @@ impl PreparedQuery {
                 })
                 .collect();
             let ids: Vec<i64> = ids.into_iter().collect();
-            let maps = crate::functions::pull::pull_for_find(
+            // A pull has edn_pull's instants, unless they are tagged.
+            let style = match self.style {
+                Style::Tagged => Style::Tagged,
+                _ => Style::Pull,
+            };
+            let maps = crate::functions::pull::pull_entities(
                 &self.store,
                 pattern,
                 &ids,
-                (self.temporal.as_of, self.temporal.since),
-                self.style == Style::Tagged,
+                &self.temporal,
+                style,
             )?;
             pulled.insert(i, ids.into_iter().zip(maps).collect());
         }
