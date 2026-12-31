@@ -699,28 +699,30 @@ impl ConjoiningClauses {
         //
         // A variable that no arm binds is only the name of a variable of another `or-join` or
         // `not-join` in the arms, and nothing there depends on it (see `mentioned_anywhere`).
+        // Its types still count: an arm can ask for one with a type annotation.
         let projection: BTreeSet<Variable> = projected
-            .into_iter()
+            .iter()
             .filter(|var| {
                 let binds = |cc: &ConjoiningClauses| {
                     cc.is_value_bound(var) || cc.column_bindings.contains_key(var)
                 };
                 acc.iter().any(binds)
             })
+            .cloned()
             .collect();
         let mut type_needed: BTreeSet<Variable> = BTreeSet::default();
 
-        // Collect the types of the projected variables from the arms; the arms already have those
+        // Collect the types of the variables in the list from the arms; the arms already have those
         // the parent knew.  The other variables are local to the arms, even one the enclosing query
         // happens to have too.
         let mut types: BTreeMap<Variable, ValueTypeSet> = BTreeMap::default();
-        for var in projection.iter() {
+        for var in projected.iter() {
             let ty = acc.iter().fold(ValueTypeSet::none(), |ty, cc| {
                 ty.union(cc.known_type_set(var))
             });
             // For any variable which has an imprecise type in the UNION, add it to the set that
             // needs type extraction. All UNION arms must project the same columns.
-            if !ty.is_unit() {
+            if !ty.is_unit() && projection.contains(var) {
                 type_needed.insert(var.clone());
             }
             types.insert(var.clone(), ty);

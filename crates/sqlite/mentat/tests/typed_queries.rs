@@ -430,6 +430,13 @@ fn or_join_arm_with_only_a_type() {
             assert!(e.to_string().contains("unbound variable ?v"), "{e}");
         }
     }
+    // The types that the arms ask for rule out the type that a later clause gives ?v.
+    for a in [":v/s", ":v/k"] {
+        let clauses = format!(
+            "(or-join [?v] [(type ?v :db.type/boolean)] [(type ?v :db.type/long)]) [_ {a} ?v]"
+        );
+        expect(&s, &query(clauses), &[]);
+    }
     // Where the type is known, there is nothing left to ask.
     let known = format!("(or-join [?v] [_ :v/s ?v] (and [_ :v/l ?v] {none}))");
     expect(&s, &query(known), &["1", "1", "5"]);
