@@ -1065,3 +1065,67 @@ fn move_a_unique_value_in_one_transaction() {
     .expect("move");
     assert_eq!(holders("Jane"), vec![vec![c_.to_string()]]);
 }
+
+/// A tempid can't take an identity value released in the same transaction, and an upserting
+/// tempid keeps its other identity values, as on SQLite (crates/sqlite/mentat/tests/unique_move.rs).
+/// Both lost the value.
+#[test]
+fn identity_values_are_never_dropped() {
+    let c = Connection::open_in_memory().unwrap();
+    let s = seeded(&c);
+    s.transact(
+        "[{:db/ident :person/mail :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}]",
+    )
+    .unwrap();
+    let alice = |s: &DuckStore| q(s, r#"[:find ?e :where [?e :person/name "Alice"]]"#);
+    let before = alice(&s);
+    let e = &before[0][0];
+    for (tx, kind) in [
+        (
+            format!(
+                r#"[[:db/retract {e} :person/name "Alice"] {{:person/name "Alice" :person/age 1}}]"#
+            ),
+            "AddRetractConflict",
+        ),
+        (
+            format!(r#"[[:db/retractEntity {e}] {{:db/id "x" :person/name "Alice"}}]"#),
+            "AddRetractConflict",
+        ),
+        (
+            format!(r#"[[:db/add {e} :person/name "Al"] {{:person/name "Alice" :person/age 1}}]"#),
+            "CardinalityOneAddConflict",
+        ),
+    ] {
+        let err = s.transact(&tx).expect_err(&tx).to_string();
+        assert!(err.contains(kind), "{tx}: {err}");
+        assert_eq!(alice(&s), before, "{tx}");
+    }
+    s.transact(r#"[{:person/name "Alice" :person/mail "a@x"}]"#)
+        .unwrap();
+    assert_eq!(
+        q(&s, r#"[:find ?e :where [?e :person/mail "a@x"]]"#),
+        before
+    );
+}
+
+/// A transaction that fails after its datoms are written (a unique attribute needs :db/index)
+/// leaves nothing, and its id goes to the next one.
+#[test]
+fn a_failed_transact_leaves_nothing_behind() {
+    let c = Connection::open_in_memory().unwrap();
+    let s = seeded(&c);
+    let ages = |s: &DuckStore| q(s, "[:find ?e ?a :where [?e :person/age ?a]]");
+    let (before, last) = (ages(&s), s.last_tx().unwrap());
+    s.transact(
+        r#"[{:person/name "Alice" :person/age 99}
+            {:db/ident :bad/one :db/unique :db.unique/value :db/valueType :db.type/string
+             :db/cardinality :db.cardinality/one}]"#,
+    )
+    .expect_err("invalid attribute");
+    assert_eq!((ages(&s), s.last_tx().unwrap()), (before, last));
+    let next = s
+        .transact(r#"[{:person/name "Alice" :person/age 31}]"#)
+        .unwrap();
+    assert_eq!(next.tx_id, last + 1);
+}
