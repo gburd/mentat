@@ -1021,9 +1021,8 @@ mod tests {
 
     // subscribe(store, ...) put its trigger on the store's datoms view but
     // ran edn_q, so a t() on the named store NOTIFYed the default store's
-    // result. The trigger keeps the hash of what it sent in a session
-    // setting: it must be the hash of the named store's result.
-    // (CREATE OR REPLACE TRIGGER, which subscribe uses, needs PostgreSQL 14.)
+    // result. The trigger keeps the hash of what it sent in a setting
+    // until the transaction ends: it must be the hash of the named store's result.
     #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscribe_on_a_named_store_queries_that_store() {
@@ -1214,7 +1213,7 @@ mod tests {
     }
 
     // The unique index behind subscribe()'s check: it holds for rows written
-    // any way, and CREATE OR REPLACE TRIGGER (PostgreSQL 14) is not needed.
+    // any way.
     #[pg_test]
     fn subscription_names_unique_index() {
         setup();
@@ -1410,7 +1409,6 @@ mod tests {
     // (mentat_sub_trg_<name>) fits 63. 1.17 took 58: a 57-character name
     // made every t() on its store fail ("channel name too long"), and two
     // names over 48 that start the same way shared one trigger.
-    // (subscribe() uses CREATE OR REPLACE TRIGGER, PostgreSQL 14+.)
     #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_names_are_at_most_48_characters() {
@@ -2668,6 +2666,32 @@ mod tests {
         assert_eq!(q("default", &find(":n/v"), "{}")["result"], 11, "undone");
         Spi::run("DROP TRIGGER n_audit ON mentat.current_long").expect("drop trigger");
         Spi::run("SELECT drop_store('audit_s')").expect("drop_store");
+    }
+
+    // mentat.current() gives an instant in UTC, whatever the session's time zone.
+    #[pg_test]
+    fn current_gives_instants_in_utc() {
+        setup();
+        tx(
+            "default",
+            "[{:db/ident :tz/at :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}]",
+        );
+        let r = tx(
+            "default",
+            "[{:db/id \"e\" :tz/at #inst \"2020-01-01T12:00:00Z\"}]",
+        );
+        let e = &r["tempids"]["e"];
+        Spi::run("SET LOCAL timezone = 'America/New_York'").expect("time zone");
+        for call in [
+            format!("mentat.current({e}, ':tz/at')"),
+            // Without the attribute's type, it looks in every table.
+            format!("(SELECT mentat.current({e}, a, 0) FROM mentat.current_instant WHERE e = {e})"),
+        ] {
+            assert_eq!(
+                text(&format!("SELECT {call}")),
+                "2020-01-01T12:00:00.000000Z"
+            );
+        }
     }
 
     // edn_t and t() record their transaction's tx, by schema, for the

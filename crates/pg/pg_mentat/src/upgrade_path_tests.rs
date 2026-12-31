@@ -102,6 +102,10 @@ fn the_1_23_0_edge_has_the_fresh_definitions() {
     };
     for (fresh, names) in [
         (
+            include_str!("../sql/23_operational_accessors.sql"),
+            &["mentat.current"][..],
+        ),
+        (
             include_str!("../sql/24_current_projection.sql"),
             &[
                 "mentat.rebuild_current_projection",

@@ -73,6 +73,75 @@ CREATE FUNCTION mentat."repair_tx_order"(
 STRICT LANGUAGE c
 AS 'MODULE_PATHNAME', 'repair_tx_order_wrapper';
 
+-- sql/23_operational_accessors.sql
+CREATE OR REPLACE FUNCTION mentat.current(p_e BIGINT, p_a BIGINT, p_store BIGINT DEFAULT 0)
+RETURNS TEXT
+LANGUAGE plpgsql STABLE
+AS $$
+DECLARE
+    v_type TEXT;
+    v_out  TEXT;
+BEGIN
+    SELECT value_type::text INTO v_type FROM mentat.schema WHERE entid = p_a;
+
+    -- Dispatch on the declared type: a single indexed lookup.
+    IF v_type = 'string' THEN
+        SELECT v INTO v_out FROM mentat.current_text
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSIF v_type = 'keyword' THEN
+        SELECT v INTO v_out FROM mentat.current_keyword
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSIF v_type = 'long' THEN
+        SELECT v::text INTO v_out FROM mentat.current_long
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSIF v_type = 'ref' THEN
+        SELECT v::text INTO v_out FROM mentat.current_ref
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSIF v_type = 'double' THEN
+        SELECT v::text INTO v_out FROM mentat.current_double
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSIF v_type = 'boolean' THEN
+        SELECT v::text INTO v_out FROM mentat.current_boolean
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSIF v_type = 'instant' THEN
+        SELECT to_char(v AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') INTO v_out
+            FROM mentat.current_instant
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSIF v_type = 'uuid' THEN
+        SELECT v::text INTO v_out FROM mentat.current_uuid
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSIF v_type = 'bytes' THEN
+        SELECT encode(v, 'hex') INTO v_out FROM mentat.current_bytes
+            WHERE store_id = p_store AND e = p_e AND a = p_a
+            ORDER BY tx DESC LIMIT 1;
+    ELSE
+        -- Type unknown: probe all tables, newest tx wins.
+        SELECT value INTO v_out FROM (
+            SELECT v AS value, tx FROM mentat.current_text    WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v, tx FROM mentat.current_keyword WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::text, tx FROM mentat.current_long    WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::text, tx FROM mentat.current_ref     WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::text, tx FROM mentat.current_double  WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::text, tx FROM mentat.current_boolean WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT to_char(v AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), tx FROM mentat.current_instant WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::text, tx FROM mentat.current_uuid    WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT encode(v,'hex'), tx FROM mentat.current_bytes WHERE store_id=p_store AND e=p_e AND a=p_a
+            ORDER BY tx DESC LIMIT 1
+        ) probe;
+    END IF;
+
+    RETURN v_out;
+END;
+$$;
+
 -- sql/24_current_projection.sql
 CREATE OR REPLACE FUNCTION mentat.rebuild_current_projection(store BIGINT DEFAULT 0)
 RETURNS BIGINT
