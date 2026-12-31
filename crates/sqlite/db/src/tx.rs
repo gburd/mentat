@@ -1442,7 +1442,7 @@ where
         if tx_might_update_metadata {
             // Extract changes to metadata from the store.
             let metadata_assertions = self.store.resolved_metadata_assertions()?;
-            let mut new_schema = (*self.schema_for_mutation).clone(); // Clone the underlying Schema for modification.
+            let mut new_schema = (*self.schema_for_mutation).clone();
             let metadata_report = metadata::update_schema_from_entid_quadruples(
                 &mut new_schema,
                 metadata_assertions,
@@ -1453,13 +1453,12 @@ where
             // regular transactor code paths, updating the schema and materialized views uniformly.
             // But, belt-and-braces: handle it gracefully.
             if new_schema != *self.schema_for_mutation {
-                let old_schema = (*self.schema_for_mutation).clone(); // Clone the original Schema for comparison.
-                *self.schema_for_mutation.to_mut() = new_schema; // Store the new Schema.
                 self.store.update_metadata(
-                    &old_schema,
                     &self.schema_for_mutation,
+                    &new_schema,
                     &metadata_report,
                 )?;
+                self.schema_for_mutation = Cow::Owned(new_schema);
             }
         }
 

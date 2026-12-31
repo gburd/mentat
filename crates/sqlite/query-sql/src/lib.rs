@@ -143,6 +143,12 @@ pub enum Constraint {
     NotExists {
         subquery: TableOrSubquery,
     },
+    /// `text MATCH query`, where `value` holds the rowid of `text` in `fulltext_values`.
+    Matches {
+        text: ColumnOrExpression,
+        value: ColumnOrExpression,
+        query: ColumnOrExpression,
+    },
     /// Both values are longs or both are doubles, given that they compare equal.
     SameStorageClass(ColumnOrExpression, ColumnOrExpression),
     TypeCheck {
@@ -447,9 +453,6 @@ impl QueryFragment for Constraint {
                 // instead -- NULL for a non-integer value, so no match, as on
                 // SQLite.
                 let duck = out.dialect() == Dialect::DuckDb;
-                if duck && op.0 == "MATCH" {
-                    return fts::push_duckdb_match(out, left, right);
-                }
                 let numeric = duck && matches!(op.0, "<" | "<=" | ">" | ">=");
                 let int_join = duck
                     && matches!(op.0, "=" | "<>")
@@ -579,6 +582,27 @@ impl QueryFragment for Constraint {
                     SQLTypeAffinity::Blob => "'blob'",
                 });
                 Ok(())
+            }
+            Matches {
+                ref text,
+                ref value,
+                ref query,
+            } => {
+                if out.dialect() == Dialect::DuckDb {
+                    return fts::push_duckdb_match(out, text, query);
+                }
+                // Search once and look the datoms up in the result. SQLite would otherwise join
+                // from the datoms, and search again for each.
+                if let ColumnOrExpression::Value(_) = query {
+                    value.push_sql(out)?;
+                    out.push_sql(" IN (SELECT rowid FROM fulltext_values WHERE text MATCH ");
+                    query.push_sql(out)?;
+                    out.push_sql(")");
+                    return Ok(());
+                }
+                text.push_sql(out)?;
+                out.push_sql(" MATCH ");
+                query.push_sql(out)
             }
             SameStorageClass(ref left, ref right) => {
                 // DuckDB's UNION values are equal only within one member.

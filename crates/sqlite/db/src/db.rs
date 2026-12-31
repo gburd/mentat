@@ -12,7 +12,6 @@
 
 use db_traits::errors::SqlResultExt;
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::iter::once;
 use std::ops::Range;
@@ -24,7 +23,7 @@ use rusqlite;
 use rusqlite::limits::Limit;
 use rusqlite::params_from_iter;
 use rusqlite::types::{ToSql, ToSqlOutput};
-use rusqlite::TransactionBehavior;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::bootstrap;
 use crate::repeat_values;
@@ -36,7 +35,7 @@ use crate::entids;
 
 use core_traits::{attribute, Attribute, AttributeBitFlags, Entid, TypedValue, ValueType};
 
-use mentat_core::{AttributeMap, FromMicros, HasSchema, IdentMap, Schema, ToMicros, ValueRc};
+use mentat_core::{AttributeMap, FromMicros, HasSchema, IdentMap, SQLValueType, Schema, ToMicros};
 
 use db_traits::errors::{DbErrorKind, Result};
 
@@ -1343,14 +1342,10 @@ fn update_datoms(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 /// Through the view, `d.v = t.v` couldn't seek on the fulltext arm, and with
 /// many pairs SQLite drove the join from datoms: both O(store) per statement.
 /// CROSS JOIN fixes the order so `t` drives. Arm 1: one idx_datoms_avet
-/// (a, value_type_tag, v) seek per pair. Arm 2: fulltext datoms, whose `v` is a
-/// fulltext_values rowid. FTS4 can't seek `text = ?`, so arm 2 scans
-/// fulltext_values once per statement, and only if some pair's attribute is
-/// :db/fulltext (the gate `g`; set at install and never altered, so the schema
-/// table is authoritative); then one datoms seek per matching text. `+f.rowid`
-/// drops the INTEGER affinity that would otherwise stop that seek from using `v`.
-// shortcut: a batch with any fulltext pair scans all of fulltext_values; index
-// the text if fulltext identity lookups at scale matter.
+/// (a, value_type_tag, v) seek per pair. Arm 2, for pairs whose attribute is
+/// :db/fulltext (set at install and never altered, so the schema table is
+/// authoritative): find the text (`FULLTEXT_INDEX`), then the same seek with
+/// its rowid.
 fn resolve_avs_sql(count: usize) -> String {
     format!(
         "WITH t(search_id, a, v, value_type_tag) AS (VALUES {values}) \
@@ -1359,14 +1354,75 @@ fn resolve_avs_sql(count: usize) -> String {
            AND d.a = t.a AND d.value_type_tag = t.value_type_tag AND d.v = t.v \
          UNION ALL \
          SELECT t.search_id, d.e \
-         FROM (SELECT 1 FROM t CROSS JOIN schema AS s WHERE s.e = t.a AND s.a = {ft} AND s.v = 1 LIMIT 1) AS g \
-           CROSS JOIN fulltext_values AS f CROSS JOIN t CROSS JOIN schema AS s CROSS JOIN datoms AS d \
-         WHERE t.v = f.text AND s.e = t.a AND s.a = {ft} AND s.v = 1 \
+         FROM t CROSS JOIN schema AS s CROSS JOIN fulltext_values_content AS f CROSS JOIN datoms AS d \
+         WHERE s.e = t.a AND s.a = {ft} AND s.v = 1 AND {text} \
            AND d.index_avet IS NOT 0 AND d.index_fulltext IS NOT 0 \
-           AND d.a = t.a AND d.value_type_tag = t.value_type_tag AND d.v = +f.rowid",
+           AND d.a = t.a AND d.value_type_tag = t.value_type_tag AND d.v = +f.docid",
         values = repeat_values(4, count),
-        ft = entids::DB_FULLTEXT
+        ft = entids::DB_FULLTEXT,
+        text = has_text("t.v")
     )
+}
+
+/// Finds a text in `fulltext_values`, whose FTS4 table can only be searched by word. The index is on
+/// the table where FTS4 keeps its content; the length and a prefix keep it small, and tell most
+/// texts apart. Stores made before 1.23.0 get it with their first transaction.
+const FULLTEXT_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_fulltext_values_text
+    ON fulltext_values_content (length(c0text), substr(c0text, 1, 32))";
+
+/// The condition that `f`, a row of `fulltext_values_content`, has the text `text` (SQL), written
+/// so that it can use `FULLTEXT_INDEX`.
+fn has_text(text: &str) -> String {
+    format!(
+        "length(f.c0text) = length({text}) AND substr(f.c0text, 1, 32) = substr({text}, 1, 32) \
+         AND f.c0text = {text}"
+    )
+}
+
+fn fulltext_rowid(conn: &rusqlite::Connection, text: &str) -> Result<Option<i64>> {
+    let sql = format!(
+        "SELECT docid FROM fulltext_values_content AS f WHERE {}",
+        has_text("?1")
+    );
+    Ok(conn
+        .prepare_cached(&sql)?
+        .query_row([text], |row| row.get(0))
+        .optional()?)
+}
+
+/// (e0, a0, v0, value_type_tag0, added0, flags0)
+type SearchRow<'a> = (Entid, Entid, ToSqlOutput<'a>, i32, bool, u8);
+
+fn insert_searches<'a>(
+    conn: &rusqlite::Connection,
+    rows: impl Iterator<Item = Result<SearchRow<'a>>>,
+    search_type: SearchType,
+    context: DbErrorKind,
+) -> Result<()> {
+    let bindings_per_statement = 6;
+    let max_vars = conn
+        .limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
+        .expect("SQLITE_LIMIT_VARIABLE_NUMBER") as usize;
+    let table = match search_type {
+        SearchType::Exact => "exact_searches",
+        // This will err for duplicates within the tx.
+        SearchType::Inexact => "inexact_searches",
+    };
+    let rows: Vec<SearchRow> = rows.collect::<Result<_>>()?;
+    for block in rows.chunks(max_vars / bindings_per_statement) {
+        let mut params: Vec<&dyn ToSql> = Vec::with_capacity(block.len() * bindings_per_statement);
+        for (e, a, value, value_type_tag, added, flags) in block {
+            params.extend([e as &dyn ToSql, a, value, value_type_tag, added, flags]);
+        }
+        let values = repeat_values(bindings_per_statement, block.len());
+        // TODO: consider ensuring we inserted the expected number of rows.
+        conn.prepare_cached(&format!(
+            "INSERT INTO temp.{table} (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {values}"
+        ))?
+        .execute(params_from_iter(&params))
+        .sql_context(context.clone())?;
+    }
+    Ok(())
 }
 
 impl MentatStoring for rusqlite::Connection {
@@ -1462,6 +1518,7 @@ impl MentatStoring for rusqlite::Connection {
     fn begin_tx_application(&self) -> Result<()> {
         // We can't do this in one shot, since we can't prepare a batch statement.
         let statements = [
+            FULLTEXT_INDEX,
             r#"DROP TABLE IF EXISTS temp.exact_searches"#,
             // Note that `flags0` is a bitfield of several flags compressed via
             // `AttributeBitFlags.flags()` in the temporary search tables, later
@@ -1529,195 +1586,53 @@ impl MentatStoring for rusqlite::Connection {
         entities: &'a [ReducedEntity<'a>],
         search_type: SearchType,
     ) -> Result<()> {
-        let bindings_per_statement = 6;
-
-        let max_vars = self
-            .limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
-            .expect("SQLITE_LIMIT_VARIABLE_NUMBER") as usize;
-        let chunks: itertools::IntoChunks<_> =
-            entities.iter().chunks(max_vars / bindings_per_statement);
-
-        // We'd like to flat_map here, but it's not obvious how to flat_map across Result.
-        let results: Result<Vec<()>> = chunks.into_iter().map(|chunk| -> Result<()> {
-            let mut count = 0;
-
-            // We must keep these computed values somewhere to reference them later, so we can't
-            // combine this map and the subsequent flat_map.
-            // (e0, a0, v0, value_type_tag0, added0, flags0)
-            #[allow(clippy::type_complexity)]
-            let block: Result<Vec<(i64 /* e */,
-                                   i64 /* a */,
-                                   ToSqlOutput<'a> /* value */,
-                                   i32 /* value_type_tag */,
-                                   bool, /* added0 */
-                                   u8 /* flags0 */)>> = chunk.map(|&(e, a, attribute, ref typed_value, added)| {
-                count += 1;
-
-                // Now we can represent the typed value as an SQL value.
-                let (value, value_type_tag): (ToSqlOutput, i32) = typed_value.to_sql_value_pair();
-
-                Ok((e, a, value, value_type_tag, added, attribute.flags()))
-            }).collect();
-            let block = block?;
-
-            // `params` reference computed values in `block`.
-            let params: Vec<&dyn ToSql> = block.iter().flat_map(|&(ref e, ref a, ref value, ref value_type_tag, added, ref flags)| {
-                // Avoid inner heap allocation.
-                // TODO: extract some finite length iterator to make this less indented!
-                once(e as &dyn ToSql)
-                    .chain(once(a as &dyn ToSql)
-                           .chain(once(value as &dyn ToSql)
-                                  .chain(once(value_type_tag as &dyn ToSql)
-                                         .chain(once(to_bool_ref(added) as &dyn ToSql)
-                                                .chain(once(flags as &dyn ToSql))))))
-            }).collect();
-
-            // TODO: cache this for selected values of count.
-            assert!(bindings_per_statement * count <= max_vars, "Too many values: {} * {} > {}", bindings_per_statement, count, max_vars);
-            let values: String = repeat_values(bindings_per_statement, count);
-            let s: String = if search_type == SearchType::Exact {
-                format!("INSERT INTO temp.exact_searches (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {}", values)
-            } else {
-                // This will err for duplicates within the tx.
-                format!("INSERT INTO temp.inexact_searches (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {}", values)
-            };
-
-            // TODO: consider ensuring we inserted the expected number of rows.
-            let mut stmt = self.prepare_cached(s.as_str())?;
-            stmt.execute(params_from_iter(&params))
-                .sql_context(DbErrorKind::NonFtsInsertionIntoTempSearchTableFailed)
-                .map(|_c| ())
-        }).collect::<Result<Vec<()>>>();
-
-        results.map(|_| ())
+        let rows = entities.iter().map(|(e, a, attribute, value, added)| {
+            let (value, value_type_tag) = value.to_sql_value_pair();
+            Ok((*e, *a, value, value_type_tag, *added, attribute.flags()))
+        });
+        insert_searches(
+            self,
+            rows,
+            search_type,
+            DbErrorKind::NonFtsInsertionIntoTempSearchTableFailed,
+        )
     }
 
-    /// Insert search rows into temporary search tables.
-    ///
-    /// Eventually, the details of this approach will be captured in
-    /// https://github.com/mozilla/mentat/wiki/Transacting:-entity-to-SQL-translation.
+    /// The same for fulltext values, which datoms hold as the rowid of their text.
     fn insert_fts_searches<'a>(
         &self,
         entities: &'a [ReducedEntity<'a>],
         search_type: SearchType,
     ) -> Result<()> {
-        let max_vars = self
-            .limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
-            .expect("SQLITE_LIMIT_VARIABLE_NUMBER") as usize;
-        let bindings_per_statement = 6;
-
-        let mut outer_searchid = 2000;
-
-        let chunks: itertools::IntoChunks<_> =
-            entities.iter().chunks(max_vars / bindings_per_statement);
-
-        // From string to (searchid, value_type_tag).
-        let mut seen: HashMap<ValueRc<String>, (i64, i32)> = HashMap::with_capacity(entities.len());
-
-        // We'd like to flat_map here, but it's not obvious how to flat_map across Result.
-        let results: Result<Vec<()>> = chunks.into_iter().map(|chunk| -> Result<()> {
-            let mut datom_count = 0;
-            let mut string_count = 0;
-
-            // We must keep these computed values somewhere to reference them later, so we can't
-            // combine this map and the subsequent flat_map.
-            // (e0, a0, v0, value_type_tag0, added0, flags0)
-            #[allow(clippy::type_complexity)]
-            let block: Result<Vec<(i64 /* e */,
-                                   i64 /* a */,
-                                   Option<ToSqlOutput<'a>> /* value */,
-                                   i32 /* value_type_tag */,
-                                   bool /* added0 */,
-                                   u8 /* flags0 */,
-                                   i64 /* searchid */)>> = chunk.map(|&(e, a, attribute, ref typed_value, added)| {
-                match typed_value {
-                    TypedValue::String(ref rc) => {
-                        datom_count += 1;
-                        let entry = seen.entry(rc.clone());
-                        match entry {
-                            Entry::Occupied(entry) => {
-                                let &(searchid, value_type_tag) = entry.get();
-                                Ok((e, a, None, value_type_tag, added, attribute.flags(), searchid))
-                            },
-                            Entry::Vacant(entry) => {
-                                outer_searchid += 1;
-                                string_count += 1;
-
-                                // Now we can represent the typed value as an SQL value.
-                                let (value, value_type_tag): (ToSqlOutput, i32) = typed_value.to_sql_value_pair();
-                                entry.insert((outer_searchid, value_type_tag));
-
-                                Ok((e, a, Some(value), value_type_tag, added, attribute.flags(), outer_searchid))
-                            }
-                        }
-                    },
-                    _ => {
-                        bail!(DbErrorKind::WrongTypeValueForFtsAssertion);
-                    },
-                }
-
-
-            }).collect();
-            let block = block?;
-
-            // First, insert all fulltext string values.
-            // `fts_params` reference computed values in `block`.
-            let fts_params: Vec<&dyn ToSql> =
-                block.iter()
-                     .filter(|&&(ref _e, ref _a, ref value, ref _value_type_tag, _added, ref _flags, ref _searchid)| {
-                         value.is_some()
-                     })
-                     .flat_map(|&(ref _e, ref _a, ref value, ref _value_type_tag, _added, ref _flags, ref searchid)| {
-                         // Avoid inner heap allocation.
-                         once(value as &dyn ToSql)
-                             .chain(once(searchid as &dyn ToSql))
-                     }).collect();
-
-            // TODO: make this maximally efficient. It's not terribly inefficient right now.
-            let fts_values: String = repeat_values(2, string_count);
-            let fts_s: String = format!("INSERT INTO fulltext_values_view (text, searchid) VALUES {}", fts_values);
-
-            // TODO: consider ensuring we inserted the expected number of rows.
-            let mut stmt = self.prepare_cached(fts_s.as_str())?;
-            stmt.execute(params_from_iter(&fts_params)).sql_context(DbErrorKind::FtsInsertionFailed)?;
-
-            // Second, insert searches.
-            // `params` reference computed values in `block`.
-            let params: Vec<&dyn ToSql> = block.iter().flat_map(|&(ref e, ref a, ref _value, ref value_type_tag, added, ref flags, ref searchid)| {
-                // Avoid inner heap allocation.
-                // TODO: extract some finite length iterator to make this less indented!
-                once(e as &dyn ToSql)
-                    .chain(once(a as &dyn ToSql)
-                           .chain(once(searchid as &dyn ToSql)
-                                  .chain(once(value_type_tag as &dyn ToSql)
-                                         .chain(once(to_bool_ref(added) as &dyn ToSql)
-                                                .chain(once(flags as &dyn ToSql))))))
-            }).collect();
-
-            // TODO: cache this for selected values of count.
-            assert!(bindings_per_statement * datom_count <= max_vars, "Too many values: {} * {} > {}", bindings_per_statement, datom_count, max_vars);
-            let inner = "(?, ?, (SELECT rowid FROM fulltext_values WHERE searchid = ?), ?, ?, ?)".to_string();
-            // Like "(?, ?, (SELECT rowid FROM fulltext_values WHERE searchid = ?), ?, ?, ?), (?, ?, (SELECT rowid FROM fulltext_values WHERE searchid = ?), ?, ?, ?)".
-            let fts_values: String = std::iter::repeat_n(inner, datom_count).join(", ");
-            let s: String = if search_type == SearchType::Exact {
-                format!("INSERT INTO temp.exact_searches (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {}", fts_values)
-            } else {
-                format!("INSERT INTO temp.inexact_searches (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {}", fts_values)
+        let rows = entities.iter().map(|(e, a, attribute, value, added)| {
+            let TypedValue::String(text) = value else {
+                bail!(DbErrorKind::WrongTypeValueForFtsAssertion);
             };
-
-            // TODO: consider ensuring we inserted the expected number of rows.
-            let mut stmt = self.prepare_cached(s.as_str())?;
-            stmt.execute(params_from_iter(&params)).sql_context(DbErrorKind::FtsInsertionIntoTempSearchTableFailed)
-                .map(|_c| ())
-        }).collect::<Result<Vec<()>>>();
-
-        // Finally, clean up temporary searchids.
-        let mut stmt = self.prepare_cached(
-            "UPDATE fulltext_values SET searchid = NULL WHERE searchid IS NOT NULL",
-        )?;
-        stmt.execute(rusqlite::params![])
-            .sql_context(DbErrorKind::FtsFailedToDropSearchIds)?;
-        results.map(|_| ())
+            let rowid = match fulltext_rowid(self, text)? {
+                Some(rowid) => rowid,
+                None => {
+                    self.prepare_cached("INSERT INTO fulltext_values (text) VALUES (?)")?
+                        .execute([text.as_str()])
+                        .sql_context(DbErrorKind::FtsInsertionFailed)?;
+                    self.last_insert_rowid()
+                }
+            };
+            let value_type_tag = ValueType::String.value_type_tag();
+            Ok((
+                *e,
+                *a,
+                rowid.into(),
+                value_type_tag,
+                *added,
+                attribute.flags(),
+            ))
+        });
+        insert_searches(
+            self,
+            rows,
+            search_type,
+            DbErrorKind::FtsInsertionIntoTempSearchTableFailed,
+        )
     }
 
     fn commit_mentat_transaction(&self, tx_id: Entid) -> Result<()> {
@@ -1892,20 +1807,14 @@ pub fn update_metadata(
     // transactions).  This might generalize nicely as we expand the set of materialized views.
     // TODO: consider doing this in fewer SQLite execute() invocations.
     // TODO: use concat! to avoid creating String instances.
-    if !metadata_report.idents_altered.is_empty() {
-        // Idents is the materialized view of the [entid :db/ident ident] slice of datoms.
-        conn.execute(
-            "DELETE FROM idents".to_string().as_str(),
-            rusqlite::params![],
-        )?;
-        conn.execute(
-            format!(
-                "INSERT INTO idents SELECT e, a, v, value_type_tag FROM datoms WHERE a IN {}",
-                entids::IDENTS_SQL_LIST.as_str()
-            )
-            .as_str(),
-            rusqlite::params![],
-        )?;
+    // Idents is the materialized view of the [entid :db/ident ident] slice of datoms.
+    for e in metadata_report.idents_altered.keys() {
+        conn.prepare_cached("DELETE FROM idents WHERE e = ?")?
+            .execute([e])?;
+        conn.prepare_cached(
+            "INSERT INTO idents SELECT e, a, v, value_type_tag FROM datoms WHERE e = ? AND a = ?",
+        )?
+        .execute([e, &entids::DB_IDENT])?;
     }
 
     // Populate the materialized view directly from datoms.
@@ -2656,16 +2565,9 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
             let plan = plan.join("\n");
-            // Arm 1 seeks on v. Arm 2 scans fulltext_values once, inside the
-            // gate's loop (empty unless a pair is :db/fulltext), then seeks t
-            // by text and datoms on v.
+            // Both arms seek for each pair: arm 1 a datom by its value, arm 2 a text and then a
+            // datom by its rowid. Only the pairs themselves are scanned.
             let lines: Vec<&str> = plan.lines().collect();
-            let pos = |p: &str| {
-                lines
-                    .iter()
-                    .position(|l| l.starts_with(p))
-                    .unwrap_or_else(|| panic!("no {p:?} ({count} pairs):\n{plan}"))
-            };
             assert!(
                 lines.contains(
                     &"SEARCH d USING INDEX idx_datoms_avet (a=? AND value_type_tag=? AND v=?)"
@@ -2679,20 +2581,17 @@ mod tests {
                     .all(|l| l.starts_with("SEARCH d ") && l.contains("v=?")),
                 "{count} pairs:\n{plan}"
             );
-            let f = pos("SCAN f ");
-            assert_eq!(
-                lines.iter().filter(|l| l.starts_with("SCAN f ")).count(),
-                1,
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with("SEARCH f USING INDEX idx_fulltext_values_text")),
                 "{count} pairs:\n{plan}"
             );
             assert!(
-                pos("CO-ROUTINE g") < pos("SEARCH s ") && pos("SCAN g") < f,
-                "{count} pairs:\n{plan}"
-            );
-            let after_f = &lines[f + 1..];
-            assert!(
-                after_f.contains(&"SEARCH t USING AUTOMATIC COVERING INDEX (v=?)")
-                    && !after_f.iter().any(|l| l.starts_with("SCAN ")),
+                lines
+                    .iter()
+                    .filter(|l| l.starts_with("SCAN "))
+                    .all(|l| *l == "SCAN t" || l.contains("CONSTANT ROW")),
                 "{count} pairs:\n{plan}"
             );
         }

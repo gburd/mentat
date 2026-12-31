@@ -1096,7 +1096,7 @@ fn test_fulltext() {
          `datoms` AS `datoms01` \
          WHERE `datoms01`.a = 100 \
          AND `datoms01`.v = `fulltext_values00`.rowid \
-         AND `fulltext_values00`.text MATCH $v0"
+         AND `datoms01`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0)"
     );
     assert_eq!(args, vec![make_arg("$v0", "needle"),]);
 
@@ -1112,7 +1112,7 @@ fn test_fulltext() {
          `datoms` AS `datoms01` \
          WHERE `datoms01`.a = 100 \
          AND `datoms01`.v = `fulltext_values00`.rowid \
-         AND `fulltext_values00`.text MATCH $v0"
+         AND `datoms01`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0)"
     );
     assert_eq!(args, vec![make_arg("$v0", "needle"),]);
 
@@ -1128,7 +1128,7 @@ fn test_fulltext() {
          `datoms` AS `datoms01` \
          WHERE `datoms01`.a = 100 \
          AND `datoms01`.v = `fulltext_values00`.rowid \
-         AND `fulltext_values00`.text MATCH $v0"
+         AND `datoms01`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0)"
     );
     assert_eq!(args, vec![make_arg("$v0", "needle"),]);
 
@@ -1144,7 +1144,7 @@ fn test_fulltext() {
          `datoms` AS `datoms02` \
          WHERE `datoms01`.a = 100 \
          AND `datoms01`.v = `fulltext_values00`.rowid \
-         AND `fulltext_values00`.text MATCH $v0 \
+         AND `datoms01`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0) \
          AND `datoms02`.a = 99 \
          AND `datoms02`.v = 0e0 \
          AND `datoms01`.e = `datoms02`.e"
@@ -1164,7 +1164,7 @@ fn test_fulltext() {
          WHERE `datoms00`.a = 99 \
          AND `datoms02`.a = 100 \
          AND `datoms02`.v = `fulltext_values01`.rowid \
-         AND `fulltext_values01`.text MATCH $v0 \
+         AND `datoms02`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0) \
          AND `datoms00`.v = 0e0 \
          AND `datoms00`.e = `datoms02`.e"
     );
@@ -1193,7 +1193,7 @@ fn test_fulltext_inputs() {
          `datoms` AS `datoms01` \
          WHERE `datoms01`.a = 100 \
          AND `datoms01`.v = `fulltext_values00`.rowid \
-         AND `fulltext_values00`.text MATCH $v0"
+         AND `datoms01`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0)"
     );
     assert_eq!(args, vec![make_arg("$v0", "hello"),]);
 
@@ -1211,7 +1211,7 @@ fn test_fulltext_inputs() {
          `datoms` AS `datoms01` \
          WHERE `datoms01`.a = 100 \
          AND `datoms01`.v = `fulltext_values00`.rowid \
-         AND `fulltext_values00`.text MATCH $v0 \
+         AND `datoms01`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0) \
          AND `datoms01`.e = 111"
     );
     assert_eq!(args, vec![make_arg("$v0", "hello"),]);
@@ -1232,7 +1232,7 @@ fn test_fulltext_inputs() {
          `datoms` AS `datoms01` \
          WHERE `datoms01`.a = 100 \
          AND `datoms01`.v = `fulltext_values00`.rowid \
-         AND `fulltext_values00`.text MATCH $v0 \
+         AND `datoms01`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0) \
          AND `datoms01`.e = 111 \
          LIMIT 1"
     );
@@ -1260,7 +1260,7 @@ fn test_fulltext_inputs() {
          `datoms` AS `datoms02` \
          WHERE `datoms01`.a = 100 \
          AND `datoms01`.v = `fulltext_values00`.rowid \
-         AND `fulltext_values00`.text MATCH $v0 \
+         AND `datoms01`.v IN (SELECT rowid FROM fulltext_values WHERE text MATCH $v0) \
          AND `datoms01`.e = 121 \
          AND `datoms02`.e = 121 \
          AND `datoms02`.a = 99"

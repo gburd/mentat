@@ -434,3 +434,66 @@ fn test_reverse_pull_uses_the_vaet_index() {
         "Puller::referrers must keep the predicate that matches idx_datoms_vaet"
     );
 }
+
+/// A fulltext string is found by its text through an index that a store made before 1.23.0 gets
+/// with its first transaction. Texts that agree in length and prefix, or are odd in another way,
+/// are kept apart, and a text used twice is stored once.
+#[test]
+fn test_fulltext_texts_are_found_by_index() {
+    let (_dir, path) = temp_store("fulltext");
+    let mut s = Store::open(&path).expect("open");
+    s.transact(
+        "[{:db/ident :t/id :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :t/s :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/fulltext true :db/index true}]",
+    )
+    .expect("schema");
+    let prefix = "the same forty characters in every one of these: ";
+    let texts = [
+        format!("{prefix}a"),
+        format!("{prefix}b"),
+        String::new(),
+        " ".to_string(),
+        "É".to_string(),
+        "é".to_string(),
+        "word".to_string(),
+    ];
+    let write = |s: &mut Store, from: usize| {
+        for (i, t) in texts.iter().enumerate() {
+            s.transact(&format!("[{{:t/id {} :t/s {t:?}}}]", from + i))
+                .expect(t);
+        }
+    };
+    write(&mut s, 0);
+    // As a store from 1.22.0 is.
+    s.sqlite_ref()
+        .execute_batch("DROP INDEX idx_fulltext_values_text")
+        .expect("drop");
+    drop(s);
+    let mut s = Store::open(&path).expect("reopen");
+    write(&mut s, 100);
+
+    let one = |sql: &str| -> i64 { s.sqlite_ref().query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        one("SELECT count(*) FROM fulltext_values"),
+        texts.len() as i64
+    );
+    assert_eq!(
+        one("SELECT count(*) FROM sqlite_master WHERE name = 'idx_fulltext_values_text'"),
+        1
+    );
+    for (i, t) in texts.iter().enumerate() {
+        let found = s
+            .q_once(
+                &format!("[:find [?i ...] :where [?e :t/s {t:?}] [?e :t/id ?i]]"),
+                None,
+            )
+            .unwrap()
+            .into_coll()
+            .unwrap();
+        let mut ids: Vec<i64> = found.into_iter().map(|b| b.into_long().unwrap()).collect();
+        ids.sort();
+        assert_eq!(ids, [i as i64, i as i64 + 100], "{t:?}");
+    }
+}

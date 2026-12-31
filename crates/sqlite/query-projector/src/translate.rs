@@ -174,10 +174,10 @@ impl ToConstraint for ColumnConstraint {
                 pattern: pattern.into(),
             },
 
-            Matches(left, right) => Constraint::Infix {
-                op: Op("MATCH"),
-                left: ColumnOrExpression::Column(left),
-                right: right.into(),
+            Matches { text, value, query } => Constraint::Matches {
+                text: text.to_column(),
+                value: value.to_column(),
+                query: query.into(),
             },
             HasTypes { value, value_types } => {
                 let tag = value

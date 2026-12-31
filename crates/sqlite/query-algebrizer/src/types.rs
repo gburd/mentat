@@ -487,7 +487,13 @@ pub enum ColumnConstraint {
     /// numbers in SQLite.
     SameStorageClass(QualifiedAlias, QualifiedAlias),
     NotExists(ComputedTable),
-    Matches(QualifiedAlias, QueryValue),
+    /// The text of a row of `fulltext_values` matches the query. `value` is the column that holds
+    /// the text's rowid.
+    Matches {
+        text: QualifiedAlias,
+        value: QualifiedAlias,
+        query: QueryValue,
+    },
 }
 
 impl ColumnConstraint {
@@ -595,7 +601,11 @@ impl Debug for ColumnConstraint {
                 ref right,
             } => write!(f, "{:?} {:?} {:?}", left, operator, right),
 
-            Matches(ref qa, ref thing) => write!(f, "{:?} MATCHES {:?}", qa, thing),
+            Matches {
+                ref text,
+                ref query,
+                ..
+            } => write!(f, "{:?} MATCHES {:?}", text, query),
 
             StringMatch {
                 op,

@@ -188,7 +188,7 @@ impl ConjoiningClauses {
 
         // Join the datoms table to the fulltext values table.
         self.wheres.add_intersection(ColumnConstraint::Equals(
-            QualifiedAlias(datoms_table_alias.clone(), v_column),
+            QualifiedAlias(datoms_table_alias.clone(), v_column.clone()),
             QueryValue::Column(QualifiedAlias(
                 fulltext_values_alias.clone(),
                 Column::Fulltext(FulltextColumn::Rowid),
@@ -254,13 +254,14 @@ impl ConjoiningClauses {
             Either::Right(qa) => QueryValue::Column(qa),
         };
 
-        let constraint = ColumnConstraint::Matches(
-            QualifiedAlias(
+        let constraint = ColumnConstraint::Matches {
+            text: QualifiedAlias(
                 fulltext_values_alias.clone(),
                 Column::Fulltext(FulltextColumn::Text),
             ),
-            qv,
-        );
+            value: QualifiedAlias(datoms_table_alias.clone(), v_column.clone()),
+            query: qv,
+        };
         self.wheres.add_intersection(constraint);
 
         if let VariableOrPlaceholder::Variable(ref var) = b_entity {
@@ -425,13 +426,14 @@ mod testing {
         );
         assert_eq!(
             clauses.0[2],
-            ColumnConstraint::Matches(
-                QualifiedAlias(
+            ColumnConstraint::Matches {
+                text: QualifiedAlias(
                     "fulltext_values00".to_string(),
                     Column::Fulltext(FulltextColumn::Text)
                 ),
-                QueryValue::TypedValue("needle".into())
-            )
+                value: QualifiedAlias("datoms01".to_string(), Column::Fixed(DatomsColumn::Value)),
+                query: QueryValue::TypedValue("needle".into())
+            }
             .into()
         );
 

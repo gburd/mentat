@@ -96,7 +96,8 @@ pub struct InProgress<'a, 'c> {
     pub mutex: &'a Mutex<Metadata>,
     pub generation: u64,
     pub partition_map: PartitionMap,
-    pub schema: Schema,
+    /// The one `Metadata` has, until a transaction changes it.
+    pub schema: Arc<Schema>,
     pub cache: InProgressSQLiteAttributeCache,
     pub use_caching: bool,
     pub tx_observer: &'a Mutex<TxObservationService>,
@@ -246,7 +247,7 @@ impl<'a, 'c> InProgress<'a, 'c> {
         if let Some(schema) = schema {
             self.cache
                 .schema_changed(&self.schema, &schema, &self.transaction);
-            self.schema = schema;
+            self.schema = Arc::new(schema);
         }
     }
 
@@ -357,8 +358,8 @@ impl<'a, 'c> InProgress<'a, 'c> {
         // Update the conn's cache if we made any changes.
         self.cache.commit_to(&mut metadata.attribute_cache)?;
 
-        if self.schema != *(metadata.schema) {
-            metadata.schema = Arc::new(self.schema);
+        if !Arc::ptr_eq(&self.schema, &metadata.schema) {
+            metadata.schema = self.schema;
 
             // TODO: rebuild vocabularies and notify consumers that they've changed -- it's possible
             // that a change has arrived over the wire and invalidated some local module.

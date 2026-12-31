@@ -445,7 +445,7 @@ impl Conn {
             transaction: tx,
             generation: current_generation,
             partition_map: current_partition_map,
-            schema: (*current_schema).clone(),
+            schema: current_schema,
             cache: InProgressSQLiteAttributeCache::from_cache(cache_cow),
             use_caching: true,
             tx_observer: &self.tx_observer_service,
