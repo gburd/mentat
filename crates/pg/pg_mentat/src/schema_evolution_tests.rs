@@ -280,4 +280,48 @@ mod tests {
         assert!(result.contains("product/name"));
         assert!(result.contains("order/status"));
     }
+    /// Retracting part of an attribute's definition, or the attribute, is refused:
+    /// it used to succeed and leave the schema as it was. A replacement, and a
+    /// retraction that isn't part of the definition, still work.
+    #[pg_test]
+    fn an_attributes_definition_cant_be_retracted() {
+        setup();
+        Spi::run(
+            "CREATE OR REPLACE FUNCTION pg_temp.tx_err(tx TEXT) RETURNS TEXT LANGUAGE plpgsql AS \
+             $$ BEGIN PERFORM edn_t(tx); RETURN ''; EXCEPTION WHEN OTHERS THEN RETURN SQLERRM; END $$",
+        )
+        .expect("helper");
+        let err = |tx: &str| {
+            Spi::get_one_with_args::<String>("SELECT pg_temp.tx_err($1)", &[tx.into()])
+                .expect(tx)
+                .expect(tx)
+        };
+        assert_eq!(
+            err("[{:db/ident :sr/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+                   :db/unique :db.unique/identity :db/index true :db/doc \"d\"} \
+                  {:db/ident :sr/enum :db/doc \"d\"}]"),
+            ""
+        );
+        for tx in [
+            "[[:db/retract :sr/id :db/unique :db.unique/identity]]",
+            "[[:db/retract :sr/id :db/ident :sr/id]]",
+            "[[:db/retract :sr/id :db/index true]]",
+            "[[:db/retractEntity :sr/id]]",
+        ] {
+            assert!(
+                err(tx).contains("from the attribute :sr/id"),
+                "{tx}: {}",
+                err(tx)
+            );
+        }
+        for tx in [
+            "[[:db/retract :sr/id :db/doc \"d\"]]",
+            "[[:db/add :sr/id :db/index false]]",
+            "[[:db/retract :sr/id :db/ident :sr/id] [:db/add :sr/id :db/ident :sr/key]]",
+            "[[:db/retractEntity :sr/enum]]",
+            "[{:sr/key \"works\"}]",
+        ] {
+            assert_eq!(err(tx), "", "{tx}");
+        }
+    }
 }

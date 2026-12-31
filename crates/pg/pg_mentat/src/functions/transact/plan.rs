@@ -257,6 +257,7 @@ pub(super) fn plan(
         }
 
         let mut plan = changes(writes, &cas, &named, holders, entities, &mut attrs, rows)?;
+        check_schema_retractions(&plan.changes)?;
         for (name, &e) in req.tempids {
             let e = plan.entities.resolve(e);
             plan.tempids.insert(name.clone(), e);
@@ -607,6 +608,35 @@ fn changes(
         });
     }
     Ok(plan)
+}
+
+/// An attribute's definition can be altered by asserting another value, not by
+/// retracting one: the schema would keep what the datoms no longer say (#361).
+fn check_schema_retractions(changes: &[Change]) -> Result<(), MentatError> {
+    let defines = bootstrap_entids::DB_IDENT..=bootstrap_entids::DB_IS_COMPONENT;
+    let asserted: HashSet<Pair> = changes
+        .iter()
+        .filter(|c| c.added && defines.contains(&c.a))
+        .map(|c| (c.e, c.a))
+        .collect();
+    let retracted = changes.iter().find(|c| {
+        !c.added
+            && defines.contains(&c.a)
+            && !asserted.contains(&(c.e, c.a))
+            && store_cache().get_attribute(c.e).is_some()
+    });
+    match retracted {
+        None => Ok(()),
+        Some(c) => Err(MentatError::InvalidTransaction {
+            message: format!(
+                "can't retract {} from the attribute {}: an attribute's definition can't be \
+                 retracted. Assert another value to change it where that is allowed (for example \
+                 a new :db/ident to rename it, or false for :db/index).",
+                attr_name(c.a),
+                attr_name(c.e)
+            ),
+        }),
+    }
 }
 
 /// A `:db/cas` applies only if (e, a) holds exactly the old value (none, for
