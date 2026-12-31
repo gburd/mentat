@@ -108,9 +108,9 @@ RETURNS TEXT
 LANGUAGE plpgsql VOLATILE STRICT
 AS $$
 BEGIN
-    IF current_setting('mentat.warned_eval', true) IS DISTINCT FROM 'on' THEN
+    IF pg_catalog.current_setting('mentat.warned_eval', true) IS DISTINCT FROM 'on' THEN
         RAISE WARNING 'mentat_eval is deprecated since 1.9.0; use edn_eval instead';
-        PERFORM set_config('mentat.warned_eval', 'on', false);
+        PERFORM pg_catalog.set_config('mentat.warned_eval', 'on', false);
     END IF;
     RETURN public.edn_eval(script);
 END;
@@ -344,7 +344,7 @@ fn current_basis_tx(store: &str) -> Result<i64, String> {
     use super::store_management::{get_schema_for_store, quote_ident};
     let qs = quote_ident(&get_schema_for_store(store));
     Spi::get_one::<i64>(&format!(
-        "SELECT COALESCE(MAX(tx), 0) FROM {qs}.transactions"
+        "SELECT COALESCE(pg_catalog.max(tx), 0) FROM {qs}.transactions"
     ))
     .map(|o| o.unwrap_or(0))
     .map_err(|e| format!("current basis tx: {e}"))

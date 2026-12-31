@@ -373,6 +373,31 @@ mod tests {
         Spi::run("RESET ROLE").expect("reset role");
     }
 
+    // ---- the SQL behind a script calls the functions of pg_catalog ----
+
+    /// Functions of the same name in a schema of the search path aren't called.
+    #[pg_test]
+    fn a_script_calls_no_function_from_the_search_path() {
+        setup();
+        for (name, args, returns) in [
+            ("max", "bigint", "bigint"),
+            ("current_setting", "text, boolean", "text"),
+            ("set_config", "text, text, boolean", "text"),
+        ] {
+            Spi::run(&format!(
+                "CREATE SCHEMA IF NOT EXISTS other; \
+                 CREATE FUNCTION other.{name}({args}) RETURNS {returns} LANGUAGE plpgsql \
+                 AS $$ BEGIN RAISE EXCEPTION 'other.{name} was called'; END $$"
+            ))
+            .expect(name);
+        }
+        Spi::run("SET LOCAL search_path = other, pg_catalog, public").expect("search_path");
+        for eval in ["edn_eval", "mentat_eval"] {
+            let sql = format!("SELECT {eval}('(map? (mentat.store/db (mentat.store/open)))')");
+            assert_eq!(Spi::get_one::<String>(&sql), Ok(Some("true".into())));
+        }
+    }
+
     // ---- pg_terminate_backend ends only the session it names ----
 
     /// End a session inside a script and inside a transaction function. Its
