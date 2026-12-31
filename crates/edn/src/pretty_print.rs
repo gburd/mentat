@@ -38,6 +38,31 @@ pub(crate) fn escape_text(s: &str) -> String {
     out
 }
 
+/// Join `docs`, as a balanced tree. The allocator's own `concat` nests one level
+/// per document, and a collection of a few hundred thousand elements then
+/// overflowed the stack.
+fn concat<'a, A>(
+    pp: &'a A,
+    docs: impl Iterator<Item = pretty::DocBuilder<'a, A>>,
+) -> pretty::DocBuilder<'a, A>
+where
+    A: pretty::DocAllocator<'a>,
+{
+    let mut docs: Vec<_> = docs.collect();
+    while docs.len() > 1 {
+        let mut rest = docs.into_iter();
+        let mut joined = Vec::with_capacity(rest.len().div_ceil(2));
+        while let Some(doc) = rest.next() {
+            joined.push(match rest.next() {
+                Some(next) => doc.append(next),
+                None => doc,
+            });
+        }
+        docs = joined;
+    }
+    docs.pop().unwrap_or_else(|| pp.nil())
+}
+
 impl Value {
     /// Return a pretty string representation of this `Value`.
     pub fn to_pretty(&self, width: usize) -> Result<String, io::Error> {
@@ -84,7 +109,7 @@ impl Value {
         };
         allocator
             .text(open)
-            .append(allocator.concat(i).nest(n))
+            .append(concat(allocator, i).nest(n))
             .append(allocator.text(close))
             .group()
     }
@@ -111,7 +136,7 @@ impl Value {
                     Itertools::intersperse(this, element)
                 };
                 pp.text("{")
-                    .append(pp.concat(xs).nest(1))
+                    .append(concat(pp, xs).nest(1))
                     .append(pp.text("}"))
                     .group()
             }
@@ -263,6 +288,13 @@ mod test {
     fn test_backslash_and_quote_escapes_are_preserved() {
         let data = parse::value(r#""a\\b\"c""#).unwrap().without_spans();
         assert_eq!(data, crate::Value::Text("a\\b\"c".into()));
+    }
+
+    #[test]
+    fn test_large_collection() {
+        let n = 300_000;
+        let data = crate::Value::Vector(vec![crate::Value::Nil; n]);
+        assert_eq!(data.to_pretty(80).unwrap().len(), 4 * n + 1);
     }
 
     /// Printing then reparsing must be the identity. The printer emitted the
