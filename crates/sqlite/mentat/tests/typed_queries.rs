@@ -387,6 +387,8 @@ fn comparison_with_a_type_that_another_clause_rules_out() {
         format!("(or-join [?v] {no_long} [_ :v/s ?v]) [(!= ?v 5)]"),
         format!("{long_or_string} {string} [(!= ?v 5)]"),
         format!("(or-join [?v] (and {long_or_string} {string}) [_ :v/s ?v]) [(!= ?v 5)]"),
+        // The ?v of the or-join is another one.
+        "[_ :v/r ?v] (or-join [?e] [?e :v/l ?v] [?e :v/b _]) [(!= ?v 5)]".to_string(),
     ] {
         expect(&s, &query("[?v ...]", &clauses), &[]);
     }

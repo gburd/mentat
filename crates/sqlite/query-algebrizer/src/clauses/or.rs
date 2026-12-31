@@ -596,7 +596,7 @@ impl ConjoiningClauses {
         // in this function!
         let (join_clauses, unify_vars, mentioned_vars) = or_join.dismember();
         let projected = match unify_vars {
-            UnifyVars::Implicit => mentioned_vars.into_iter().collect(),
+            UnifyVars::Implicit => mentioned_vars.clone(),
             UnifyVars::Explicit(vs) => vs,
         };
 
@@ -608,6 +608,9 @@ impl ConjoiningClauses {
         let mut empty_because: Option<EmptyBecause> = None;
         // The types of the variables by the clauses so far, and by any arm.
         let mut all_types = template.known_types.clone();
+        for local in mentioned_vars.difference(&projected) {
+            all_types.insert(local.clone(), ValueTypeSet::any());
+        }
 
         for clause in join_clauses.into_iter() {
             let mut receptacle = template.make_receptacle();
@@ -625,14 +628,12 @@ impl ConjoiningClauses {
                 receptacle.expand_column_bindings();
                 receptacle.prune_extracted_types();
                 receptacle.process_required_types()?;
-                for var in &projected {
-                    for types in [&receptacle.known_types, &receptacle.ruled_out_types] {
-                        if let Some(types) = types.get(var) {
-                            let all = all_types
-                                .entry(var.clone())
-                                .or_insert_with(ValueTypeSet::none);
-                            *all = all.union(*types);
-                        }
+                for types in [&receptacle.known_types, &receptacle.ruled_out_types] {
+                    for (var, types) in types {
+                        let all = all_types
+                            .entry(var.clone())
+                            .or_insert_with(ValueTypeSet::none);
+                        *all = all.union(*types);
                     }
                 }
                 // An arm that a required type rules out turns out to be empty only now.  In the

@@ -178,7 +178,8 @@ pub struct ConjoiningClauses {
     pub known_types: BTreeMap<Variable, ValueTypeSet>,
 
     /// Types that a variable has by one clause and can't have because of an `or-join`, if any.  A
-    /// comparison that needs one of them has no rows, but it isn't an error.
+    /// comparison that needs one of them has no rows, but it isn't an error.  It isn't one either
+    /// if a local variable of the `or-join` has the same name: that is easy to mix up.
     ruled_out_types: BTreeMap<Variable, ValueTypeSet>,
 
     /// A mapping, similar to `column_bindings`, but used to pull type tags out of the store at runtime.
