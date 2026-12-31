@@ -200,33 +200,20 @@ impl Term {
                 if a.ty() == ColTy::Number && b.ty() == ColTy::Number {
                     return format!("COALESCE({numbers})");
                 }
-                let same = a.same(b);
-                match op {
-                    "=" => format!("COALESCE({numbers}, {same})"),
-                    "!=" => format!(
-                        "COALESCE({numbers}, CASE WHEN {} THEN NOT ({same}) END)",
-                        a.same_tag(b)
-                    ),
-                    _ => {
-                        let others: String = Ty::ALL
-                            .into_iter()
-                            .filter(|t| !matches!(t, Ty::Long | Ty::Double))
-                            .map(|t| format!(", {} {op} {}", a.as_ty(t), b.as_ty(t)))
-                            .collect();
-                        format!("COALESCE({numbers}{others})")
-                    }
-                }
+                let texts = format!("{} {op} {}", a.text(), b.text());
+                let others: String = Ty::ALL
+                    .into_iter()
+                    .filter(|t| !matches!(t, Ty::Long | Ty::Double | Ty::Str | Ty::Kw))
+                    .map(|t| format!(", {} {op} {}", a.as_ty(t), b.as_ty(t)))
+                    .collect();
+                format!("COALESCE({numbers}, {texts}{others})")
             }
         }
     }
 
-    fn same_tag(&self, other: &Term) -> String {
-        match (self, other) {
-            (Term::Mixed { prefix: p, .. }, Term::Mixed { prefix: q, .. }) => {
-                format!("{p}{TAG} = {q}{TAG}")
-            }
-            _ => FALSE.to_string(),
-        }
+    /// The text of a string or a keyword. NULL for any other value.
+    fn text(&self) -> String {
+        format!("COALESCE({}, {})", self.as_ty(Ty::Str), self.as_ty(Ty::Kw))
     }
 
     /// A mixed value compared with `x` of type `t`. A long compares with a
@@ -246,11 +233,7 @@ impl Term {
                 cmp(&self.as_ty(Ty::Double), &format!("({x})::DOUBLE PRECISION"))
             ),
             Ty::Double => format!("({})", cmp(&self.number(), x)),
-            // A string also compares with a keyword's text.
-            Ty::Str => {
-                let text = format!("COALESCE({}, {})", self.as_ty(Ty::Str), self.as_ty(Ty::Kw));
-                format!("({})", cmp(&text, x))
-            }
+            Ty::Str | Ty::Kw => format!("({})", cmp(&self.text(), x)),
             _ => format!("({})", cmp(&self.as_ty(t), x)),
         }
     }

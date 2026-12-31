@@ -14,7 +14,7 @@ use crate::functions::value::{Error, Lit, Scalar, Ty};
 use crate::types::instant::sql_micros_from_instant;
 use edn::query::{
     Binding, FnArg, NonIntegerConstant, NotJoin, Pattern, PatternNonValuePlace, PatternValuePlace,
-    Predicate, Rule, RuleClause, RuleInvocation, SrcVar, TypeAnnotation, UnifyVars,
+    Predicate, Rule, RuleClause, RuleInvocation, SrcVar, TypeAnnotation, UnifyVars, Variable,
     VariableOrPlaceholder, WhereClause, WhereFn,
 };
 use pgrx::datum::{DatumWithOid, TimestampWithTimeZone};
@@ -196,6 +196,8 @@ pub(crate) struct Compiler<'q> {
     /// Rules being compiled, outermost first.
     stack: Vec<String>,
     self_call: Option<SelfCall>,
+    /// The body being compiled is one of several alternatives.
+    one_of_many: bool,
     ctes: Vec<String>,
     recursive: bool,
     aliases: usize,
@@ -231,6 +233,7 @@ impl<'q> Compiler<'q> {
             tables: HashMap::new(),
             stack: Vec::new(),
             self_call: None,
+            one_of_many: false,
             ctes: Vec::new(),
             recursive: false,
             aliases: 0,
@@ -256,7 +259,9 @@ impl<'q> Compiler<'q> {
             ..Body::default()
         };
         let mut out = Vec::new();
-        for clauses in disjuncts(clauses, &mut self.fresh)? {
+        let alternatives = disjuncts(clauses, &mut self.fresh)?;
+        self.one_of_many = alternatives.len() > 1;
+        for clauses in alternatives {
             let body = self.body(&clauses, &start, &inputs.rows)?;
             out.push((clauses, body));
         }
@@ -713,20 +718,17 @@ impl<'q> Compiler<'q> {
             .collect();
         let mut columns = Vec::new();
         for (i, var) in &named {
-            let natural = || {
-                r.rows
-                    .iter()
-                    .filter_map(|row| row.get(*i).and_then(Lit::natural_type))
-                    .map(ColTy::One)
-                    .reduce(ColTy::merge)
-                    .unwrap_or(ColTy::One(Ty::Str))
+            // A bound variable's column has its type, and a value that has no
+            // such type matches nothing. Otherwise a value takes the type of
+            // the place it is used in, if it can, and else keeps its own.
+            let bound = match b.env.get(var.as_str()).map(Term::ty) {
+                Some(ColTy::One(t)) => Some(t),
+                _ => None,
             };
-            let ty = match b.env.get(var.as_str()).map(Term::ty) {
-                Some(ColTy::One(t)) => ColTy::One(t),
-                Some(_) => natural(),
-                None => self
-                    .used_type(var, clauses)
-                    .map_or_else(natural, ColTy::One),
+            let used = if b.env.contains_key(var.as_str()) {
+                None
+            } else {
+                self.used_type(var, clauses)
             };
             let mut cells = Vec::new();
             for row in &r.rows {
@@ -734,15 +736,19 @@ impl<'q> Compiler<'q> {
                     cells.push(None);
                     continue;
                 };
-                let cell_ty = match ty {
-                    ColTy::One(t) => Some(t),
-                    _ => lit.natural_type(),
-                };
-                cells.push(match cell_ty {
+                let mut cell = match bound.or(used) {
                     Some(t) => self.lit_as(lit, t)?,
                     None => None,
-                });
+                };
+                if let (None, None, Some(t)) = (&cell, bound, lit.natural_type()) {
+                    cell = self.lit_as(lit, t)?;
+                }
+                cells.push(cell);
             }
+            let ty = bound.map(ColTy::One).unwrap_or_else(|| {
+                let types = cells.iter().flatten().map(|c| ColTy::One(c.ty()));
+                types.reduce(ColTy::merge).unwrap_or(ColTy::Any)
+            });
             columns.push((var.as_str(), ty, cells));
         }
         // One column of a bound variable: a set to be in.
@@ -804,12 +810,20 @@ impl<'q> Compiler<'q> {
                 .then(|| self.place_type(other, clauses))
                 .flatten()
         };
-        self.place_type(var, clauses)
-            .or_else(|| clauses.iter().find_map(compared))
+        // Numbers compare whatever their types, so one keeps its own.
+        self.place_type(var, clauses).or_else(|| {
+            let mut types = clauses.iter().filter_map(compared);
+            types.find(|t| !matches!(t, Ty::Long | Ty::Double))
+        })
     }
 
     fn place_type(&self, var: &str, clauses: &[WhereClause]) -> Option<Ty> {
         let is = |p: &PatternNonValuePlace| matches!(p, PatternNonValuePlace::Variable(v) if v.as_str() == var);
+        // A variable that a join doesn't list is another one in it.
+        let in_scope = |vars: &UnifyVars| match vars {
+            UnifyVars::Implicit => true,
+            UnifyVars::Explicit(vars) => vars.iter().any(|v| v.as_str() == var),
+        };
         clauses.iter().find_map(|c| match c {
             WhereClause::Pattern(p) if is(&p.entity) || is(&p.attribute) || is(&p.tx) => {
                 Some(Ty::Ref)
@@ -828,13 +842,15 @@ impl<'q> Compiler<'q> {
                 }
                 _ => None,
             },
-            WhereClause::NotJoin(n) => self.place_type(var, &n.clauses),
-            WhereClause::OrJoin(o) => o.clauses.iter().find_map(|arm| match arm {
-                edn::query::OrWhereClause::Clause(c) => {
-                    self.place_type(var, std::slice::from_ref(c))
-                }
-                edn::query::OrWhereClause::And(cs) => self.place_type(var, cs),
-            }),
+            WhereClause::NotJoin(n) if in_scope(&n.unify_vars) => self.place_type(var, &n.clauses),
+            WhereClause::OrJoin(o) if in_scope(&o.unify_vars) => {
+                o.clauses.iter().find_map(|arm| match arm {
+                    edn::query::OrWhereClause::Clause(c) => {
+                        self.place_type(var, std::slice::from_ref(c))
+                    }
+                    edn::query::OrWhereClause::And(cs) => self.place_type(var, cs),
+                })
+            }
             _ => None,
         })
     }
@@ -852,11 +868,15 @@ impl<'q> Compiler<'q> {
                 }
             }
         }
-        for clauses in disjuncts(&n.clauses, &mut self.fresh)? {
+        let alternatives = disjuncts(&n.clauses, &mut self.fresh)?;
+        let outer = self.one_of_many;
+        self.one_of_many |= alternatives.len() > 1;
+        for clauses in alternatives {
             let inner = self.body(&clauses, b, &[])?;
             b.conds
                 .push(format!("NOT EXISTS (SELECT 1{})", inner.tail()));
         }
+        self.one_of_many = outer;
         Ok(())
     }
 
@@ -955,6 +975,7 @@ impl<'q> Compiler<'q> {
         }
         let alias = self.alias('s');
         let mark = self.mark();
+        self.one_of_many = bodies.len() > 1;
         let mut types: Option<Vec<ColTy>> = None;
         // The clauses that don't call the rule give its first column types;
         // the others can widen them, which can widen those in turn.
@@ -1149,9 +1170,6 @@ impl<'q> Compiler<'q> {
             if let Some(v) = self.lit_as(lit, t)? {
                 return Ok(Term::One(self.params.scalar(v), t));
             }
-            if t == Ty::Str && lit.natural_type() == Some(Ty::Kw) {
-                return Ok(Term::One("NULL::TEXT".to_string(), Ty::Str));
-            }
         }
         self.lit_term(lit)
     }
@@ -1313,14 +1331,7 @@ impl<'q> Compiler<'q> {
         f: &WhereFn,
         result: Term,
     ) -> Result<(), Error> {
-        let Binding::BindScalar(v) = &f.binding else {
-            return Err(format!(
-                ":db.error/fn-binding Function '{0}' requires a scalar binding, one variable. \
-                 Example: [({0} ...) ?result]",
-                f.operator.0
-            )
-            .into());
-        };
+        let v = scalar_binding(f)?;
         let var = v.as_str();
         if b.env.contains_key(var) || b.lits.contains_key(var) {
             let bound = self.operand(b, &FnArg::Variable(v.clone()))?;
@@ -1385,11 +1396,12 @@ impl<'q> Compiler<'q> {
                 let what = arg
                     .as_variable()
                     .map_or("A constant", |v| shown(v.as_str()));
-                Err(format!(
+                let error = format!(
                     ":db.error/fn-arg Arithmetic function '{op}' takes numbers; {what} is a {}.",
                     t.name()
-                )
-                .into())
+                );
+                self.no_match(b, error.into())?;
+                Ok(("NULL::BIGINT".to_string(), Ty::Long))
             }
             Term::Mixed { .. } => {
                 let x = term.number();
@@ -1397,6 +1409,17 @@ impl<'q> Compiler<'q> {
                 Ok((x, Ty::Double))
             }
         }
+    }
+
+    /// An argument has a type that the function does not take.  In one
+    /// alternative of several, where the others may give the variable another
+    /// type, there is just no match; else it is an error.
+    pub(crate) fn no_match(&self, b: &mut Body, error: Error) -> Result<(), Error> {
+        if !self.one_of_many {
+            return Err(error);
+        }
+        b.conds.push(FALSE.to_string());
+        Ok(())
     }
 
     fn get_else(&mut self, b: &mut Body, f: &WhereFn) -> Result<(), Error> {
@@ -1409,6 +1432,9 @@ impl<'q> Compiler<'q> {
             )
             .into());
         }
+        // A stored value, or one like it: it meets a bound variable as the
+        // value of a pattern does, so 5 is not 5.0.
+        let var = scalar_binding(f)?.as_str();
         let (entity, attr) = self.entity_attr(b, "get-else", &f.args)?;
         if attr.info.cardinality == "many" {
             let ident = f.args[2].to_string();
@@ -1438,7 +1464,7 @@ impl<'q> Compiler<'q> {
         let default = self.params.scalar(default);
         if default_ty == attr.ty {
             let alias = self.lateral(b, &[(format!("COALESCE({value}, {default})"), "v")]);
-            return self.bind_result(b, f, Term::One(format!("{alias}.v"), attr.ty));
+            return self.unify(b, var, Term::One(format!("{alias}.v"), attr.ty));
         }
         // The value or a default of another type: a value of mixed type.
         let v = self.lateral(b, &[(value, "v")]);
@@ -1463,7 +1489,7 @@ impl<'q> Compiler<'q> {
         .collect();
         let alias = self.lateral(b, &columns);
         let ty = ColTy::One(attr.ty).merge(ColTy::One(default_ty));
-        self.bind_result(b, f, Term::at(&format!("{alias}."), ty))
+        self.unify(b, var, Term::at(&format!("{alias}."), ty))
     }
 
     /// `ground`: a given value, or given rows, as in `:in`.
@@ -1553,6 +1579,19 @@ impl<'q> Compiler<'q> {
         };
         rows.push(new);
         Ok(())
+    }
+}
+
+/// The one variable that a function's result is bound to.
+fn scalar_binding(f: &WhereFn) -> Result<&Variable, Error> {
+    match &f.binding {
+        Binding::BindScalar(v) => Ok(v),
+        _ => Err(format!(
+            ":db.error/fn-binding Function '{0}' requires a scalar binding, one variable. \
+             Example: [({0} ...) ?result]",
+            f.operator.0
+        )
+        .into()),
     }
 }
 

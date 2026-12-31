@@ -240,6 +240,10 @@ mod tests {
         };
         assert_eq!(any("[(= ?v \"7\")]"), Ok(json!([])));
         assert_eq!(any("[(< ?v \"c\")]"), Ok(json!(["bob"])));
+        assert_eq!(
+            any("[(> :k/y ?v)]"),
+            Ok(json!([":k/x", "bob", "cid", "dee"]))
+        );
         // Not the complement of (= ?v "cid"): the numbers are gone too.
         assert_eq!(
             any("[(!= ?v \"cid\")]"),
@@ -264,6 +268,28 @@ mod tests {
             ("[?e :q/ok ?v] [(!= ?v true)]", json!([false])),
         ] {
             let query = format!("[:find [?v ...] :where {clauses}]");
+            assert_eq!(answer(&query), Ok(want), "{query}");
+        }
+    }
+
+    /// A function that can't take a variable's type is an error, unless the
+    /// variable has another type in another branch of an or: then the branch
+    /// has no match.
+    #[pg_test]
+    fn functions_of_the_wrong_type() {
+        setup();
+        let query = "[:find ?x . :where [?e :q/name ?n] [(+ ?n 1) ?x]]";
+        let err = answer(query).expect_err(query);
+        assert!(err.contains("takes numbers; ?n is a string"), "{err}");
+        let query = "[:find [?x ...] :where (or [?e :q/name ?v] [?e :q/age ?v]) [(+ ?v 1) ?x]
+                      :order ?x]";
+        assert_eq!(answer(query), Ok(json!([6, 8, 11, 31])));
+        // get-else's result is a stored value: 5 does not meet 5.0.
+        for (default, want) in [("5.0", json!([])), ("5", json!(["ann"]))] {
+            let query = format!(
+                "[:find [?n ...] :where [?e :q/name ?n] [?e :q/age ?a] [?o :q/name \"eve\"]
+                  [(get-else $ ?o :q/score {default}) ?a]]"
+            );
             assert_eq!(answer(&query), Ok(want), "{query}");
         }
     }

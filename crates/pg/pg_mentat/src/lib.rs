@@ -787,6 +787,8 @@ pub mod fts_turbovec_tests;
 mod fulltext_bm25_tests;
 pub mod functions;
 #[cfg(any(test, feature = "pg_test"))]
+mod fuzz_case_tests;
+#[cfg(any(test, feature = "pg_test"))]
 pub mod fuzzy_match_tests;
 #[cfg(any(test, feature = "pg_test"))]
 pub mod fuzzystrmatch_tests;

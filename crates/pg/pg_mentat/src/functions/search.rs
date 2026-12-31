@@ -581,9 +581,11 @@ impl Compiler<'_> {
     fn text_function_arg(&mut self, b: &mut Body, f: &WhereFn, i: usize) -> Result<String, Error> {
         let arg = self.operand(b, &f.args[i])?;
         let mixed = matches!(&arg, Operand::Term(Term::Mixed { .. }));
-        let text = self
-            .string(arg)
-            .ok_or_else(|| bad_arg(f, i, "a string or a variable bound to strings"))?;
+        let Some(text) = self.string(arg) else {
+            let error = bad_arg(f, i, "a string or a variable bound to strings");
+            self.no_match(b, error)?;
+            return Ok("NULL::TEXT".to_string());
+        };
         if mixed {
             b.conds.push(format!("{text} IS NOT NULL"));
         }
