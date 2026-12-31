@@ -416,13 +416,18 @@ next transaction on the store sends a new one.
 
 Subscribe to changes matching a Datalog query pattern. Uses PostgreSQL `LISTEN`/`NOTIFY`:
 the channel is `mentat_<name>`. After each transaction that can change it (see
-below), the payload is the query result as JSON, whether it changed or not: the
-last notification a listener gets has the current result. (Before 1.23.0 a
-session skipped a result equal to the last one it had sent itself, so with
-several writing sessions a listener could be left with an old one.) PostgreSQL limits a payload to just under 8000 bytes; a
-larger result is sent as a token instead (`{"tx": T, "hash": H,
-"too_large": true}`, see below), so the write still succeeds and the
-listener re-runs the query.
+below), the payload is the query result as JSON, whether it changed or not.
+
+The payload is the result as the writing transaction saw it. If two transactions
+overlap, neither sees the other's changes, so no payload has both, not even the
+last one. A listener that needs the current result has to run the query again when
+it hears something, as with `token_only` (see below); then it always ends up with
+it. (Before 1.23.0 it could miss that too: a session skipped a result equal to the
+last one it had sent itself.)
+
+PostgreSQL limits a payload to just under 8000 bytes; a larger result is sent as
+a token instead (`{"tx": T, "hash": H, "too_large": true}`, see below), so the
+write still succeeds and the listener re-runs the query.
 
 ```sql
 SELECT mentat.subscribe('default', 'new_people',
