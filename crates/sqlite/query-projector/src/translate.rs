@@ -148,6 +148,22 @@ impl ToConstraint for ColumnConstraint {
                 Constraint::equal(qa.to_column(), ColumnOrExpression::Value(tv))
             }
 
+            #[allow(deprecated)]
+            Equals(qa, QueryValue::PrimitiveLong(value)) => {
+                let mut value_types = ValueTypeSet::of_numeric_and_instant_types();
+                value_types.insert(ValueType::Ref);
+                Constraint::And {
+                    constraints: vec![
+                        Constraint::equal(qa.clone().to_column(), ColumnOrExpression::Long(value)),
+                        HasTypes {
+                            value: qa,
+                            value_types,
+                        }
+                        .to_constraint()?,
+                    ],
+                }
+            }
+
             Equals(left, QueryValue::Column(right)) => {
                 Constraint::equal(left.to_column(), right.to_column())
             }

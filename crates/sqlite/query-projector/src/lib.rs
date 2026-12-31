@@ -176,6 +176,12 @@ impl QueryOutput {
         self.results.is_empty()
     }
 
+    #[deprecated(since = "1.23.0", note = "use `QueryOutput::empty`")]
+    pub fn empty_factory(spec: &FindSpec) -> Box<dyn Fn() -> QueryResults> {
+        let spec = Rc::new(spec.clone());
+        Box::new(move || QueryOutput::empty(&spec).results)
+    }
+
     /// The output of a query that matches nothing.
     pub fn empty(spec: &Rc<FindSpec>) -> QueryOutput {
         use self::FindSpec::*;

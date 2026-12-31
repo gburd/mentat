@@ -80,10 +80,12 @@ pub enum Expression {
 
 /// `QueryValue` and `ColumnOrExpression` are almost identical… merge somehow?
 impl From<QueryValue> for ColumnOrExpression {
+    #[allow(deprecated)]
     fn from(v: QueryValue) -> Self {
         match v {
             QueryValue::Column(c) => ColumnOrExpression::Column(c),
             QueryValue::Entid(e) => ColumnOrExpression::Entid(e),
+            QueryValue::PrimitiveLong(v) => ColumnOrExpression::Long(v),
             QueryValue::TypedValue(v) => ColumnOrExpression::Value(v),
         }
     }

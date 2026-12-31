@@ -320,15 +320,23 @@ pub enum QueryValue {
     Column(QualifiedAlias),
     Entid(Entid),
     TypedValue(TypedValue),
+    /// A number that matches a ref, an instant, a long or a double.
+    #[deprecated(
+        since = "1.23.0",
+        note = "use `TypedValue`: values of different types are different"
+    )]
+    PrimitiveLong(i64),
 }
 
 impl Debug for QueryValue {
+    #[allow(deprecated)]
     fn fmt(&self, f: &mut Formatter) -> ::std::fmt::Result {
         use self::QueryValue::*;
         match self {
             Column(ref qa) => write!(f, "{:?}", qa),
             Entid(ref entid) => write!(f, "entity({:?})", entid),
             TypedValue(ref typed_value) => write!(f, "value({:?})", typed_value),
+            PrimitiveLong(value) => write!(f, "primitive({:?})", value),
         }
     }
 }

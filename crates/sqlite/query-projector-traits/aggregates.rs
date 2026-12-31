@@ -159,6 +159,20 @@ impl SimpleAggregate {
         format!("({} {})", op, self.var.name())
     }
 
+    /// Whether the aggregate of a constant is that constant, if there are rows at all.
+    #[deprecated(
+        since = "1.23.0",
+        note = "no replacement: the query computes the aggregate of a constant too, since without \
+                rows it has none"
+    )]
+    pub fn use_static_value(&self) -> bool {
+        use self::SimpleAggregationOp::*;
+        match self.op {
+            Avg | Max | Min => true,
+            Count | CountDistinct | Sum => false,
+        }
+    }
+
     /// The aggregate's argument: `arg`, or for `count-distinct` `DISTINCT(arg)`, so
     /// the call renders as `count(DISTINCT(arg))`.
     pub fn distinct_arg(&self, arg: ColumnOrExpression) -> ColumnOrExpression {

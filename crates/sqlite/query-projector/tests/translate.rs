@@ -1591,3 +1591,24 @@ fn test_tx_data() {
     );
     assert_eq!(args, vec![]);
 }
+
+/// The deprecated `QueryValue::PrimitiveLong` still matches the types a number can have.
+#[test]
+#[allow(deprecated)]
+fn test_primitive_long() {
+    use mentat_query_algebrizer::{ColumnConstraint, ColumnConstraintOrAlternation, QueryValue};
+
+    let schema = Schema::default();
+    let parsed = parse_find_string("[:find ?e :where [?e _ \"x\"]]").unwrap();
+    let mut query = algebrize(Known::for_schema(&schema), parsed).unwrap();
+    for c in &mut query.cc.wheres.0 {
+        if let ColumnConstraintOrAlternation::Constraint(ColumnConstraint::Equals(_, v)) = c {
+            *v = QueryValue::PrimitiveLong(5);
+        }
+    }
+    let SQLQuery { sql, .. } = query_to_sql(query_to_select(&schema, query).unwrap());
+    let v = "`all_datoms00`.v = 5";
+    let tag = "`all_datoms00`.value_type_tag";
+    let number = format!("({v} AND ({tag} = 0 OR {tag} = 4 OR {tag} = 5))");
+    assert!(sql.contains(&number), "{sql}");
+}

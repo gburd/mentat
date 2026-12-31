@@ -465,7 +465,7 @@ fn get_user_version(conn: &rusqlite::Connection) -> Result<i32> {
 }
 
 /// The tables of a new store, for `create_current_version` to populate.
-fn create_empty_current_version(tx: &rusqlite::Transaction<'_>) -> Result<DB> {
+fn create_tables(tx: &rusqlite::Transaction<'_>) -> Result<DB> {
     for statement in V1_STATEMENTS
         .iter()
         .chain(V2_STATEMENTS.iter())
@@ -481,6 +481,19 @@ fn create_empty_current_version(tx: &rusqlite::Transaction<'_>) -> Result<DB> {
     let bootstrap_partition_map = bootstrap::bootstrap_partition_map();
 
     Ok(DB::new(bootstrap_partition_map, bootstrap_schema))
+}
+
+/// Do just enough work that either `create_current_version` or sync can populate the DB.
+#[deprecated(
+    since = "1.23.0",
+    note = "use `create_current_version`, which also handles two connections creating a store at once"
+)]
+pub fn create_empty_current_version(
+    conn: &mut rusqlite::Connection,
+) -> Result<(rusqlite::Transaction<'_>, DB)> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    let db = create_tables(&tx)?;
+    Ok((tx, db))
 }
 
 /// Creates a partition map view for the main timeline based on partitions
@@ -518,7 +531,7 @@ pub fn create_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
     if get_user_version(&tx)? != 0 {
         return read_db(&tx);
     }
-    let mut db = create_empty_current_version(&tx)?;
+    let mut db = create_tables(&tx)?;
 
     // TODO: think more carefully about allocating new parts and bit-masking part ranges.
     // TODO: install these using bootstrap assertions.  It's tricky because the part ranges are implicit.
@@ -1157,6 +1170,15 @@ pub trait MentatStoring {
     fn changed_datoms(&self) -> Result<Option<Vec<(Entid, Entid, TypedValue, bool)>>> {
         Ok(None)
     }
+
+    /// The retractions of the last materialized transaction that matched no datom.
+    #[deprecated(
+        since = "1.23.0",
+        note = "use `changed_datoms`, which has what did change"
+    )]
+    fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
+        Ok(Vec::new())
+    }
 }
 
 /// A SQLite transaction is a store too (it derefs to its connection).
@@ -1215,6 +1237,11 @@ impl MentatStoring for rusqlite::Transaction<'_> {
     }
     fn changed_datoms(&self) -> Result<Option<Vec<(Entid, Entid, TypedValue, bool)>>> {
         (**self).changed_datoms()
+    }
+
+    #[allow(deprecated)]
+    fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
+        (**self).unmatched_retractions()
     }
 }
 
@@ -1888,6 +1915,45 @@ impl MentatStoring for rusqlite::Connection {
             .collect::<Result<_>>()
             .map(Some)
     }
+
+    #[allow(deprecated)]
+    fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
+        // A fulltext search value is a fulltext_values rowid; report the text.
+        let s = format!(
+            r#"
+            SELECT s.e0, s.a0, CASE WHEN s.flags0 & {ft} IS NOT 0 THEN f.text ELSE s.v0 END,
+                   s.value_type_tag0
+            FROM temp.search_results AS s
+            LEFT JOIN fulltext_values AS f ON s.flags0 & {ft} IS NOT 0 AND f.rowid = s.v0
+            WHERE s.added0 IS 0 AND s.rid IS NULL"#,
+            ft = AttributeBitFlags::IndexFulltext as u8
+        );
+        self.prepare_cached(&s)?
+            .query_and_then([], row_to_datom_assertion)?
+            .collect()
+    }
+}
+
+/// Metadata-related [e a v added] datoms committed in transaction `tx_id`.
+#[deprecated(
+    since = "1.23.0",
+    note = "use `MentatStoring::resolved_metadata_assertions`, or query the log"
+)]
+pub fn committed_metadata_assertions(
+    conn: &rusqlite::Connection,
+    tx_id: Entid,
+) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
+    let sql_stmt = format!(
+        r#"
+        SELECT e, a, v, value_type_tag, added
+        FROM transactions
+        WHERE tx = ? AND a IN {}
+        ORDER BY e, a, v, value_type_tag, added"#,
+        entids::METADATA_SQL_LIST.as_str()
+    );
+    conn.prepare_cached(&sql_stmt)?
+        .query_and_then([&tx_id as &dyn ToSql], row_to_transaction_assertion)?
+        .collect()
 }
 
 /// Takes a row, produces a transaction quadruple.
@@ -2819,6 +2885,39 @@ mod tests {
             "[[:db/add 101 :db/valueType :db.type/long]
                                  [:db/add 101 :db/cardinality :db.cardinality/many]]",
             Err("bad schema assertion: incomplete schema attribute definition (entity 101): missing :db/ident. A schema attribute requires :db/ident, :db/valueType, and :db/cardinality.")
+        );
+    }
+
+    /// What 1.23.0 deprecated still works.
+    #[test]
+    #[allow(deprecated)]
+    fn test_deprecated_functions() {
+        let mut conn = new_connection("").unwrap();
+        {
+            let (tx, db) = create_empty_current_version(&mut conn).unwrap();
+            assert_eq!(get_user_version(&tx).unwrap(), CURRENT_VERSION);
+            assert!(has_table(&tx, "datoms").unwrap());
+            assert!(db.partition_map.contains_key(":db.part/tx"));
+        }
+        assert_eq!(get_user_version(&conn).unwrap(), 0);
+
+        let mut conn = TestConn::default();
+        assert_transact!(
+            conn,
+            "[{:db/id 100 :db/ident :test/n :db/valueType :db.type/long
+               :db/cardinality :db.cardinality/one}]"
+        );
+        let committed = committed_metadata_assertions(&conn.sqlite, conn.last_tx_id()).unwrap();
+        assert_eq!(committed.len(), 3);
+        assert!(committed.iter().all(|&(e, _, _, added)| e == 100 && added));
+        assert_transact!(conn, "[[:db/add 101 :test/n 1]]");
+        assert_transact!(
+            conn,
+            "[[:db/retract 101 :test/n 1] [:db/retract 101 :test/n 2]]"
+        );
+        assert_eq!(
+            conn.sqlite.unmatched_retractions().unwrap(),
+            [(101, 100, TypedValue::Long(2))]
         );
     }
 
