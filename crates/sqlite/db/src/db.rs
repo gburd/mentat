@@ -1464,6 +1464,14 @@ fn last_hash_is_right(conn: &rusqlite::Connection, covered: i64) -> rusqlite::Re
 /// With `check`, the table is made anew if its last hash is wrong.  That is worth it once per
 /// connection, but not before every transaction: the last text can be a long one.
 pub fn extend_fulltext_hashes(conn: &rusqlite::Connection, check: bool) -> rusqlite::Result<()> {
+    extend_hashes(conn, check, free_disk_space)
+}
+
+fn extend_hashes(
+    conn: &rusqlite::Connection,
+    check: bool,
+    free_disk_space: fn(&str) -> Option<u64>,
+) -> rusqlite::Result<()> {
     if !conn.is_autocommit() {
         return Ok(());
     }
@@ -4726,6 +4734,42 @@ mod tests {
         conn.sqlite.query_row(sql, [], |row| row.get(0)).expect(sql)
     }
 
+    /// Stores hold hashes, so these can't change.
+    #[test]
+    fn text_hash_values() {
+        for (text, hash) in [
+            ("", -3_750_763_034_362_895_579),
+            ("a", -5_808_556_873_153_909_620),
+            ("foobar", -8_821_353_812_377_114_648),
+            ("é", 775_207_407_765_167_617),
+            ("日本語", -1_252_314_375_984_451_705),
+            ("x\0y", -4_728_866_360_655_976_172),
+            (&"a".repeat(1000), 4_360_425_977_657_714_541),
+        ] {
+            assert_eq!(text_hash(text.as_bytes()), hash, "{text:?}");
+        }
+    }
+
+    /// Two texts with one hash are two values.
+    #[test]
+    fn texts_with_the_same_hash() {
+        let (a, b) = ("2th34d5kdllrl", "ogdpsperz3uzg");
+        assert_eq!(text_hash(a.as_bytes()), text_hash(b.as_bytes()));
+        // There are enough texts for a look at the hashes to pay.
+        let others: Vec<String> = (0..50).map(|i| format!("other {i}")).collect();
+        let mut texts: Vec<&str> = others.iter().map(String::as_str).collect();
+        texts.push(a);
+        let mut conn = store_with_texts(&texts, true);
+        for _ in 0..2 {
+            conn.transact(format!("[{{:t/id {b:?} :t/n 2}}]")).unwrap();
+        }
+        let docids = fulltext_docids(&conn.sqlite, [a, b].into_iter()).unwrap();
+        assert_eq!((docids[a], docids[b]), (51, 52));
+        let entities =
+            "SELECT count(DISTINCT e) FROM datoms WHERE v IN (51, 52) AND index_fulltext";
+        assert_eq!(one::<i64>(&conn, entities), 2);
+    }
+
     /// Whatever is wrong with the hashes, a text is stored once and an identity value has one
     /// entity: someone changed texts by hand, and an older version wrote the store.
     #[test]
@@ -4807,6 +4851,39 @@ mod tests {
             hashes,
             ["a", "b", "x", "y"].map(|t| text_hash(t.as_bytes()))
         );
+    }
+
+    /// A text that is stored while others before it have no hash gets none either, or those would
+    /// never get one.
+    #[test]
+    fn hashes_have_no_gap() {
+        let mut conn = store_with_texts(&["a", "b", "c"], true);
+        let hashes = "SELECT count(*) FROM fulltext_hashes";
+        conn.sqlite
+            .execute_batch("INSERT INTO fulltext_values (text) VALUES ('from 1.22.0')")
+            .unwrap();
+        assert_transact!(conn, "[{:t/id \"d\"}]");
+        assert_eq!(one::<i64>(&conn, hashes), 3);
+        extend_fulltext_hashes(&conn.sqlite, true).unwrap();
+        assert_eq!(one::<i64>(&conn, hashes), 5);
+        // Without a gap it does.
+        assert_transact!(conn, "[{:t/id \"e\"}]");
+        assert_eq!(one::<i64>(&conn, hashes), 6);
+    }
+
+    /// The last 16 MiB on a disk are for the caller's data.
+    #[test]
+    fn hashing_needs_free_space() {
+        let conn = store_with_texts(&["a", "b"], false);
+        let tables = "SELECT count(*) FROM sqlite_master WHERE name = 'fulltext_hashes'";
+        let e = extend_hashes(&conn.sqlite, false, |_| Some((16 << 20) - 1)).unwrap_err();
+        assert_eq!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        assert_eq!(one::<i64>(&conn, tables), 0);
+        extend_hashes(&conn.sqlite, false, |_| Some(16 << 20)).unwrap();
+        assert_eq!(one::<i64>(&conn, tables), 1);
+        #[cfg(unix)]
+        assert!(free_disk_space(".").is_some_and(|free| free > 0));
+        assert_eq!(free_disk_space("no/such/file"), None);
     }
 
     /// Every text is found by its query, or has none.
