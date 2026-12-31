@@ -13,12 +13,18 @@ use pgrx::prelude::*;
 use pgrx::JsonB;
 use serde_json::json;
 
+type BoxErr = Box<dyn std::error::Error + Send + Sync>;
+
 // ---------------------------------------------------------------------------
 // Validation helpers
 // ---------------------------------------------------------------------------
 
 /// Maximum length for a view name.
 const MAX_VIEW_NAME_LEN: usize = 58;
+
+/// Maximum length for the name of an `on_write` view: its trigger function's
+/// name (mentat_matview_refresh_<name>) must fit PostgreSQL's 63.
+const MAX_ON_WRITE_NAME_LEN: usize = 63 - "mentat_matview_refresh_".len();
 
 /// A view's store: "default" (the default store, schema `mentat`) or a
 /// name create_store() accepts. validate_store_name alone refuses
@@ -98,6 +104,41 @@ fn validate_refresh_policy(policy: &str) -> Result<(), MentatError> {
 // ---------------------------------------------------------------------------
 // Metadata helpers
 // ---------------------------------------------------------------------------
+
+/// Refuse an `on_write` view whose trigger another one has already: their names
+/// fold to lower case. Views of 1.22 and before can share one.
+fn check_on_write_name(store_name: &str, view_name: &str) -> Result<(), BoxErr> {
+    let refuse = |message: String| {
+        Err(MentatError::InvalidQuery {
+            message,
+            suggestion: Some("Choose another view name.".to_string()),
+        }
+        .into())
+    };
+    if view_name.len() > MAX_ON_WRITE_NAME_LEN {
+        return refuse(format!(
+            "View name '{view_name}' is {} characters; the limit for an on_write view is \
+             {MAX_ON_WRITE_NAME_LEN}, so that its trigger's names fit PostgreSQL's 63.",
+            view_name.len(),
+        ));
+    }
+    let taken: Option<String> = Spi::get_one_with_args(
+        "SELECT pg_catalog.min(view_name) FROM mentat.materialized_views \
+         WHERE store_name = $1 AND refresh_policy = 'on_write' \
+           AND pg_catalog.left(pg_catalog.lower(view_name), $3) = pg_catalog.lower($2)",
+        &[
+            store_name.into(),
+            view_name.into(),
+            (MAX_ON_WRITE_NAME_LEN as i32).into(),
+        ],
+    )?;
+    taken.map_or(Ok(()), |other| {
+        refuse(format!(
+            "The on_write view '{other}' of store '{store_name}' has the trigger that \
+             '{view_name}' would get: the names ignore case."
+        ))
+    })
+}
 
 /// Check if a materialized view with the given name exists for a store.
 fn matview_exists(store_name: &str, view_name: &str) -> Result<bool, pgrx::spi::SpiError> {
@@ -248,6 +289,10 @@ pub fn materialize(
                 store_name, view_name
             )),
         }));
+    }
+
+    if refresh_policy == "on_write" {
+        check_on_write_name(store_name, view_name)?;
     }
 
     let schema = get_schema_for_store(store_name);
@@ -460,8 +505,16 @@ pub fn drop_matview(
     let schema = get_schema_for_store(store_name);
     let quoted_schema = quote_ident(&schema);
 
-    // Drop any refresh trigger (safe even if none exists)
-    drop_refresh_trigger(&quoted_schema, view_name)?;
+    // A manual view has no trigger, but an on_write view whose name differs only
+    // in case would have one by that name.
+    let on_write: Option<bool> = Spi::get_one_with_args(
+        "SELECT refresh_policy = 'on_write' FROM mentat.materialized_views \
+         WHERE store_name = $1 AND view_name = $2",
+        &[store_name.into(), view_name.into()],
+    )?;
+    if on_write == Some(true) {
+        drop_refresh_trigger(&quoted_schema, view_name)?;
+    }
 
     // Drop the materialized view
     let qualified_view = format!("{}.{}", quoted_schema, quote_ident(view_name));

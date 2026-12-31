@@ -2668,6 +2668,48 @@ mod tests {
         Spi::run("SELECT drop_store('audit_s')").expect("drop_store");
     }
 
+    // The triggers of two on_write views had one name when the views' names
+    // differed only in case or after 40 characters: one view was never
+    // refreshed, and dropping the other removed the trigger.
+    #[pg_test]
+    fn two_on_write_views_never_share_a_trigger() {
+        setup();
+        Spi::run("SELECT create_store('mvt')").expect("create_store");
+        tx("mvt", SCHEMA_TX);
+        let make = |name: &str, policy: &str| {
+            format!("SELECT materialize('mvt', '{name}', '[:find ?n :where [_ :p/name ?n]]', '{policy}')")
+        };
+        let refused = |sql: &str| text(&format!("SELECT pg_temp.capture($q${sql}$q$)"));
+        Spi::run(&make("Abc", "on_write")).expect("Abc");
+        let err = refused(&make("abc", "on_write"));
+        assert!(
+            err.contains("The on_write view 'Abc' of store 'mvt'"),
+            "{err}"
+        );
+        let long = "a".repeat(41);
+        let err = refused(&make(&long, "on_write"));
+        assert!(
+            err.contains("the limit for an on_write view is 40"),
+            "{err}"
+        );
+        Spi::run(&make(&long[1..], "on_write")).expect("40 characters");
+
+        // A manual view has no trigger: any name will do, and dropping it leaves
+        // the other view's alone.
+        for name in ["abc", &long] {
+            Spi::run(&make(name, "manual")).expect(name);
+            Spi::run(&format!("SELECT drop_matview('mvt', '{name}')")).expect(name);
+        }
+        tx("mvt", "[{:p/name \"fresh\"}]");
+        for name in ["Abc", &long[1..]] {
+            assert_eq!(
+                text(&format!("SELECT n FROM mentat_mvt.\"{name}\"")),
+                "fresh"
+            );
+        }
+        Spi::run("SELECT drop_store('mvt')").expect("drop_store");
+    }
+
     // mentat.current() gives an instant in UTC, whatever the session's time zone.
     #[pg_test]
     fn current_gives_instants_in_utc() {

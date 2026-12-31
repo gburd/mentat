@@ -458,9 +458,16 @@ Remove a subscription.
 
 ## Materialized View Functions
 
-### `mentat.materialize(store, name, query)`
+### `mentat.materialize(store, name, query [, refresh_policy])`
 
 Create a materialized view from a Datalog query for faster repeated access.
+With the policy `'manual'` (the default) it keeps its rows until you call
+`refresh`. With `'on_write'` every transaction that writes to the store
+refreshes it, by running the whole query again.
+
+The name of an `on_write` view has at most 40 characters, and can't differ from
+another one of the store only in case (since 1.23.0): two such views shared one
+trigger, so one of them was never refreshed.
 
 ```sql
 SELECT mentat.materialize('default', 'active_users',
