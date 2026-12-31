@@ -178,9 +178,21 @@ fn refresh_trigger_function_sql(schema: &str, view_name: &str) -> String {
         r"
 CREATE OR REPLACE FUNCTION {func_name}() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    detail TEXT;
+    hint TEXT;
 BEGIN
     EXECUTE pg_catalog.format('REFRESH MATERIALIZED VIEW %I.%I', TG_TABLE_SCHEMA, '{view_name}');
     RETURN NULL;
+-- The write fails with it: say whose refresh it is.
+EXCEPTION WHEN query_canceled OR OTHERS THEN
+    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, hint = PG_EXCEPTION_HINT;
+    RAISE EXCEPTION USING ERRCODE = SQLSTATE,
+        MESSAGE = pg_catalog.format('%s (in the refresh of the on_write view ''{view_name}'' after each write; '
+                  'drop_matview(''%s'', ''{view_name}'') removes it)', SQLERRM,
+                  (SELECT s.store_name FROM mentat.stores s WHERE s.schema_name = TG_TABLE_SCHEMA)),
+        DETAIL = COALESCE(NULLIF(detail, ''), 'The write is undone.'),
+        HINT = COALESCE(NULLIF(hint, ''), 'Make the query work again, or remove the view.');
 END;
 $$;
 ",
@@ -212,12 +224,19 @@ pub(crate) fn create_datoms_trigger(
     ))
 }
 
-/// Create the refresh function and trigger of an `on_write` view, or renew them.
+/// Create the refresh function of an `on_write` view, or renew it.
+pub(crate) fn create_refresh_function(
+    schema: &str,
+    view_name: &str,
+) -> Result<(), pgrx::spi::SpiError> {
+    Spi::run(&refresh_trigger_function_sql(schema, view_name))
+}
+
+/// Create the trigger that calls an `on_write` view's function, unless it is there.
 pub(crate) fn create_refresh_trigger(
     schema: &str,
     view_name: &str,
 ) -> Result<(), pgrx::spi::SpiError> {
-    Spi::run(&refresh_trigger_function_sql(schema, view_name))?;
     create_datoms_trigger(
         schema,
         &format!("mentat_matview_trg_{view_name}"),
@@ -396,6 +415,7 @@ pub fn materialize(
 
     // Set up on_write trigger if requested
     if refresh_policy == "on_write" {
+        create_refresh_function(&quoted_schema, view_name)?;
         create_refresh_trigger(&quoted_schema, view_name)?;
     }
 

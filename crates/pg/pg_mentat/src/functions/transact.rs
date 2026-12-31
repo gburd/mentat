@@ -16,7 +16,8 @@ mod tx_order;
 
 use crate::error::TX_PENDING;
 use plan::{is_placeholder, lookup_placeholder, Change, Op, Plan, Request, Stop};
-use rows::{by_index, with_settings, Datom, Rows};
+pub(crate) use rows::with_settings;
+use rows::{by_index, Datom, Rows};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 

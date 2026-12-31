@@ -115,12 +115,13 @@ CREATE FUNCTION mentat."restore_triggers"() RETURNS bigint
 STRICT LANGUAGE c
 AS 'MODULE_PATHNAME', 'restore_triggers_wrapper';
 
--- The function of each subscription is the user's, not the extension's, so this
--- script can't replace it.
+-- The functions of subscriptions and on_write views are the user's, not the
+-- extension's, so this script can't replace them.
 DO $subs$
 BEGIN
-    IF EXISTS (SELECT 1 FROM mentat.subscriptions) THEN
-        RAISE WARNING 'pg_mentat upgrade: run SELECT mentat.restore_triggers() now. Until then, a subscription can miss a change when several sessions write.';
+    IF EXISTS (SELECT 1 FROM mentat.subscriptions)
+       OR EXISTS (SELECT 1 FROM mentat.materialized_views WHERE refresh_policy = 'on_write') THEN
+        RAISE WARNING 'pg_mentat upgrade: run SELECT mentat.restore_triggers() now. It renews the triggers of subscriptions and on_write views, and names those whose query fails. Until then, a subscription can miss a change when several sessions write.';
     END IF;
 END
 $subs$;

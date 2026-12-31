@@ -213,7 +213,7 @@ pub(super) fn by_index<R>(f: impl FnOnce() -> R) -> R {
 }
 
 /// Run `f` with these settings, and set them back.
-pub(super) fn with_settings<R>(settings: &[(&CStr, &CStr)], f: impl FnOnce() -> R) -> R {
+pub(crate) fn with_settings<R>(settings: &[(&CStr, &CStr)], f: impl FnOnce() -> R) -> R {
     // SAFETY: a GUC nest level opened and closed here; if `f` raises an ERROR,
     // the (sub)transaction's abort closes it.
     unsafe {

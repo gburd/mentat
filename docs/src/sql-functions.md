@@ -460,6 +460,15 @@ SELECT mentat.subscribe('default', 'new_people',
 LISTEN mentat_new_people;
 ```
 
+**If the query fails, the write fails.** Each write runs the query, so `subscribe`
+runs it once, and refuses one that fails: with an `:in` clause (there is nobody to give
+the inputs), or with an attribute the store doesn't have (since 1.23.0). A query can
+still break later. A transaction that breaks it, by renaming its attribute or by data
+it can't take, fails itself and changes nothing. If its result outgrows
+`mentat.max_result_rows` or a time or disk limit, every transaction that runs it fails
+until you raise the limit or remove the subscription. The error names the subscription
+and the `unsubscribe` call that removes it.
+
 **Which transactions notify.** One that changed an attribute the query reads, whether
 the result changed or not, and one that changed the schema or a `:db/ident`. So do
 `mentat_excise`, `mentat.rebuild_current_projection`, and a real run of
@@ -518,6 +527,11 @@ says in a WARNING which ones it can't restore. Since 1.23.0. Run it
 - once after `ALTER EXTENSION pg_mentat UPDATE`, for the functions of the new
   version.
 
+It runs the query of each, and refreshes the views. One whose query fails it names in
+a WARNING, with the call that removes it, and goes on. (Before 1.23.0 `subscribe` took
+any query.) That one gets no trigger if it has none, but one that is there stays, and
+writes keep failing until you remove the subscription or view.
+
 ```sql
 SELECT mentat.restore_triggers();
 ```
@@ -538,7 +552,9 @@ Remove a subscription.
 Create a materialized view from a Datalog query for faster repeated access.
 With the policy `'manual'` (the default) it keeps its rows until you call
 `refresh`. With `'on_write'` every transaction that writes to the store
-refreshes it, by running the whole query again.
+refreshes it, by running the whole query again. If that fails, so does the
+transaction, with an error that names the view and the `drop_matview` call that
+removes it.
 
 The name of an `on_write` view has at most 40 characters, and can't differ from
 another one of the store only in case (since 1.23.0): two such views shared one

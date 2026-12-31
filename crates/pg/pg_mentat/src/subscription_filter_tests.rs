@@ -235,28 +235,120 @@ mod tests {
         for (query, n) in QUERIES.iter().zip(&c.changes) {
             assert!(*n >= 3, "only {n} changes of the result of {query}");
         }
+    }
 
-        // An attribute that doesn't exist yet: every write says so, not only one of it.
-        run("SELECT subscribe('sf', 'sf_later', '[:find ?v :where [_ :s/later ?v]]')");
+    /// Each write runs a subscription's query and fails if it does. So subscribe() takes
+    /// no query that fails, and a write that fails because one broke later says whose it
+    /// is and how to remove it. The same goes for an on_write view.
+    #[pg_test]
+    fn a_broken_query_is_refused_or_named() {
+        crate::ensure_extension_loaded();
+        run("SELECT create_store('bq')");
         run(
             "CREATE FUNCTION pg_temp.capture(stmt TEXT) RETURNS TEXT LANGUAGE plpgsql AS \
              $$ BEGIN EXECUTE stmt; RETURN ''; EXCEPTION WHEN OTHERS THEN RETURN SQLERRM; END $$",
         );
-        let write = "SELECT pg_temp.capture($$SELECT t('sf', '[{:s/n 5}]')$$)";
-        let error = Spi::get_one::<String>(write)
-            .expect("capture")
-            .expect("text");
+        let error = |sql: &str| {
+            Spi::get_one_with_args::<String>("SELECT pg_temp.capture($1)", &[sql.into()])
+                .expect(sql)
+                .unwrap_or_default()
+        };
+        let write = |edn: &str| error(&format!("SELECT t('bq', '{edn}')"));
+        let schema = "[{:db/ident :b/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+                       {:db/ident :b/o :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]";
+        assert_eq!(write(schema), "");
+        assert_eq!(write("[{:b/n 1}]"), "");
+        for (query, why) in [
+            (
+                "[:find ?v :in $ ?e :where [?e :b/n ?v]]",
+                ":in ?e declared but no input",
+            ),
+            (
+                "[:find ?v :where [_ :b/none ?v]]",
+                "Attribute :b/none is not registered",
+            ),
+            ("hello", "expected"),
+        ] {
+            for sql in [
+                format!("SELECT subscribe('bq', 'bq_bad', '{query}')"),
+                format!("SELECT subscribe('bq', 'bq_bad', '{query}', true)"),
+                format!("SELECT materialize('bq', 'bq_bad', '{query}', 'on_write')"),
+            ] {
+                let refused = error(&sql);
+                assert!(refused.contains(why), "{sql}: {refused:?}");
+                assert_eq!(write("[{:b/o 1}]"), "", "after {sql}");
+            }
+        }
+
+        // Breaks later: a rename, a limit as the result grows, and (as 1.22.0 left some)
+        // an attribute that isn't there.
+        let query = "[:find ?v :where [_ :b/n ?v]]";
+        for (make, name, remove) in [
+            (
+                format!("SELECT subscribe('bq', 'bq_sub', '{query}')"),
+                "subscription 'bq_sub'",
+                "unsubscribe('bq', 'bq_sub')",
+            ),
+            (
+                format!("SELECT materialize('bq', 'bq_view', '{query}', 'on_write')"),
+                "on_write view 'bq_view'",
+                "drop_matview('bq', 'bq_view')",
+            ),
+        ] {
+            run(&make);
+            let rename = write("[{:db/id :b/n :db/ident :b/renamed}]");
+            assert!(
+                rename.starts_with(":db.error/unknown-attribute"),
+                "{rename}"
+            );
+            assert!(rename.contains(name) && rename.contains(remove), "{rename}");
+            assert_eq!(write("[{:b/n 1}]"), "", "the rename was undone");
+
+            let set = |ident: &str, to: &str| {
+                for table in ["schema", "idents"] {
+                    run(&format!(
+                        "UPDATE mentat_bq.{table} SET ident = '{to}' WHERE ident = '{ident}'"
+                    ));
+                }
+                run("UPDATE mentat.cache_generation SET gen = gen + 1 WHERE store_name = 'bq'");
+            };
+            set(":b/n", ":b/gone");
+            let broken = write("[{:b/o 2}]");
+            assert!(broken.contains(name) && broken.contains(remove), "{broken}");
+            // restore_triggers() goes on, and doesn't count it. After a restore, when it
+            // has no trigger, it gets none.
+            let restore = || Spi::get_one::<i64>("SELECT mentat.restore_triggers()");
+            let working = restore().expect("restore").expect("count");
+            run("DO $$ DECLARE t NAME; BEGIN \
+                   FOR t IN SELECT tgname FROM pg_trigger WHERE tgrelid = 'mentat_bq.datoms'::regclass \
+                              AND tgname ~ '^mentat_(sub|matview)_trg_' LOOP \
+                     EXECUTE format('DROP TRIGGER %I ON mentat_bq.datoms', t); END LOOP; END $$");
+            assert_eq!(restore(), Ok(Some(working)));
+            assert_eq!(write("[{:b/o 3}]"), "", "{name} stops no write");
+            set(":b/gone", ":b/n");
+            assert_eq!(restore(), Ok(Some(working + 1)));
+            run(&format!("SELECT {remove}"));
+        }
+
+        run(&format!("SELECT subscribe('bq', 'bq_sub', '{query}')"));
+        run("SET LOCAL mentat.max_result_rows = 1");
+        let limit = write("[{:b/n 2}]");
         assert!(
-            error.contains("Attribute :s/later is not registered"),
-            "{error}"
+            limit.starts_with(":db.error/result-limit-exceeded"),
+            "{limit}"
         );
-        t("[{:db/ident :s/later :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]");
-        t("[{:s/later 1}]");
-        let sent = Spi::get_one::<String>("SELECT current_setting('mentat.sub_count_sf_later')");
+        assert!(limit.contains("unsubscribe('bq', 'bq_sub')"), "{limit}");
+        assert_eq!(write("[{:b/o 4}]"), "", "an attribute it doesn't read");
+        // A view has no such limit, so restore_triggers() doesn't call it broken.
+        run("SELECT unsubscribe('bq', 'bq_sub')");
+        run(&format!(
+            "SELECT materialize('bq', 'bq_view', '{query}', 'on_write')"
+        ));
+        let working = Spi::get_one::<i64>("SELECT mentat.restore_triggers()");
+        assert_eq!(write("[{:b/n 2}]"), "");
         assert_eq!(
-            sent,
-            Ok(Some("2".to_string())),
-            "the definition, and the value"
+            Spi::get_one::<i64>("SELECT mentat.restore_triggers()"),
+            working
         );
     }
 }

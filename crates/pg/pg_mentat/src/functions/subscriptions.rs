@@ -1,8 +1,10 @@
 use crate::error::MentatError;
 use crate::functions::materialized_views::{
-    create_datoms_trigger, create_refresh_trigger, validate_view_name, validate_view_store,
+    create_datoms_trigger, create_refresh_function, create_refresh_trigger, validate_view_name,
+    validate_view_store,
 };
 use crate::functions::store_management::{get_schema_for_store, quote_ident};
+use crate::functions::transact::with_settings;
 use edn::query::{Element, FindSpec, FnArg, OrWhereClause, PatternNonValuePlace, WhereClause};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
@@ -337,6 +339,8 @@ DECLARE
     new_hash TEXT;
     sent INT;
     result_json JSONB;
+    detail TEXT;
+    hint TEXT;
     payload TEXT;
     cur_tx TEXT;
     tx_id BIGINT;
@@ -349,8 +353,19 @@ BEGIN{unrelated_test}
         RAISE EXCEPTION 'subscription {subscription_name}: no store has schema %', TG_TABLE_SCHEMA;
     END IF;
 
-    -- Re-evaluate the subscribed Datalog query
-    SELECT {q_fn}(sub_store, {query_literal}, '{{}}'::jsonb) INTO result_json;
+    -- Re-evaluate the subscribed Datalog query. If it fails, so does the write: say
+    -- whose query it is.
+    BEGIN
+        SELECT {q_fn}(sub_store, {query_literal}, '{{}}'::jsonb) INTO result_json;
+    EXCEPTION WHEN query_canceled OR OTHERS THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, hint = PG_EXCEPTION_HINT;
+        RAISE EXCEPTION USING ERRCODE = SQLSTATE,
+            MESSAGE = pg_catalog.format('%s (in the query of subscription ''{subscription_name}'', which '
+                      'runs after each write; unsubscribe(''%s'', ''{subscription_name}'') removes it)',
+                      SQLERRM, sub_store),
+            DETAIL = COALESCE(NULLIF(detail, ''), 'The write is undone.'),
+            HINT = COALESCE(NULLIF(hint, ''), 'Make the query work again, or remove the subscription.');
+    END;
 
     -- Compute hash of current results
     new_hash := pg_catalog.md5(result_json::TEXT);
@@ -402,24 +417,65 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS {tag}{body}{tag};
     )
 }
 
-/// Create a subscription's trigger function and trigger, or renew them.
-fn create_subscription_trigger(
+/// The error of `statement`, or None if it runs: a PL/pgSQL statement that a trigger
+/// runs after each write.
+fn error_of(statement: &str) -> Result<Option<String>, pgrx::spi::SpiError> {
+    // In PL/pgSQL, for the subtransaction: the caller goes on after an error.
+    let body = format!(
+        r"
+BEGIN
+    PERFORM pg_catalog.set_config('mentat.trigger_error', '', true);
+    {statement};
+EXCEPTION WHEN query_canceled OR OTHERS THEN
+    -- A request to cancel this call, and not the query's own time limit.
+    IF SQLSTATE = '57014' AND NOT pg_catalog.starts_with(SQLERRM, ':db.error/') THEN
+        RAISE;
+    END IF;
+    PERFORM pg_catalog.set_config('mentat.trigger_error', SQLERRM, true);
+END
+"
+    );
+    let tag = dollar_tag(&body);
+    with_settings(&[(c"search_path", c"pg_catalog, pg_temp")], || {
+        Spi::run(&format!("DO {tag}{body}{tag}"))
+    })?;
+    Spi::get_one("SELECT NULLIF(pg_catalog.current_setting('mentat.trigger_error'), '')")
+}
+
+/// The error of a subscription's query on the store, or None if it runs.
+fn query_error(store_name: &str, query: &str) -> Result<Option<String>, pgrx::spi::SpiError> {
+    error_of(&format!(
+        "PERFORM {}({}, {}, '{{}}'::pg_catalog.jsonb)",
+        crate::functions::query::ext_qualified("pg_mentat", "q"),
+        sql_literal(store_name),
+        sql_literal(query),
+    ))
+}
+
+/// Create a subscription's trigger function, or renew it.
+fn create_subscription_function(
     store_name: &str,
     subscription_name: &str,
     query: &str,
     token_only: bool,
 ) -> Result<(), pgrx::spi::SpiError> {
-    let quoted_schema = quote_ident(&get_schema_for_store(store_name));
     Spi::run(&trigger_function_sql(
-        &quoted_schema,
+        &quote_ident(&get_schema_for_store(store_name)),
         subscription_name,
         &channel_name(subscription_name),
         query,
         &crate::functions::query::ext_qualified("pg_mentat", "q"),
         token_only,
-    ))?;
+    ))
+}
+
+/// Create the trigger that calls a subscription's function, unless it is there.
+fn create_subscription_trigger(
+    store_name: &str,
+    subscription_name: &str,
+) -> Result<(), pgrx::spi::SpiError> {
     create_datoms_trigger(
-        &quoted_schema,
+        &quote_ident(&get_schema_for_store(store_name)),
         &format!("mentat_sub_trg_{subscription_name}"),
         &format!("mentat_sub_{subscription_name}"),
     )
@@ -549,7 +605,19 @@ fn subscribe_impl(
         );
     }
 
-    create_subscription_trigger(store_name, subscription_name, query, token_only)?;
+    create_subscription_function(store_name, subscription_name, query, token_only)?;
+    create_subscription_trigger(store_name, subscription_name)?;
+    // Each write runs the query, and fails if it does. Checked last: the trigger is
+    // there now, so no other session can change the schema in between.
+    if let Some(error) = query_error(store_name, query)? {
+        return Err(MentatError::InvalidQuery {
+            message: format!("The query fails, and every write would fail with it: {error}"),
+            suggestion: Some(
+                "A subscription's query has no inputs, and its attributes must exist.".to_string(),
+            ),
+        }
+        .into());
+    }
 
     // Quoted when it has capitals: an unquoted LISTEN folds to lower case,
     // and pg_notify's channel does not.
@@ -668,7 +736,20 @@ fn restore_triggers() -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
         let token_only = body
             .rfind("OR pg_catalog.octet_length(payload)")
             .is_some_and(|at| body[..at].ends_with("IF true "));
-        create_subscription_trigger(&store, &name, &query.unwrap_or_default(), token_only)?;
+        let query = query.unwrap_or_default();
+        create_subscription_function(&store, &name, &query, token_only)?;
+        // Up to 1.22.0 subscribe() took any query.
+        if let Some(error) = query_error(&store, &query)? {
+            warn_broken(
+                &format!("subscription '{name}'"),
+                "unsubscribe",
+                &store,
+                &name,
+                &error,
+            );
+            continue;
+        }
+        create_subscription_trigger(&store, &name)?;
         restored += 1;
     }
     for [store, name, view, same_trigger] in views {
@@ -691,10 +772,34 @@ fn restore_triggers() -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
             );
             continue;
         }
-        create_refresh_trigger(&quote_ident(&get_schema_for_store(&store)), &name)?;
+        let schema = quote_ident(&get_schema_for_store(&store));
+        create_refresh_function(&schema, &name)?;
+        // As its trigger does: a view has no limit on its rows, where a query has.
+        let refresh = format!("REFRESH MATERIALIZED VIEW {schema}.{}", quote_ident(&name));
+        if let Some(error) = error_of(&refresh)? {
+            warn_broken(
+                &format!("on_write view '{name}'"),
+                "drop_matview",
+                &store,
+                &name,
+                &error,
+            );
+            continue;
+        }
+        create_refresh_trigger(&schema, &name)?;
         restored += 1;
     }
     Ok(restored)
+}
+
+/// Say that a subscription or an `on_write` view is broken. It gets no trigger, so that
+/// it stops no write, if it has none; one that is there stays.
+fn warn_broken(what: &str, remove: &str, store: &str, name: &str, error: &str) {
+    warning!(
+        "the query of {what} of store '{store}' fails: {error} If it has a trigger, writes \
+         fail with it. Run {remove}('{store}', '{name}'), or restore_triggers() again once the \
+         query works"
+    );
 }
 
 /// The rows of a query with four text columns.

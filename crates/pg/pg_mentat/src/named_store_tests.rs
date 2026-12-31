@@ -1133,6 +1133,7 @@ mod tests {
         .expect("again");
         Spi::run("SELECT drop_store('sbr_b')").expect("drop");
         Spi::run("SELECT create_store('sbr_c')").expect("create c");
+        tx("sbr_c", SCHEMA_TX);
         Spi::run(&format!(
             "SELECT subscribe('sbr_c', 'sbr_names', '{query}')"
         ))
