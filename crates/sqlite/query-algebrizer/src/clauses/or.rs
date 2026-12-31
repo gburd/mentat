@@ -611,6 +611,14 @@ impl ConjoiningClauses {
         for local in mentioned_vars.difference(&projected) {
             all_types.insert(local.clone(), ValueTypeSet::any());
         }
+        let mut add_types = |arm: &BTreeMap<Variable, ValueTypeSet>| {
+            for (var, types) in arm {
+                let all = all_types
+                    .entry(var.clone())
+                    .or_insert_with(ValueTypeSet::none);
+                *all = all.union(*types);
+            }
+        };
 
         for clause in join_clauses.into_iter() {
             let mut receptacle = template.make_receptacle();
@@ -622,20 +630,14 @@ impl ConjoiningClauses {
                     receptacle.apply_clause(known, clause)?;
                 }
             }
+            add_types(&receptacle.ruled_out_types);
             if receptacle.is_known_empty() {
                 empty_because = receptacle.empty_because;
             } else {
                 receptacle.expand_column_bindings();
                 receptacle.prune_extracted_types();
                 receptacle.process_required_types();
-                for types in [&receptacle.known_types, &receptacle.ruled_out_types] {
-                    for (var, types) in types {
-                        let all = all_types
-                            .entry(var.clone())
-                            .or_insert_with(ValueTypeSet::none);
-                        *all = all.union(*types);
-                    }
-                }
+                add_types(&receptacle.known_types);
                 // An arm that a required type rules out turns out to be empty only now.  In the
                 // UNION it would be a SELECT with LIMIT 0, which SQL applies to the whole UNION.
                 if receptacle.is_known_empty() {
@@ -645,6 +647,14 @@ impl ConjoiningClauses {
                     acc.push(receptacle);
                 }
             }
+        }
+
+        for (var, types) in all_types {
+            let ruled_out = self
+                .ruled_out_types
+                .entry(var)
+                .or_insert_with(ValueTypeSet::none);
+            *ruled_out = ruled_out.union(types);
         }
 
         if acc.is_empty() {
@@ -762,13 +772,6 @@ impl ConjoiningClauses {
         }
         self.from.push(SourceAlias(table, alias));
         self.narrow_types(types);
-        for (var, types) in all_types {
-            let ruled_out = self
-                .ruled_out_types
-                .entry(var)
-                .or_insert_with(ValueTypeSet::none);
-            *ruled_out = ruled_out.union(types);
-        }
         Ok(())
     }
 }
