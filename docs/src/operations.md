@@ -613,6 +613,11 @@ and lists the rest (see above). Up to 1.22.0 the newest row won, so rows lost fr
 the current-state tables came back, but so did replaced values. To get lost rows
 back now, run `repair_tx_order` with `trust => 'log'` after it.
 
+Plan for the time, since every writer of the store waits during both. Measured on a
+c7i.8xlarge: a rebuild of 2 million log rows took 9 s. A real run of the repair with
+200,000 facts to repair took 40 s and 1.1 GB of memory in its session (a dry run 10 s
+and 0.13 GB). A dry run and `verify_current_projection` (3 s) hold off no one.
+
 Up to 1.22.0 `rebuild_current_projection` went by the newest row, so on a store
 that several sessions wrote to it could make replaced values current: don't run
 that version there. If somebody did, a cardinality-one attribute can have several
