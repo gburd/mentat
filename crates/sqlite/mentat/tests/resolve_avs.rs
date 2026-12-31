@@ -301,7 +301,7 @@ fn ops_small_big(hashed: bool, pairs: impl Fn(i64, i64) -> Vec<AVPair>) -> (u64,
                             = (SELECT count(*) FROM fulltext_values_content)";
         let c = s.sqlite_ref();
         while hashed && !c.query_row(covered, [], |r| r.get::<_, bool>(0)).unwrap() {
-            extend_fulltext_hashes(c).unwrap();
+            extend_fulltext_hashes(c, false).unwrap();
         }
     };
     let mut s = Store::open("").unwrap();

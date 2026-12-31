@@ -221,7 +221,7 @@ where
     pub(crate) fn resolve_temp_id_avs(
         &self,
         temp_id_avs: &[(TempIdHandle, AVPair)],
-        holders: &mut HashMap<AVPair, Entid>,
+        holders: &mut HashMap<AVPair, Option<Entid>>,
     ) -> Result<TempIdMap> {
         if temp_id_avs.is_empty() {
             return Ok(TempIdMap::default());
@@ -237,7 +237,8 @@ where
         let av_map: AVMap = self.store.resolve_avs(&av_pairs[..])?;
 
         debug!("looked up avs {:?}", av_map);
-        holders.extend(av_map.iter().map(|(&av, &e)| (av.clone(), e)));
+        let holder = |av: &AVPair| (av.clone(), av_map.get(av).copied());
+        holders.extend(av_pairs.iter().copied().map(holder));
 
         // Map id->entid.
         let mut tempids: TempIdMap = TempIdMap::default();
@@ -461,14 +462,14 @@ where
     /// :db.unique/identity value onto its holder, so what is left is an explicit entid, the
     /// transaction entity (#414), or a :db.unique/value assertion: none of them upserts.
     ///
-    /// `holders` has the values that upserting has found in the store.
+    /// `holders` has the values that upserting has looked for in the store, and who holds them.
     ///
     /// Drops the values that their entity holds already, as every tempid does that has upserted:
     /// the check is what tells, and writing them again would cost as much as writing new ones.
     fn check_unique_values(
         &self,
         trie: &mut AEVTrie,
-        mut holders: HashMap<AVPair, Entid>,
+        mut holders: HashMap<AVPair, Option<Entid>>,
     ) -> Result<()> {
         let mut held: Vec<(AVPair, &Attribute, Entid)> = vec![];
         for ((a, attribute), evs) in trie.iter() {
@@ -491,11 +492,11 @@ where
             .filter(|av| !holders.contains_key(av))
             .collect();
         for (&av, &e) in self.store.resolve_avs(&others)?.iter() {
-            holders.insert(av.clone(), e);
+            holders.insert(av.clone(), Some(e));
         }
         let mut present = vec![];
         for (av @ (a, v), attribute, e) in &held {
-            let Some(&holder) = holders.get(av) else {
+            let Some(&Some(holder)) = holders.get(av) else {
                 continue;
             };
             if holder == *e {
@@ -1227,7 +1228,7 @@ where
 
         // And evolve them forward, with every tempid that has upserted so far.
         let mut upserted = TempIdMap::default();
-        let mut holders: HashMap<AVPair, Entid> = HashMap::new();
+        let mut holders = HashMap::new();
         let mut same = OneEntity::new(generation.asserted_identities());
         while generation.can_evolve() {
             debug!("generation {:?}", generation);

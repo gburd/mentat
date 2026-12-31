@@ -71,6 +71,9 @@ pub struct Conn {
 
     /// When to try `extend_fulltext_hashes` again, after it failed.
     retry_fulltext_hashes: Option<Instant>,
+
+    /// Whether the last of the fulltext hashes was checked.
+    checked_fulltext_hashes: bool,
 }
 
 /// SQLite's `PRAGMA data_version`, paired with the connection it came from
@@ -98,6 +101,7 @@ impl Conn {
             )),
             tx_observer_service: Mutex::new(TxObservationService::new()),
             retry_fulltext_hashes: None,
+            checked_fulltext_hashes: false,
         }
     }
 
@@ -435,7 +439,8 @@ impl Conn {
             return;
         }
         self.retry_fulltext_hashes = None;
-        if let Err(e) = db::extend_fulltext_hashes(sqlite) {
+        let check = !std::mem::replace(&mut self.checked_fulltext_hashes, true);
+        if let Err(e) = db::extend_fulltext_hashes(sqlite, check) {
             log::debug!("extend_fulltext_hashes: {e}");
             self.retry_fulltext_hashes = Some(Instant::now() + Duration::from_secs(60));
         }

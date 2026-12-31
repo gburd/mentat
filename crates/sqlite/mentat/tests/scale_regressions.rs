@@ -648,7 +648,7 @@ fn test_hashing_texts_does_not_cost_a_transaction_on_a_full_disk() {
 fn test_texts_are_hashed_in_short_steps() {
     let (_dir, s) = store_without_hashes("steps");
     let c = s.sqlite_ref();
-    mentat_db::db::extend_fulltext_hashes(c).expect("the table");
+    mentat_db::db::extend_fulltext_hashes(c, false).expect("the table");
     // 500,000 texts with a hash, of which only the last one has to be right.
     c.execute_batch(
         "WITH RECURSIVE i(x) AS (SELECT 3001 UNION ALL SELECT x + 1 FROM i WHERE x < 499999)
@@ -666,7 +666,7 @@ fn test_texts_are_hashed_in_short_steps() {
              PRAGMA wal_checkpoint(TRUNCATE);"
         ))
         .expect("texts");
-        mentat_db::db::extend_fulltext_hashes(c).expect("a step");
+        mentat_db::db::extend_fulltext_hashes(c, false).expect("a step");
         let pages = one("PRAGMA wal_checkpoint", 1);
         (one("SELECT count(*) FROM fulltext_hashes", 0), pages)
     };
@@ -687,6 +687,6 @@ fn test_hashing_texts_does_not_wait_for_a_writer() {
         .busy_timeout(Duration::from_secs(20))
         .unwrap();
     let start = std::time::Instant::now();
-    mentat_db::db::extend_fulltext_hashes(s.sqlite_ref()).expect("left for the next time");
+    mentat_db::db::extend_fulltext_hashes(s.sqlite_ref(), false).expect("left for the next time");
     assert!(start.elapsed() < Duration::from_secs(10));
 }

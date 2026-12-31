@@ -332,7 +332,7 @@ pub const CURRENT_VERSION: i32 = 3;
 
 /// MIN_SQLITE_VERSION should be changed when there's a new minimum version of sqlite required
 /// for the project to work.
-const MIN_SQLITE_VERSION: i32 = 3_008_000;
+const MIN_SQLITE_VERSION: i32 = 3_009_000;
 
 const TRUE: &bool = &true;
 const FALSE: &bool = &false;
@@ -1401,12 +1401,14 @@ fn resolve_avs_sql(count: usize) -> String {
 /// `text_hash`.  (An index on the text itself would be as large as the texts, and one on a part of
 /// it would find too many where that part is the same, as in URLs.)
 ///
-/// A text is never changed or removed, and docids only grow, so the table covers the texts up to
-/// its highest docid.  Those after it are found by reading them: a store that was made or written
-/// by a version before 1.23.0 has some, until `extend_fulltext_hashes` has caught up.
+/// The table is only a shortcut, and `fulltext_docids` doesn't rely on it: a store that was made or
+/// written by a version before 1.23.0 has texts without a hash, and someone can change or remove
+/// texts by hand, whose docids an older version then gives to others.
 ///
-/// The index has a part for every 65,536 docids.  Hashes are in no order, so the next few thousand
-/// would each go to another page of one large index, and a commit would write most of it.
+/// Docids only grow, so the hashes are made in that order, and `extend_fulltext_hashes` goes on
+/// after the highest one.  The index has a part for every 65,536 docids: hashes are in no order, so
+/// in one large index the next few thousand would each go to another page, and a commit would write
+/// most of it.
 const FULLTEXT_HASHES: [&str; 2] = [
     "CREATE TABLE IF NOT EXISTS main.fulltext_hashes
          (docid INTEGER PRIMARY KEY, hash INTEGER NOT NULL)",
@@ -1437,18 +1439,40 @@ fn fulltext_extent(conn: &rusqlite::Connection) -> rusqlite::Result<(Option<i64>
     Ok((covered, last))
 }
 
+/// Whether the last hash is that of its text.  It isn't if someone has removed the last texts and
+/// an older version has given their docids to others.
+fn last_hash_is_right(conn: &rusqlite::Connection, covered: i64) -> rusqlite::Result<bool> {
+    let right = conn
+        .prepare_cached(
+            "SELECT h.hash, f.c0text
+             FROM main.fulltext_hashes AS h CROSS JOIN main.fulltext_values_content AS f
+             WHERE h.docid = ? AND f.docid = h.docid",
+        )?
+        .query_row([covered], |row| {
+            Ok(row.get::<_, i64>(0)? == text_hash(row.get_ref(1)?.as_bytes()?))
+        })
+        .optional()?;
+    Ok(right == Some(true))
+}
+
 /// Spend up to 50 ms on covering more texts with `fulltext_hashes`, which is created if need be.
 ///
 /// Call it before a write transaction, not in one: it commits on its own, so that running out of
 /// disk space here doesn't cost the caller a transaction.  The time limit is for a store with
 /// millions of texts, whose other writers wait meanwhile: the next transactions do the rest.
-pub fn extend_fulltext_hashes(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+///
+/// With `check`, the table is made anew if its last hash is wrong.  That is worth it once per
+/// connection, but not before every transaction: the last text can be a long one.
+pub fn extend_fulltext_hashes(conn: &rusqlite::Connection, check: bool) -> rusqlite::Result<()> {
     if !conn.is_autocommit() {
         return Ok(());
     }
     let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
     let (covered, last) = fulltext_extent(&tx)?;
-    let covered = covered.unwrap_or(0);
+    let covered = match covered {
+        Some(covered) if covered > 0 && (!check || last_hash_is_right(&tx, covered)?) => covered,
+        _ => 0,
+    };
     if covered >= last {
         return Ok(());
     }
@@ -1493,6 +1517,9 @@ fn hash_more_texts(conn: &rusqlite::Connection, covered: i64) -> rusqlite::Resul
     for statement in FULLTEXT_HASHES {
         conn.execute(statement, [])?;
     }
+    if covered == 0 {
+        conn.execute("DELETE FROM main.fulltext_hashes", [])?;
+    }
     let mut texts = conn.prepare(
         "SELECT docid, c0text FROM main.fulltext_values_content WHERE docid > ? ORDER BY docid",
     )?;
@@ -1517,6 +1544,10 @@ fn insert_fulltext_hash(
 }
 
 /// The docids of those `texts` that `fulltext_values` has.
+///
+/// A text that is missing here gets stored, and the values of datoms are docids.  If it was there
+/// after all, equal values would be different ones from then on, also for a unique attribute.  So
+/// a text that has no hash is looked for among the texts themselves.
 fn fulltext_docids<'a>(
     conn: &rusqlite::Connection,
     texts: impl Iterator<Item = &'a str>,
@@ -1527,20 +1558,29 @@ fn fulltext_docids<'a>(
         return Ok(found);
     }
     let (covered, last) = fulltext_extent(conn)?;
-    // Looking up a text in a part of the index takes about as long as reading ten in order.
-    let parts = |covered: i64| (covered >> 16) + 1;
-    let covered = match covered {
-        Some(covered) if (wanted.len() as i64) * parts(covered) < last / 10 => covered,
-        _ => 0,
+    let parts: Vec<i64> = match covered {
+        None => vec![],
+        Some(_) => conn
+            .prepare_cached(
+                "WITH RECURSIVE parts(part) AS (
+                    SELECT min(docid >> 16) FROM main.fulltext_hashes
+                    UNION ALL
+                    SELECT (SELECT min(docid >> 16) FROM main.fulltext_hashes
+                            WHERE docid >> 16 > part) FROM parts WHERE part IS NOT NULL)
+                 SELECT part FROM parts WHERE part IS NOT NULL",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
     };
-    if covered > 0 {
+    // Looking a text up in a part of the index takes about as long as reading ten in order.
+    if !parts.is_empty() && ((wanted.len() * parts.len()) as i64) < last / 10 {
         let mut stmt = conn.prepare_cached(
             "SELECT f.docid FROM main.fulltext_hashes AS h CROSS JOIN main.fulltext_values_content AS f
              WHERE h.docid >> 16 = ? AND h.hash = ? AND f.docid = h.docid AND f.c0text = ?",
         )?;
         for text in &wanted {
             let hash = text_hash(text.as_bytes());
-            for part in 0..parts(covered) {
+            for part in &parts {
                 let docid = stmt
                     .query_row(rusqlite::params![part, hash, text], |row| row.get(0))
                     .optional()?;
@@ -1553,12 +1593,33 @@ fn fulltext_docids<'a>(
         wanted.retain(|text| !found.contains_key(text));
     }
 
-    // Read the others once, however many are wanted.
-    if covered < last && !wanted.is_empty() {
-        let mut stmt = conn.prepare_cached(
-            "SELECT docid, c0text FROM main.fulltext_values_content WHERE docid > ?",
-        )?;
-        let mut rows = stmt.query([covered])?;
+    // Search for each until that has taken as long as reading all texts does.
+    let start = std::time::Instant::now();
+    let reading = std::time::Duration::from_nanos((last as u64).saturating_mul(50));
+    let queries = wanted
+        .iter()
+        .map(|text| Some((*text, fulltext_query(text)?)));
+    let queries: Option<Vec<(&str, String)>> = queries.collect();
+    let mut stmt = conn
+        .prepare_cached("SELECT rowid FROM main.fulltext_values WHERE text MATCH ? AND text = ?")?;
+    for (text, query) in queries.unwrap_or_default() {
+        if start.elapsed() > reading {
+            break;
+        }
+        wanted.remove(text);
+        if let Some(docid) = stmt
+            .query_row([&query, text], |row| row.get(0))
+            .optional()?
+        {
+            found.insert(text, docid);
+        }
+    }
+
+    // Read all texts once, however many are wanted.
+    if !wanted.is_empty() {
+        let mut stmt =
+            conn.prepare_cached("SELECT docid, c0text FROM main.fulltext_values_content")?;
+        let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let text = std::str::from_utf8(row.get_ref(1)?.as_bytes()?);
             if let Some(text) = text.ok().and_then(|text| wanted.take(text)) {
@@ -1567,6 +1628,51 @@ fn fulltext_docids<'a>(
         }
     }
     Ok(found)
+}
+
+/// Letters and digits, apart from ASCII ones, that make a word for SQLite's unicode61 tokenizer:
+/// those of the most used scripts.  It has its own table, of Unicode 6.1.
+const WORD_CHARS: [std::ops::RangeInclusive<char>; 14] = [
+    'À'..='Ö',
+    'Ø'..='ö',
+    'ø'..='ȳ',
+    'Σ'..='ϵ',
+    'Ѐ'..='ҁ',
+    'Ҋ'..='ԣ',
+    'א'..='ת',
+    'ؠ'..='ي',
+    'ऄ'..='ह',
+    'ก'..='ะ',
+    'ぁ'..='ゖ',
+    'ァ'..='ヺ',
+    '一'..='龥',
+    '가'..='힣',
+];
+
+/// An FTS4 query that finds this text, or `None` if it may have no words.
+fn fulltext_query(text: &str) -> Option<String> {
+    // The tokenizer stops at a NUL.
+    let text = text.split('\0').next().unwrap_or_default();
+    // Another character may end a word too.  Then the part between two ASCII ones is a phrase.
+    let is_word = |c: char| c.is_ascii_alphanumeric() || WORD_CHARS.iter().any(|r| r.contains(&c));
+    // The start of a very long one, as in Chinese, is rare enough.
+    let mut words: Vec<(&str, bool)> = text
+        .split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
+        .map(|word| match word.char_indices().nth(40) {
+            Some((end, _)) => (&word[..end], true),
+            None => (word, false),
+        })
+        .filter(|(word, _)| word.contains(is_word))
+        .collect();
+    // The longest ones are the rarest.
+    words.sort_unstable_by_key(|(word, cut)| (std::cmp::Reverse(word.len()), *word, *cut));
+    words.dedup();
+    words.truncate(16);
+    let phrases = words.iter().map(|(word, cut)| match cut {
+        true => format!("\"{word}*\""),
+        false => format!("\"{word}\""),
+    });
+    (!words.is_empty()).then(|| phrases.collect::<Vec<_>>().join(" "))
 }
 
 /// (e0, a0, v0, value_type_tag0, added0, flags0)
@@ -1768,7 +1874,7 @@ impl MentatStoring for rusqlite::Connection {
             })
             .collect::<Result<_>>()?;
         let mut docids = fulltext_docids(self, texts.iter().copied())?;
-        // A hash after a gap would say that the texts in the gap are covered.
+        // `extend_fulltext_hashes` goes on after the last hash, so there can't be one after a gap.
         let (covered, last) = fulltext_extent(self)?;
         let no_gap = covered.is_some_and(|covered| covered >= last);
         for text in &texts {
@@ -4592,5 +4698,183 @@ mod tests {
             new_connection_with_key("", "hunter2").expect("Failed to create encrypted connection");
         // Run a basic test as a sanity check.
         run_test_add(TestConn::with_sqlite(sqlite));
+    }
+
+    /// A store with a fulltext attribute, :t/id, that is unique, and a :t/n, and these texts, which
+    /// have hashes only if `hashed`.
+    fn store_with_texts(texts: &[&str], hashed: bool) -> TestConn {
+        let mut conn = TestConn::default();
+        assert_transact!(
+            conn,
+            "[{:db/ident :t/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/unique :db.unique/identity :db/index true :db/fulltext true}
+              {:db/ident :t/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]"
+        );
+        let entities: String = texts
+            .iter()
+            .map(|t| format!("{{:t/id {t:?} :t/n 1}}"))
+            .collect();
+        conn.transact(format!("[{entities}]")).expect("texts");
+        if !hashed {
+            let drop = "DROP TABLE fulltext_hashes";
+            conn.sqlite.execute_batch(drop).expect("a 1.22.0 store");
+        }
+        conn
+    }
+
+    fn one<T: rusqlite::types::FromSql>(conn: &TestConn, sql: &str) -> T {
+        conn.sqlite.query_row(sql, [], |row| row.get(0)).expect(sql)
+    }
+
+    /// Whatever is wrong with the hashes, a text is stored once and an identity value has one
+    /// entity: someone changed texts by hand, and an older version wrote the store.
+    #[test]
+    fn wrong_hashes_do_no_harm() {
+        let texts: Vec<String> = (0..50).map(|i| format!("text {i}")).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).chain(["-", "é"]).collect();
+        let again: String = texts
+            .iter()
+            .chain(&["new"])
+            .map(|t| format!("{{:t/id {t:?} :t/n 2}}"))
+            .collect();
+        let last = "(SELECT max(docid) FROM fulltext_hashes)";
+        for (what, sql) in [
+            ("as they are", String::new()),
+            ("no table", "DROP TABLE fulltext_hashes".to_string()),
+            ("no rows", "DELETE FROM fulltext_hashes".to_string()),
+            (
+                "only the last is right",
+                format!("UPDATE fulltext_hashes SET hash = docid WHERE docid < {last}"),
+            ),
+            (
+                "only the last is there",
+                format!("DELETE FROM fulltext_hashes WHERE docid < {last}"),
+            ),
+            (
+                "the last is wrong",
+                format!("UPDATE fulltext_hashes SET hash = 1 WHERE docid = {last}"),
+            ),
+            (
+                "of texts that are gone",
+                format!(
+                    "INSERT INTO fulltext_hashes VALUES (1000000, 1), ({}, 2)",
+                    1_i64 << 40
+                ),
+            ),
+            (
+                "the texts of two have changed places",
+                "UPDATE fulltext_values SET text = 'x' WHERE rowid = 7;
+                 UPDATE fulltext_values SET text = 'text 6' WHERE rowid = 9;
+                 UPDATE fulltext_values SET text = 'text 8' WHERE rowid = 7"
+                    .to_string(),
+            ),
+        ] {
+            let mut conn = store_with_texts(&texts, true);
+            conn.sqlite.execute_batch(&sql).expect(what);
+            // One at a time, so that reading all texts doesn't pay, and all of them in one.
+            for text in &texts {
+                conn.transact(format!("[{{:t/id {text:?} :t/n 3}}]"))
+                    .unwrap();
+            }
+            conn.transact(format!("[{again}]")).expect(what);
+            let stored: i64 = one(&conn, "SELECT count(*) FROM fulltext_values");
+            assert_eq!(stored, texts.len() as i64 + 1, "{what}");
+            let entities = "SELECT count(DISTINCT e) FROM datoms WHERE index_fulltext";
+            assert_eq!(one::<i64>(&conn, entities), stored, "{what}");
+        }
+    }
+
+    /// The table is made anew if its last row is wrong, as after an older version has given the
+    /// docids of removed texts to others: a lookup would find none of those.  A row without a text
+    /// would keep new texts from getting a hash.
+    #[test]
+    fn stale_hashes_are_replaced() {
+        let conn = store_with_texts(&["a", "b", "c", "d", "e"], true);
+        conn.sqlite
+            .execute_batch(
+                "DELETE FROM fulltext_values WHERE rowid > 2;
+                 INSERT INTO fulltext_values (text) VALUES ('x'), ('y');",
+            )
+            .unwrap();
+        extend_fulltext_hashes(&conn.sqlite, true).unwrap();
+        let mut stmt = conn
+            .sqlite
+            .prepare("SELECT hash FROM fulltext_hashes ORDER BY docid")
+            .unwrap();
+        let hashes = stmt.query_map([], |row| row.get(0)).unwrap();
+        let hashes: Vec<i64> = hashes.collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            hashes,
+            ["a", "b", "x", "y"].map(|t| text_hash(t.as_bytes()))
+        );
+    }
+
+    /// Every text is found by its query, or has none.
+    #[test]
+    fn fulltext_queries_find_their_text() {
+        let conn = TestConn::default();
+        let texts = [
+            "a",
+            "A b",
+            "é",
+            "e\u{301}",
+            "straße",
+            "ΣΑΣ",
+            "слово",
+            "עברית",
+            "عربي",
+            "हिन्दी",
+            "ภาษาไทย",
+            "ひらがな",
+            "カタカナ",
+            "日本語",
+            "한국어",
+            "a\0b",
+            "x\"y",
+            "NOT",
+            "a OR b",
+            "near/2",
+            "a*",
+            "-a",
+            "text:x",
+            "a…b",
+            "…a…",
+            "ⓐ x",
+            "1",
+            "https://example.org/a?b=c",
+            "a\u{fffe}b",
+            "https://example.org/a_word_that_is_longer_than_forty_characters_is_searched_by_its_start",
+            "averylongwordwithoutanyseparatorinitthatislongerthanfortycharacters1",
+            "これは四十文字より長い日本語の文章で、句読点はＡＳＣＩＩではないので、一つの句として検索されます。終わり",
+        ];
+        let long = "word ".repeat(1000) + "end";
+        let late = "…".repeat(45) + "a b";
+        let store = "INSERT INTO fulltext_values (text) VALUES (?)";
+        let find = "SELECT text FROM fulltext_values WHERE text MATCH ? AND text = ?";
+        for text in texts.into_iter().chain([long.as_str(), late.as_str()]) {
+            conn.sqlite.execute(store, [text]).unwrap();
+            let query = fulltext_query(text).unwrap_or_else(|| panic!("{text:?} has words"));
+            let found: String = conn
+                .sqlite
+                .query_row(find, [query.as_str(), text], |row| row.get(0))
+                .unwrap_or_else(|e| panic!("{text:?} by {query}: {e}"));
+            assert_eq!(found, text);
+        }
+        for text in ["", " ", "-", "…", "🎉", "\0a", "ⓐ", "١"] {
+            assert_eq!(fulltext_query(text), None, "{text:?}");
+        }
+        // Looking for a phrase of thousands of words would take longer than reading all texts.
+        let query = fulltext_query(&"字".repeat(10_000)).expect("a query");
+        assert!(query.len() < 200, "{} bytes", query.len());
+        // Each of these characters makes a word on its own.
+        let words = "CREATE VIRTUAL TABLE temp.words USING
+                     fts3tokenize('unicode61', 'remove_diacritics=0')";
+        conn.sqlite.execute_batch(words).unwrap();
+        let count = "SELECT count(*) FROM temp.words WHERE input = ?";
+        let mut count = conn.sqlite.prepare(count).unwrap();
+        for c in WORD_CHARS.into_iter().flatten().step_by(7) {
+            let n: i64 = count.query_row([c.to_string()], |row| row.get(0)).unwrap();
+            assert_eq!(n, 1, "{c:?}");
+        }
     }
 }
