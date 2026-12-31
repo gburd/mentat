@@ -2614,6 +2614,62 @@ mod tests {
         }
     }
 
+    // A trigger on a store's table may run a transaction of its own, on another
+    // store or the same one. Its rows get their store's id (the outer call's used
+    // to be reused), and the outer call goes on in its own store. It can't change
+    // a fact the outer call is writing.
+    #[pg_test]
+    fn a_triggers_transaction_writes_its_own_store() {
+        setup();
+        Spi::run("SELECT create_store('audit_s')").expect("create_store");
+        let schema = "[{:db/ident :n/v :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+                       {:db/ident :n/last :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+                       {:db/ident :n/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+                        :db/unique :db.unique/identity}]";
+        for store in ["default", "audit_s"] {
+            tx(store, schema);
+        }
+        Spi::run(
+            "CREATE FUNCTION pg_temp.audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.a = (SELECT entid FROM mentat.idents WHERE ident = ':n/v') THEN \
+                 PERFORM t('audit_s', format('[{:n/id \"log\" :n/v %s}]', NEW.v)); \
+                 PERFORM t('default', format('[{:n/id \"log\" :n/last %s}]', NEW.v)); \
+                 IF NEW.v = 13 THEN PERFORM t('default', format('[[:db/add %s :n/v 14]]', NEW.e)); END IF; \
+               END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER n_audit AFTER INSERT ON mentat.current_long \
+             FOR EACH ROW EXECUTE FUNCTION pg_temp.audit()",
+        )
+        .expect("trigger");
+        let r = tx("default", "[{:n/id \"main\" :n/v 11}]");
+        let find = |attr: &str| {
+            format!(
+                "[:find ?v . :where [?e :n/id \"{}\"] [?e {attr} ?v]]",
+                if attr == ":n/v" { "main" } else { "log" }
+            )
+        };
+        assert_eq!(q("default", &find(":n/v"), "{}")["result"], 11);
+        assert_eq!(q("default", &find(":n/last"), "{}")["result"], 11);
+        assert_eq!(
+            q(
+                "audit_s",
+                "[:find ?v . :where [?e :n/id \"log\"] [?e :n/v ?v]]",
+                "{}"
+            )["result"],
+            11
+        );
+        // The outer transaction's own id is the current one again.
+        assert_eq!(
+            text("SELECT current_setting('mentat.current_tx', true)"),
+            format!("mentat:{}", r["db-after"]["basis-t"])
+        );
+        let err =
+            text("SELECT pg_temp.capture($q$SELECT t('default', '[{:n/id \"main\" :n/v 13}]')$q$)");
+        assert!(err.contains("a trigger can't change"), "{err}");
+        assert_eq!(q("default", &find(":n/v"), "{}")["result"], 11, "undone");
+        Spi::run("DROP TRIGGER n_audit ON mentat.current_long").expect("drop trigger");
+        Spi::run("SELECT drop_store('audit_s')").expect("drop_store");
+    }
+
     // edn_t and t() record their transaction's tx, by schema, for the
     // subscription trigger's token (mentat.current_tx, transaction-local).
     #[pg_test]

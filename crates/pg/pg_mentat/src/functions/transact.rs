@@ -20,16 +20,6 @@ use rows::{by_index, Datom, Rows};
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
 thread_local! {
-    /// Cached `store_id` for the current `execute_transaction_inner` call.
-    ///
-    /// `get_store_id_from_schema()` is called for every datom operation
-    /// (insert, retract, duplicate-check, unique-check). Without caching
-    /// this fires `SELECT store_id FROM mentat.stores WHERE store_name = $1`
-    /// ~4,032 times per typical transaction. Setting this once at transaction
-    /// entry and checking it as a fast-path reduces that to a single DB query
-    /// per transaction.
-    static TX_STORE_ID: Cell<Option<i64>> = const { Cell::new(None) };
-
     /// Schema cache of the store the current transaction writes (#337).
     /// Attribute and ident resolution must read the target store's schema,
     /// not the default store's.
@@ -40,6 +30,13 @@ thread_local! {
     /// the old one resolves for the rest of the transaction. Also an ident it
     /// gives itself ("datomic.tx"), until it has an entid.
     static TX_RENAMED: RefCell<BTreeMap<String, i64>> = const { RefCell::new(BTreeMap::new()) };
+
+    /// Counts this session's calls, so that one can tell whether a trigger made
+    /// another.
+    static CALLS: Cell<u64> = const { Cell::new(0) };
+
+    /// What each call in progress is writing, the outermost first.
+    static WRITING: RefCell<Vec<HashSet<Fact>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The entid `ident` names in the transacted store, or named before this
@@ -58,20 +55,71 @@ fn store_cache() -> &'static crate::cache::SchemaCache {
         .unwrap_or_else(crate::cache::get_cache)
 }
 
-/// RAII guard that tears down per-transaction context on drop.
-///
-/// Created at the top of `execute_transaction_inner`; dropped when the
-/// function returns (success or failure). Clears:
-///   - `TX_STORE_ID` — the cached store_id for this transaction
-///   - cache-generation bypass via `cache::end_tx_cache_bypass()`
-struct TxContextGuard;
+/// The context of one call: which store's idents and attributes its helpers read.
+/// A trigger on a store's tables can make a call of its own while an outer one is
+/// writing, so dropping this restores the outer call's.
+struct CallContext {
+    cache: Option<&'static crate::cache::SchemaCache>,
+    renamed: BTreeMap<String, i64>,
+    unchecked: *const crate::cache::SchemaCache,
+}
 
-impl Drop for TxContextGuard {
+impl CallContext {
+    /// Enter the store's context. Its cache is checked for schema changes of other
+    /// sessions once, here, and not at every lookup until the call ends.
+    fn enter(store_name: &str) -> Self {
+        let cache = crate::cache::get_cache_for_store(store_name);
+        cache.refresh_if_stale();
+        CallContext {
+            cache: TX_CACHE.with(|c| c.replace(Some(cache))),
+            renamed: TX_RENAMED.with(|r| r.take()),
+            unchecked: crate::cache::set_unchecked(cache),
+        }
+    }
+}
+
+impl Drop for CallContext {
     fn drop(&mut self) {
-        TX_STORE_ID.with(|f| f.set(None));
-        TX_CACHE.with(|c| c.set(None));
-        TX_RENAMED.with(|r| r.borrow_mut().clear());
-        crate::cache::end_tx_cache_bypass();
+        TX_CACHE.with(|c| c.set(self.cache));
+        TX_RENAMED.with(|r| r.replace(std::mem::take(&mut self.renamed)));
+        crate::cache::set_unchecked(self.unchecked);
+    }
+}
+
+/// A fact a call decides about: one datom of a cardinality-many attribute, the
+/// (e, a) of a cardinality-one attribute, or (without an entity) a `:db/unique`
+/// value it asserts. The first part is the store.
+type Fact = (i64, Option<i64>, i64, Option<TypedValue>);
+
+/// The facts calls of this session are writing. A trigger's own call must leave
+/// them alone: the outer call has decided on them already, from what it read
+/// before (a second value of a cardinality-one attribute would stay).
+struct Writing(usize);
+
+impl Writing {
+    fn begin(facts: HashSet<Fact>) -> Result<Self, MentatError> {
+        WRITING.with(|w| {
+            let mut w = w.borrow_mut();
+            let taken = w.iter().find_map(|outer| outer.intersection(&facts).next());
+            if let Some((_, e, a, _)) = taken {
+                return Err(MentatError::InvalidTransaction {
+                    message: format!(
+                        "a trigger can't change {}{} while the transaction that fired it is \
+                         writing it. Use a transaction function, or write other facts.",
+                        e.map_or(String::new(), |e| format!("{} ", error::entity_name(e))),
+                        store_cache().get_ident(*a).unwrap_or_else(|| a.to_string()),
+                    ),
+                });
+            }
+            w.push(facts);
+            Ok(Writing(w.len() - 1))
+        })
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING.with(|w| w.borrow_mut().truncate(self.0));
     }
 }
 
@@ -766,8 +814,7 @@ fn execute_transaction_body(schema: &str, edn_tx: &str) -> Result<String, BoxErr
     // Before any ident is resolved or the schema cache read (tx-fn expansion
     // included): the store's key (write_locks.rs). repair_moved_idents holds it
     // exclusive, so a writer waits here, then reloads the cache it made stale
-    // (begin_tx_cache_bypass, below).
-    // TX_STORE_ID is still None here, so this reads mentat.stores.
+    // (CallContext::enter, below).
     let tx_store_id = get_store_id_from_schema(&qs)?;
     let mut locks = CallLocks::new(tx_store_id, store_use(&value));
 
@@ -794,17 +841,8 @@ fn execute_transaction_body(schema: &str, edn_tx: &str) -> Result<String, BoxErr
         }
     };
 
-    // --- Per-transaction context setup ---
-    // (1) Check cache generation once — bypass all subsequent checks within
-    //     this transaction (~17,870 round-trips eliminated per typical call).
-    // (2) Resolve store_id once — bypasses ~4,032 per-datom lookups.
-    // TxContextGuard clears both on drop (success or early-return via `?`).
     let store_name = schema_to_store_name(schema);
-    crate::cache::begin_tx_cache_bypass(store_name);
-    TX_STORE_ID.with(|f| f.set(Some(tx_store_id)));
-    TX_CACHE.with(|c| c.set(Some(crate::cache::get_cache_for_store(store_name))));
-    let _tx_ctx_guard = TxContextGuard;
-    // --- End per-transaction context setup ---
+    let _context = CallContext::enter(store_name);
 
     let rows = Rows {
         qs: &qs,
@@ -1315,9 +1353,12 @@ fn write_plan(
         mut changes,
         forget_pairs,
         forget_datoms,
+        facts,
         mut tempids,
         entities: _,
     } = plan;
+    let writing = Writing::begin(facts)?;
+    CALLS.with(|c| c.set(c.get() + 1));
     // An explicit :db/txInstant on the transaction is its time.
     let is_instant = |c: &Change| c.e == TX_PENDING && c.a == bootstrap_entids::DB_TX_INSTANT;
     let explicit = changes.iter().find(|c| is_instant(c)).map(|c| c.v.clone());
@@ -1330,10 +1371,13 @@ fn write_plan(
     // For a subscription token's "tx" (#379): transaction-local, so a later
     // transaction never sees it; keyed by schema, since every store's tx
     // sequence uses the same band.
-    Spi::run_with_args(
-        "SELECT pg_catalog.set_config('mentat.current_tx', $1, true)",
-        &[format!("{schema}:{tx}").into()],
-    )?;
+    let name_tx = || {
+        Spi::run_with_args(
+            "SELECT pg_catalog.set_config('mentat.current_tx', $1, true)",
+            &[format!("{schema}:{tx}").into()],
+        )
+    };
+    name_tx()?;
     if let Some(ident) = &schema_change.tx_ident {
         install_ident(ident, tx, rows)?;
         store_cache().invalidate();
@@ -1387,6 +1431,7 @@ fn write_plan(
         rows.delete_current(&current(false))?;
         rows.add_current(&current(true), tx)
     };
+    let calls = CALLS.with(Cell::get);
     explain_too_large(&changes, || by_index(write))?;
 
     let fulltext: Vec<String> = changes
@@ -1407,6 +1452,11 @@ fn write_plan(
         )?;
     }
 
+    // The transaction's facts are written: a trigger's call may read and change them.
+    drop(writing);
+    if CALLS.with(Cell::get) != calls {
+        name_tx()?;
+    }
     // One zero-row statement through the store's `datoms` view, now that every
     // datom is written: it fires the view's statement triggers (subscriptions,
     // on-write materialized views) once, on the transaction's own data.
@@ -2226,24 +2276,10 @@ fn format_typed_value(v: &TypedValue) -> String {
     }
 }
 
-/// Get store_id for the current transaction's schema.
-///
-/// **Fast path**: returns the `TX_STORE_ID` thread-local set by
-/// `execute_transaction_inner` at transaction start. This eliminates the
-/// `SELECT store_id FROM mentat.stores WHERE ...` round-trip that would
-/// otherwise fire ~4,032 times per typical transaction.
-///
-/// **Slow path** (first call, or any call outside a transaction): derives the
-/// store name from the schema string and queries `mentat.stores`.
+/// The store_id of the store in the (quoted) schema `schema`.
 pub(crate) fn get_store_id_from_schema(
     schema: &str,
 ) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
-    // Fast path: use the cached store_id for this transaction.
-    if let Some(id) = TX_STORE_ID.with(|f| f.get()) {
-        return Ok(id);
-    }
-
-    // Slow path: extract store name and look up in the metadata table.
     let schema = schema.trim_matches('"');
     let store_name = if schema == "mentat" {
         "default"

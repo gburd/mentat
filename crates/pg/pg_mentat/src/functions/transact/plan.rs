@@ -7,7 +7,7 @@
 use super::rows::{by_index, Datom, Pair, Rows};
 use super::{
     bootstrap_entids, format_typed_value, store_cache, tag_to_value_type_name,
-    typed_value_key_bytes, value_type_to_tag, BoxErr, PendingCas, PendingDatom, TypedValue,
+    typed_value_key_bytes, value_type_to_tag, BoxErr, Fact, PendingCas, PendingDatom, TypedValue,
 };
 use crate::cache::AttributeInfo;
 use crate::error::{self, entity_name, MentatError, TX_PENDING};
@@ -59,6 +59,8 @@ pub(super) struct Plan {
     pub(super) forget_pairs: Vec<(Pair, String)>,
     /// Datoms of :db/noHistory cardinality-many attributes whose log rows go.
     pub(super) forget_datoms: Vec<(i64, i64, TypedValue)>,
+    /// What it decides about (see `Writing`).
+    pub(super) facts: HashSet<Fact>,
     /// Tempid -> entid, after upserts.
     pub(super) tempids: BTreeMap<String, i64>,
     pub(super) entities: Entities,
@@ -258,6 +260,15 @@ pub(super) fn plan(
 
         let mut plan = changes(writes, &cas, &named, holders, entities, &mut attrs, rows)?;
         check_schema_retractions(&plan.changes)?;
+        for c in &plan.changes {
+            let info = attrs.get(c.a)?;
+            let value = (info.cardinality == "many").then(|| c.v.clone());
+            plan.facts.insert((rows.store_id, Some(c.e), c.a, value));
+            if c.added && info.unique_constraint.is_some() {
+                plan.facts
+                    .insert((rows.store_id, None, c.a, Some(c.v.clone())));
+            }
+        }
         for (name, &e) in req.tempids {
             let e = plan.entities.resolve(e);
             plan.tempids.insert(name.clone(), e);
@@ -550,6 +561,7 @@ fn changes(
         changes: Vec::with_capacity(writes.len()),
         forget_pairs: Vec::new(),
         forget_datoms: Vec::new(),
+        facts: HashSet::new(),
         tempids: BTreeMap::new(),
         entities,
     };

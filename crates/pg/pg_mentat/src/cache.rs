@@ -25,17 +25,9 @@ fn select_one_i64(sql: &str) -> Option<i64> {
 }
 
 thread_local! {
-    /// When `true`, `SchemaCache::ensure_fresh` skips the remote
-    /// `cache_generation` round-trip for the duration of one
-    /// `execute_transaction_inner` call.
-    ///
-    /// Rationale: within a single PostgreSQL transaction the schema cannot
-    /// change from under us (MVCC snapshot). The only cross-backend change
-    /// we need to detect is one that happened *before* this transaction
-    /// started, and we detect that with the single upfront check performed
-    /// by `begin_tx_cache_bypass`. Suppressing the repeated DB query saves
-    /// ~17,870 round-trips per typical `mentat.t()` call.
-    static TX_GEN_BYPASS: Cell<bool> = const { Cell::new(false) };
+    /// The cache whose lookups skip the check for schema changes of other
+    /// sessions, which is a query each. See `set_unchecked`.
+    static UNCHECKED: Cell<*const SchemaCache> = const { Cell::new(std::ptr::null()) };
 
     /// Bumped by every change to a schema, table or role (syscache
     /// callbacks): a cached access check older than this is redone.
@@ -143,22 +135,11 @@ pub(crate) fn plan_cache_scope() -> (u32, u32) {
     (user, ROLE_GEN.with(Cell::get))
 }
 
-/// Perform **one** generation check for `store_name`, reload the cache if
-/// stale, then arm the per-transaction bypass so subsequent `ensure_fresh`
-/// calls within this transaction skip the DB round-trip.
-///
-/// Must be paired with `end_tx_cache_bypass()`. Use `TxContextGuard` in
-/// `transact.rs` to ensure the pairing via RAII.
-pub fn begin_tx_cache_bypass(store_name: &str) {
-    get_cache_for_store(store_name).refresh_if_stale();
-    TX_GEN_BYPASS.with(|f| f.set(true));
-}
-
-/// Clear the per-transaction generation bypass.
-///
-/// Called automatically by `TxContextGuard::drop` in `transact.rs`.
-pub fn end_tx_cache_bypass() {
-    TX_GEN_BYPASS.with(|f| f.set(false));
+/// Trust `cache` without asking whether another session changed the schema, until
+/// the next call of this: a transaction checks once, and holds locks on what it
+/// uses. Null for none. Returns the one trusted before.
+pub fn set_unchecked(cache: *const SchemaCache) -> *const SchemaCache {
+    UNCHECKED.with(|c| c.replace(cache))
 }
 
 /// Attribute metadata cache entry
@@ -399,11 +380,7 @@ impl SchemaCache {
             self.warm();
             return;
         }
-        // Inside a transaction the generation was already validated once by
-        // `begin_tx_cache_bypass`. Skip the round-trip for every subsequent
-        // cache access within the same transaction (~17,870 saved per typical
-        // `mentat.t()` call).
-        if TX_GEN_BYPASS.with(|f| f.get()) {
+        if std::ptr::eq(UNCHECKED.with(Cell::get), self) {
             return;
         }
         // Check remote generation (cheap: 1-row table, always in shared_buffers).

@@ -106,6 +106,9 @@ transaction stays open after it, every other writer of the store waits.
 A serialization failure (SQLSTATE 40001) or a deadlock (40P01) is PostgreSQL's
 own error: retry the whole transaction. `edn_t` doesn't retry by itself.
 
+A trigger on a store's tables can call `t()` or `edn_t` itself, on any store. It
+can't change a fact that the transaction that fired it is writing.
+
 The transaction gets its id (`basis-t`) once it holds its locks. See
 [Transaction IDs](time-travel.md#transaction-ids) for the order that gives.
 
