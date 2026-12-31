@@ -19,7 +19,7 @@ use sql_traits::conn::{Dialect, SqlConn, SqlError, SqlRow, SqlValue};
 /// A rusqlite error as the seam's engine-neutral error.
 pub fn sql_error(e: rusqlite::Error) -> SqlError {
     let sqlite_code = match &e {
-        rusqlite::Error::SqliteFailure(f, _) => Some(f.extended_code),
+        rusqlite::Error::SqliteFailure(f, _) => Some(f.extended_code.get()),
         _ => None,
     };
     SqlError {
@@ -55,15 +55,16 @@ pub fn to_rusqlite(v: SqlValue) -> rusqlite::types::Value {
 pub struct Param<'a>(pub &'a SqlValue);
 
 impl rusqlite::types::ToSql for Param<'_> {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        use rusqlite::types::{ToSqlOutput, ValueRef};
-        Ok(ToSqlOutput::Borrowed(match self.0 {
+    fn to_sql(&self, to: rusqlite::types::Assign<'_>) -> rusqlite::Result<()> {
+        use rusqlite::types::ValueRef;
+        let value = match self.0 {
             SqlValue::Null => ValueRef::Null,
             SqlValue::Integer(i) => ValueRef::Integer(*i),
             SqlValue::Real(r) => ValueRef::Real(*r),
             SqlValue::Text(s) => ValueRef::Text(s.as_bytes()),
             SqlValue::Blob(b) => ValueRef::Blob(b),
-        }))
+        };
+        value.to_sql(to)
     }
 }
 

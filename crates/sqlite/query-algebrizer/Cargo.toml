@@ -28,7 +28,7 @@ path = "../query-algebrizer-traits"
 version = "=1.22.0"
 
 [dev-dependencies]
-itertools = "~0.15"
+itertools = "~0.16"
 
 [lints]
 workspace = true

@@ -15,10 +15,10 @@ sqlcipher = ["rusqlite/sqlcipher"]
 
 [dependencies]
 thiserror = "~2.0"
-uuid = "~1.29"
+uuid = "~1.30"
 
 [dependencies.rusqlite]
-version = "~0.43"
+version = "~0.44"
 features = ["limits", "bundled"]
 
 [dependencies.serde_json]

@@ -19,7 +19,7 @@ use std::path::Path;
 use rusqlite;
 use rusqlite::limits::Limit;
 use rusqlite::params_from_iter;
-use rusqlite::types::{ToSql, ToSqlOutput};
+use rusqlite::types::ToSql;
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::bootstrap;
@@ -840,7 +840,7 @@ pub trait TypedSQLValue {
     /// Engine-neutral decode: the one (tag, storage class) table both the
     /// SQLite and the DuckDB backends use.
     fn from_sql(value: SqlValue, value_type_tag: i32) -> Result<TypedValue>;
-    fn to_sql_value_pair(&self) -> (ToSqlOutput<'_>, i32);
+    fn to_sql_value_pair(&self) -> (rusqlite::types::Value, i32);
     /// Engine-neutral encode, the inverse of `from_sql`.
     fn to_sql(&self) -> (SqlValue, i32);
     fn from_edn_value(value: &Value) -> Option<TypedValue>;
@@ -908,19 +908,9 @@ impl TypedSQLValue for TypedValue {
     }
 
     /// Return the corresponding SQLite `value` and `value_type_tag` pair.
-    fn to_sql_value_pair(&self) -> (ToSqlOutput<'_>, i32) {
-        match self {
-            TypedValue::Ref(x) => ((*x).into(), 0),
-            TypedValue::Boolean(x) => ((if *x { 1 } else { 0 }).into(), 1),
-            TypedValue::Instant(x) => (x.to_micros().into(), 4),
-            // SQLite distinguishes integral from decimal types, allowing long and double to share a tag.
-            TypedValue::Long(x) => ((*x).into(), 5),
-            TypedValue::Double(x) => (x.into_inner().into(), 5),
-            TypedValue::String(ref x) => (x.as_str().into(), 10),
-            TypedValue::Uuid(ref u) => (u.as_bytes().to_vec().into(), 11),
-            TypedValue::Keyword(ref x) => (x.to_string().into(), 13),
-            TypedValue::Bytes(b) => (b.to_vec().into(), 15),
-        }
+    fn to_sql_value_pair(&self) -> (rusqlite::types::Value, i32) {
+        let (value, value_type_tag) = self.to_sql();
+        (mentat_sql::to_rusqlite(value), value_type_tag)
     }
 
     fn to_sql(&self) -> (SqlValue, i32) {
@@ -1695,11 +1685,11 @@ fn fulltext_query(text: &str) -> Option<String> {
 }
 
 /// (e0, a0, v0, value_type_tag0, added0, flags0)
-type SearchRow<'a> = (Entid, Entid, ToSqlOutput<'a>, i32, bool, u8);
+type SearchRow = (Entid, Entid, rusqlite::types::Value, i32, bool, u8);
 
-fn insert_searches<'a>(
+fn insert_searches(
     conn: &rusqlite::Connection,
-    rows: impl Iterator<Item = Result<SearchRow<'a>>>,
+    rows: impl Iterator<Item = Result<SearchRow>>,
     search_type: SearchType,
     context: DbErrorKind,
 ) -> Result<()> {
@@ -1754,7 +1744,8 @@ impl MentatStoring for rusqlite::Connection {
         let docids = fulltext_docids(self, avs.iter().filter_map(|av| fulltext_value(av)))?;
 
         // Search for (search_id, a, v, value_type_tag), where the search_id is the index in `avs`.
-        let mut searches: Vec<(i64, Entid, ToSqlOutput<'a>, i32)> = Vec::with_capacity(avs.len());
+        let mut searches: Vec<(i64, Entid, rusqlite::types::Value, i32)> =
+            Vec::with_capacity(avs.len());
         for (i, &av) in avs.iter().enumerate() {
             let (mut value, value_type_tag) = av.1.to_sql_value_pair();
             if let Some(text) = fulltext_value(av) {

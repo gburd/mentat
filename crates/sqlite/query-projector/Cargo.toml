@@ -10,14 +10,14 @@ repository = "https://codeberg.org/gregburd/mentat"
 sqlcipher = ["rusqlite/sqlcipher"]
 
 [dependencies]
-indexmap = "~2.14"
+indexmap = "~2.15"
 
 [dependencies.mentat_sql]
 path = "../sql"
 version = "=1.22.0"
 
 [dependencies.rusqlite]
-version = "~0.43"
+version = "~0.44"
 features = ["limits", "bundled"]
 
 [dependencies.core_traits]

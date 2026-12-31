@@ -41,7 +41,7 @@ bytes = { version = "1.8.0", features = ["serde"] }
 serde_json = "1"
 
 [dependencies.rusqlite]
-version = "~0.43"
+version = "~0.44"
 features = ["limits", "bundled"]
 
 [dependencies.mentat]

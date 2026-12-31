@@ -73,17 +73,17 @@ authors = [
 
 [workspace.dependencies]
 # § 1.13 — one version per shared third-party dep (higher of each pair).
-itertools = "0.15"
+itertools = "0.16"
 ordered-float = "5.3"
-uuid = "1.29"
+uuid = "1.30"
 chrono = "0.4.45"
 peg = "0.8.6"
 pretty = "0.12.5"
-indexmap = "2.14"
+indexmap = "2.15"
 bytes = "1.12"
 serde = "1.0.229"
 thiserror = "2.0"
-rusqlite = "0.43"
+rusqlite = "0.44"
 mino-rs = { path = "crates/mino" }
 
 [workspace.lints.clippy]

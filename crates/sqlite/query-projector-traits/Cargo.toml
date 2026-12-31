@@ -22,7 +22,7 @@ path = "../sql-traits"
 version = "=1.22.0"
 
 [dependencies.rusqlite]
-version = "~0.43"
+version = "~0.44"
 features = ["limits", "bundled"]
 
 [dependencies.edn]
