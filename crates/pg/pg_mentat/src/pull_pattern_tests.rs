@@ -260,5 +260,12 @@ mod tests {
         );
         assert_eq!(rows.expect("rows"), Some(3));
         let _ = d;
+        let query = "[:find (pull ?e [:l/name :as \"n\"]) :where [?e :l/boss _]]";
+        let err =
+            crate::functions::query::mentat_query(query, pgrx::JsonB(json!({}))).expect_err(query);
+        assert!(
+            err.to_string().starts_with(":db.error/invalid-pull"),
+            "{err}"
+        );
     }
 }

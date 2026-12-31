@@ -118,6 +118,11 @@ fn aggregate_args(a: &Aggregate) -> Result<(Option<i64>, &str), Error> {
     match a.args.as_slice() {
         [FnArg::Variable(v)] => Ok((None, v.as_str())),
         [FnArg::EntidOrInteger(n), FnArg::Variable(v)] if *n > 0 => Ok((Some(*n), v.as_str())),
+        // What the parser can't read as a pull pattern comes here.
+        _ if a.func.0 .0 == "pull" => Err(":db.error/invalid-pull This pull pattern is not \
+             supported in :find. It can have attributes, *, reverse attributes, {:ref [...]} and \
+             :attr :as :name. For others, find the ids and give them to mentat_pull_many."
+            .into()),
         _ => Err(format!(
             ":db.error/aggregate-args {} takes one variable, and min, max and sample a count \
              before it: ({} ?x) or (min 5 ?x).",

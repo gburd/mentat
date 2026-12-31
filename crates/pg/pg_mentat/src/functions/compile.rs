@@ -492,7 +492,8 @@ impl<'q> Compiler<'q> {
         let mut patterns = Vec::new();
         let mut calls = Vec::new();
         let mut functions = Vec::new();
-        let mut filters = Vec::new();
+        let mut annotations = Vec::new();
+        let mut predicates = Vec::new();
         let mut nots = Vec::new();
         for clause in clauses {
             match clause {
@@ -502,7 +503,8 @@ impl<'q> Compiler<'q> {
                     self.ground(&mut b, f, &mut rows)?;
                 }
                 WhereClause::WhereFn(f) => functions.push(f),
-                WhereClause::Pred(_) | WhereClause::TypeAnnotation(_) => filters.push(clause),
+                WhereClause::TypeAnnotation(t) => annotations.push(t),
+                WhereClause::Pred(p) => predicates.push(p),
                 WhereClause::NotJoin(n) => nots.push(n),
                 WhereClause::OrJoin(_) => {
                     return Err(":db.error/internal an or clause was not expanded".into())
@@ -530,15 +532,12 @@ impl<'q> Compiler<'q> {
             self.rows(&mut b, r, clauses)?;
         }
         self.functions(&mut b, functions)?;
-        for f in filters {
-            match f {
-                WhereClause::TypeAnnotation(t) => self.type_annotation(&mut b, t)?,
-                WhereClause::Pred(p) => {
-                    let cond = self.predicate(&b, p)?;
-                    b.conds.push(cond);
-                }
-                _ => {}
-            }
+        for t in annotations {
+            self.type_annotation(&mut b, t)?;
+        }
+        for p in predicates {
+            let cond = self.predicate(&b, p)?;
+            b.conds.push(cond);
         }
         for n in nots {
             self.not(&mut b, n)?;
@@ -691,8 +690,8 @@ impl<'q> Compiler<'q> {
             (_, Some(lit)) => {
                 self.equal_lit(b, value, &lit)?;
             }
-            (PatternValuePlace::Variable(v), _) => self.unify(b, v.as_str(), value)?,
-            _ => {}
+            (PatternValuePlace::Variable(v), None) => self.unify(b, v.as_str(), value)?,
+            (_, None) => {}
         }
         match &p.added {
             PatternNonValuePlace::Variable(v) => {

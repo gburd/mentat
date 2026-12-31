@@ -250,6 +250,7 @@ mod tests {
             Ok(json!([":k/x", ":k/y", "bob", "dee"]))
         );
         assert_eq!(any("[(!= ?v 7)]"), Ok(json!([10, 30])));
+        assert_eq!(any("[(type ?v :db.type/long)]"), Ok(json!([10, 30, 7])));
         // A keyword compares with a string by its text, which has no colon.
         assert_eq!(any("[(= ?v \"k/x\")]"), Ok(json!([":k/x"])));
         assert_eq!(any("[(= ?v \":k/x\")]"), Ok(json!([])));
