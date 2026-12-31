@@ -470,6 +470,12 @@ merged with it. A ref to an entity that isn't in the export is written as its
 ident, or as its entity id if it has none. Such an id means nothing in another
 store, so export both ends of a ref together.
 
+This also holds when the export goes back into the store that it came from.
+Entities with an ident or a `:db.unique/identity` value are updated; for every
+other entity the import makes a new one, with the same facts. A store can't tell
+that the text came from itself, and an id from another store could be any entity
+here. To put a database back as it was, use `pg_dump` and `pg_restore`.
+
 ### mentat.import_edn
 
 Import entities from EDN transaction format.
