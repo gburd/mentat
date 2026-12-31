@@ -64,14 +64,20 @@ impl Cost {
             // They take up to five times as much while they run.
             memory = memory.saturating_add(whole.parts.saturating_mul(1 << 16));
         }
-        // Rewriting takes time in proportion to the square of the repeats, and
-        // makes `A\KB` a plain pattern.
-        let keeps_out = |expr: &Expr| matches!(expr, Expr::KeepOut);
+        // Rewriting takes time in proportion to the square of the repeats, makes
+        // `A\KB` a plain pattern, and copies the groups of `X+Y?X+`.
+        let group = |expr: &Expr| matches!(expr, Expr::Group(_));
+        let not_for = |expr: &Expr| match expr {
+            Expr::KeepOut => true,
+            Expr::Concat(exprs) => three_repeats(exprs)
+                .any(|exprs| exprs.iter().any(|expr| expr.has_descendant_or_self(group))),
+            _ => false,
+        };
         Cost {
             plain: whole.plain.then_some(plain),
             hoisted: hoisted.is_some(),
             memory: memory.saturating_add(200 * source.len() as u64),
-            optimize: source.len() <= 4096 && !expr.has_descendant_or_self(keeps_out),
+            optimize: source.len() <= 4096 && !expr.has_descendant_or_self(not_for),
             instructions: if calls { 1000 } else { 10_000 },
             parts: whole.parts,
             whole,
