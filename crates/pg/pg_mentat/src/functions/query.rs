@@ -555,6 +555,7 @@ struct PreparedQuery {
     params: Vec<DatumWithOid<'static>>,
     complexity: QueryComplexity,
     geqo_threshold: Option<usize>,
+    reads: limits::Reads,
     columns: Vec<Column>,
     style: Style,
     temporal: TemporalOption,
@@ -587,6 +588,7 @@ fn prepare_query(
     let found = find::find(&mut compiler, &parsed, &alternatives, window)?;
     let geqo_threshold = compiler.geqo_threshold()?;
     compiler.record_statistics();
+    let reads = compiler.reads();
     let complexity = QueryComplexity {
         join_count: patterns(&parsed).count(),
         has_aggregates: has_aggregates(&parsed.find_spec),
@@ -612,6 +614,7 @@ fn prepare_query(
         params,
         complexity,
         geqo_threshold,
+        reads,
         columns: found.columns,
         style: if options.tagged {
             Style::Tagged
@@ -634,7 +637,11 @@ fn patterns(parsed: &ParsedQuery) -> impl Iterator<Item = &edn::query::Pattern> 
 
 impl PreparedQuery {
     fn settings(&self) -> limits::Settings {
-        limits::Settings::apply(self.complexity.is_complex(), self.geqo_threshold)
+        limits::Settings::apply(
+            self.complexity.is_complex(),
+            self.geqo_threshold,
+            &self.reads,
+        )
     }
 
     fn read_row(&self, row: &pgrx::spi::SpiHeapTupleData<'_>) -> Result<Vec<Cell>, Error> {

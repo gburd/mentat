@@ -188,6 +188,90 @@ impl Drop for Timer {
 // Settings
 // ---------------------------------------------------------------------------
 
+/// The tables a query reads and what its joins can start from.
+pub(crate) struct Reads {
+    pub(crate) schema: String,
+    pub(crate) tables: Vec<String>,
+    /// With a limit on tx.
+    pub(crate) as_of: bool,
+    /// It joins patterns without a constant or given value in any of them.
+    pub(crate) unanchored: bool,
+}
+
+/// Without statistics, PostgreSQL expects this share of a table's rows for a
+/// condition `column = value`, and that share for one like `tx <= value`.
+const EQUAL: f64 = 0.005;
+const BELOW: f64 = 1.0 / 3.0;
+
+/// Reading whole tables of up to this many rows takes tens of milliseconds.
+const SMALL_TABLE: f64 = 200_000.0;
+
+impl Reads {
+    /// Whether PostgreSQL would join these tables by guesswork.
+    ///
+    /// Until the first ANALYZE after an import it expects one row for a whole
+    /// attribute of a table that is not large. All join orders then cost the
+    /// same, and nested loops over whole attributes, which take minutes, look as
+    /// good as an index lookup for each row. In larger tables it finds the
+    /// lookups, if there is a constant to start from.
+    fn estimates_are_blind(&self) -> bool {
+        let Some(sizes) = self.sizes_without_statistics() else {
+            return false;
+        };
+        let smallest = sizes.iter().copied().fold(f64::INFINITY, f64::min);
+        let largest = sizes.iter().copied().fold(0.0, f64::max);
+        let share = EQUAL * EQUAL * if self.as_of { BELOW } else { 1.0 };
+        let one_row = smallest * share < 1.5;
+        self.unanchored || (one_row && largest < SMALL_TABLE)
+    }
+
+    /// The rows PostgreSQL expects in each table, leaving out empty ones, or
+    /// None if one of them has statistics of its attributes.
+    fn sizes_without_statistics(&self) -> Option<Vec<f64>> {
+        let schema = CString::new(self.schema.as_str()).ok()?;
+        let mut sizes = Vec::new();
+        // SAFETY: C strings outlive the calls. The tables are those the query
+        // is about to lock in the same mode. The syscache notices an ANALYZE by
+        // itself.
+        unsafe {
+            let schema = pg_sys::LookupExplicitNamespace(schema.as_ptr(), true);
+            for table in &self.tables {
+                let name = CString::new(table.as_str()).ok()?;
+                let id = pg_sys::get_relname_relid(name.as_ptr(), schema);
+                if id == pg_sys::InvalidOid {
+                    return None;
+                }
+                let attribute = pg_sys::get_attnum(id, c"a".as_ptr());
+                let analyzed = pg_sys::SearchSysCacheExists(
+                    pg_sys::SysCacheIdentifier::STATRELATTINH as _,
+                    id.into(),
+                    pg_sys::Datum::from(attribute),
+                    pg_sys::Datum::from(false),
+                    pg_sys::Datum::from(0),
+                );
+                if analyzed {
+                    return None;
+                }
+                let table = pg_sys::table_open(id, pg_sys::AccessShareLock as _);
+                let main = pg_sys::ForkNumber::MAIN_FORKNUM;
+                if pg_sys::RelationGetNumberOfBlocksInFork(table, main) > 0 {
+                    let (mut pages, mut rows, mut visible) = (0, 0.0, 0.0);
+                    pg_sys::estimate_rel_size(
+                        table,
+                        std::ptr::null_mut(),
+                        &mut pages,
+                        &mut rows,
+                        &mut visible,
+                    );
+                    sizes.push(rows);
+                }
+                pg_sys::table_close(table, pg_sys::NoLock as _);
+            }
+        }
+        (!sizes.is_empty()).then_some(sizes)
+    }
+}
+
 /// PostgreSQL settings for planning and running a query's SQL, as a function's
 /// SET clause makes them: until this is dropped.
 pub(crate) struct Settings {
@@ -210,7 +294,7 @@ impl Settings {
     /// work_mem helps.  `geqo_threshold`: see [`Joins::threshold`].
     ///
     /// [`Joins::threshold`]: crate::functions::scope::Joins::threshold
-    pub(crate) fn apply(complex: bool, geqo_threshold: Option<usize>) -> Settings {
+    pub(crate) fn apply(complex: bool, geqo_threshold: Option<usize>, reads: &Reads) -> Settings {
         // SAFETY: opens a level that drop() or the transaction's abort closes.
         let nest_level = unsafe { pg_sys::NewGUCNestLevel() };
         let settings = Settings { nest_level };
@@ -222,6 +306,9 @@ impl Settings {
             let threshold = threshold.min(usize::try_from(own).unwrap_or(threshold));
             set("geqo_threshold", &threshold.to_string());
             set("geqo_effort", "1");
+        }
+        if reads.estimates_are_blind() {
+            set("enable_nestloop", "off");
         }
         if crate::planner::optimizer_hints_enabled() {
             // Prefer the covering indexes (EAVT, AEVT, AVET, VAET).

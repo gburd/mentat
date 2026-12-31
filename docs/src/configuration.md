@@ -50,6 +50,10 @@ The limit needs one of the 10 timers that PostgreSQL has for all extensions of a
 
 Queries and pulls run without PostgreSQL's JIT compilation (`jit = off` until the query ends, whatever the session has).  A timeout or a cancel can't stop JIT while it compiles, which takes minutes for a very large query, and it does not make these queries faster.  A view or materialized view of a Datalog query runs it through `mentat_query_view`, also in a refresh, so the same settings and the same time limit apply to the Datalog query in it.  The SQL statement around it, for example your join of two such views, runs with the session's own settings.
 
+#### After a large import
+
+PostgreSQL plans joins by the statistics of the tables, which `ANALYZE` collects.  Until autovacuum has analyzed the tables, usually some minutes after an import, or while autovacuum is off, joins can be many times slower.  Run `ANALYZE` when an import has finished.  Until then pg_mentat leaves nested loops out of the plans of queries whose joins PostgreSQL could only guess at (`enable_nestloop = off` for that query), so that they end: a lookup can take some milliseconds more.
+
 Before 1.23.0 this setting did not stop a running query.  Instead, it replaced the caller's `statement_timeout` for the rest of the transaction.
 
 ```sql

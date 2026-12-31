@@ -8,6 +8,7 @@
 //! before that.
 
 use crate::cache::{AttributeInfo, SchemaCache};
+use crate::functions::limits::Reads;
 use crate::functions::query::TemporalOption;
 use crate::functions::scope::{shown, Joins};
 use crate::functions::term::{ColTy, Term, FALSE, TAG};
@@ -141,6 +142,8 @@ pub(crate) struct Body {
     /// Value variables read from a log table: attribute and table, for
     /// auto-index evidence.
     log_vars: HashMap<String, (i64, &'static str)>,
+    /// A pattern has a constant or a given value, from which a join can start.
+    anchored: bool,
     /// The error of a function that does not take the type of its argument.
     /// This body has no rows then; whether that is an error depends on the
     /// alternatives beside it ([`all_mistyped`]).
@@ -267,6 +270,10 @@ pub(crate) struct Compiler<'q> {
     range_uses: Vec<(i64, &'static str)>,
     typed_scans: usize,
     union_scans: usize,
+    /// The tables of datoms the statement reads, without the schema.
+    tables_read: std::cell::RefCell<BTreeSet<String>>,
+    /// Some alternative joins patterns none of which is anchored.
+    unanchored: bool,
 }
 
 impl<'q> Compiler<'q> {
@@ -310,6 +317,8 @@ impl<'q> Compiler<'q> {
             range_uses: Vec::new(),
             typed_scans: 0,
             union_scans: 0,
+            tables_read: std::cell::RefCell::default(),
+            unanchored: false,
         }
     }
 
@@ -334,6 +343,7 @@ impl<'q> Compiler<'q> {
         let mut out = Vec::new();
         for clauses in self.alternatives(clauses, &start.lits)? {
             let body = self.body(&clauses, &start, &inputs.rows)?;
+            self.unanchored |= body.from.len() > 1 && !body.anchored;
             out.push((clauses, body));
         }
         match all_mistyped(out.iter().map(|(_, body)| body)) {
@@ -374,6 +384,22 @@ impl<'q> Compiler<'q> {
 
     pub(crate) fn cache(&self) -> &'static SchemaCache {
         self.cache
+    }
+
+    /// What the finished query reads, for [`Settings::apply`].
+    ///
+    /// [`Settings::apply`]: crate::functions::limits::Settings::apply
+    pub(crate) fn reads(&self) -> Reads {
+        Reads {
+            schema: self
+                .prefix
+                .trim_end_matches('.')
+                .trim_matches('"')
+                .to_string(),
+            tables: self.tables_read.borrow().iter().cloned().collect(),
+            as_of: self.as_of.is_some(),
+            unanchored: self.unanchored,
+        }
     }
 
     /// Count what the finished query reads.
@@ -545,7 +571,13 @@ impl<'q> Compiler<'q> {
             None => String::new(),
         };
         let since = bound(&self.since, ">", "g.tx");
-        if self.as_of.is_none() && !history {
+        let current = self.as_of.is_none() && !history;
+        self.tables_read.borrow_mut().insert(if current {
+            format!("current_{table}")
+        } else {
+            format!("datoms_{table}_new")
+        });
+        if current {
             return format!(
                 "SELECT g.e, g.a, {value}, g.tx, true AS added FROM {prefix}current_{table} AS g \
                  WHERE g.store_id = {sid}{since}{a}"
@@ -775,6 +807,7 @@ impl<'q> Compiler<'q> {
             Some(v) => {
                 let v = Term::One(self.params.scalar(v), ty);
                 b.conds.push(place.same(&v));
+                b.anchored = true;
             }
             None => b.conds.push(FALSE.to_string()),
         }
@@ -895,6 +928,7 @@ impl<'q> Compiler<'q> {
             .enumerate()
             .filter_map(|(i, v)| v.as_ref().map(|v| (i, v)))
             .collect();
+        b.anchored = true;
         let mut columns = Vec::new();
         for (i, var) in &named {
             // A bound variable's column has its type, and a value that has no

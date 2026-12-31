@@ -262,6 +262,51 @@ mod tests {
         assert_eq!(text("SHOW jit"), "on");
     }
 
+    /// On tables without statistics, as after an import, PostgreSQL expects one
+    /// row of each attribute and would join them in nested loops, which takes
+    /// time by the product of their sizes.
+    #[pg_test]
+    fn joins_without_statistics_are_not_nested_loops() {
+        setup();
+        let attrs: String = (0..8)
+            .map(|i| {
+                format!(
+                    "{{:db/ident :nl/a{i} :db/valueType :db.type/long \
+                     :db/cardinality :db.cardinality/one}} "
+                )
+            })
+            .collect();
+        let entity = |n: i64| {
+            let values: String = (0..8).map(|i| format!(":nl/a{i} {n} ")).collect();
+            format!("{{{values}}} ")
+        };
+        let entities: String = (0..1500).map(entity).collect();
+        for tx in [attrs, entities] {
+            crate::functions::transact::mentat_transact(&format!("[{tx}]")).expect("tx");
+        }
+        let star: String = (0..8).map(|i| format!("[?e :nl/a{i} ?v{i}] ")).collect();
+        let query = format!("[:find (sum ?v7) . :where {star}]");
+        let plan = |query: &str| {
+            text(&format!(
+                "SELECT mentat_explain('{query}', '{{}}')->>'explain_plan'"
+            ))
+        };
+        assert!(!plan(&query).contains("Nested Loop"), "{}", plan(&query));
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 5000").expect("guc");
+        assert_eq!(
+            text(&format!("SELECT edn_q('{query}', '{{}}')->>'result'")),
+            "1124250"
+        );
+        // With statistics PostgreSQL chooses, and one entity is a lookup.
+        Spi::run("ANALYZE mentat.current_long").expect("analyze");
+        let one = format!("[:find ?v7 . :where [?e :nl/a0 700] {star}]");
+        assert!(plan(&one).contains("Nested Loop"), "{}", plan(&one));
+        assert_eq!(
+            text(&format!("SELECT edn_q('{one}', '{{}}')->>'result'")),
+            "700"
+        );
+    }
+
     /// mentat.temp_file_limit = '-1' is no limit, as the error's hint says.
     #[pg_test]
     fn temp_file_limit_can_be_turned_off() {
