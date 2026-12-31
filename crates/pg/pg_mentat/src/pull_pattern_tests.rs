@@ -182,11 +182,30 @@ mod tests {
         assert_eq!(up.expect("rule").0["result"], json!(3));
     }
 
+    /// Recursion follows every path, and 20 steps with two ways on each are a
+    /// million. That is an error, before it takes all memory.
+    #[pg_test]
+    fn a_pull_has_a_largest_size() {
+        setup();
+        let step = |i: usize, a: &str| {
+            format!("[:db/add \"s{i}{a}\" :l/friend \"s{0}a\"] [:db/add \"s{i}{a}\" :l/friend \"s{0}b\"] \
+                     [:db/add \"s{i}{a}\" :l/age {i}]", i + 1)
+        };
+        let steps: String = (0..20).map(|i| step(i, "a") + &step(i, "b")).collect();
+        let edn = format!("[{steps} [:db/add \"s20a\" :l/age 20] [:db/add \"s20b\" :l/age 20]]");
+        let r = crate::functions::transact::mentat_transact(&edn).expect("graph");
+        let r: Value = serde_json::from_str(&r).expect("report");
+        let first = r["tempids"]["s0a"].as_i64().expect("s0a");
+        let r = crate::functions::pull::mentat_pull("[{:l/friend ...}]", first);
+        let err = r.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains(":db.error/pull-too-large"), "{err}");
+    }
+
     /// One attribute under several names, a name that is a keyword, and the
     /// (limit ..) and (default ..) forms.
     #[pg_test]
     fn attribute_options() {
-        let [a, _, c, _, _] = setup();
+        let [a, _, c, d, _] = setup();
         assert_eq!(
             pull(
                 "[(:l/name :as \"n\") (:l/name :as :name) :l/name (limit :l/num 1)
@@ -207,6 +226,15 @@ mod tests {
             )[0][":l/num"],
             json!([1])
         );
+        // Each reverse attribute has its own limit.
+        let edn = format!("[[:db/add {c} :l/friend {a}] [:db/add {d} :l/friend {a}]]");
+        crate::functions::transact::mentat_transact(&edn).expect("friends");
+        let friends = |pattern: &str| {
+            let found = &pull(pattern, &[a], false)[0][":l/_friend"];
+            found.as_array().map_or(0, Vec::len)
+        };
+        assert_eq!(friends("[(:l/_friend :limit 1) (:l/_boss :limit 3)]"), 1);
+        assert_eq!(friends("[(:l/_friend :limit 3) (:l/_boss :limit 1)]"), 3);
         assert_eq!(
             pull("[:l/name :as :n]", &[c], true),
             [json!({":db/id": c, ":n": "cid"})]
