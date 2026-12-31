@@ -13,13 +13,13 @@ use crate::functions::term::{ColTy, Term, FALSE, TAG};
 use crate::functions::value::{Error, Lit, Scalar, Ty};
 use crate::types::instant::sql_micros_from_instant;
 use edn::query::{
-    Binding, FnArg, NonIntegerConstant, NotJoin, Pattern, PatternNonValuePlace, PatternValuePlace,
-    Predicate, Rule, RuleClause, RuleInvocation, SrcVar, TypeAnnotation, UnifyVars, Variable,
-    VariableOrPlaceholder, WhereClause, WhereFn,
+    Binding, FnArg, NonIntegerConstant, NotJoin, ParsedQuery, Pattern, PatternNonValuePlace,
+    PatternValuePlace, Predicate, Rule, RuleClause, RuleInvocation, SrcVar, TypeAnnotation,
+    UnifyVars, Variable, VariableOrPlaceholder, WhereClause, WhereFn,
 };
 use pgrx::datum::{DatumWithOid, TimestampWithTimeZone};
 use serde_json::Value as Json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Microseconds from 1970 to PostgreSQL's epoch, 2000-01-01.
 pub(crate) const PG_EPOCH: i64 = 946_684_800_000_000;
@@ -192,6 +192,8 @@ pub(crate) struct Compiler<'q> {
     since: Option<String>,
     cache: &'static SchemaCache,
     rules: &'q [Rule],
+    /// The database sources that the query's `:in` declares.
+    sources: BTreeSet<SrcVar>,
     tables: HashMap<String, RuleTable>,
     /// Rules being compiled, outermost first.
     stack: Vec<String>,
@@ -230,6 +232,7 @@ impl<'q> Compiler<'q> {
             since,
             cache: crate::cache::get_cache_for_store(store_name),
             rules,
+            sources: BTreeSet::new(),
             tables: HashMap::new(),
             stack: Vec::new(),
             self_call: None,
@@ -248,9 +251,11 @@ impl<'q> Compiler<'q> {
     /// rule does not see the query's inputs.
     pub(crate) fn query(
         &mut self,
-        clauses: &[WhereClause],
+        parsed: &ParsedQuery,
         inputs: Inputs,
     ) -> Result<Vec<(Vec<WhereClause>, Body)>, Error> {
+        let clauses = &parsed.where_clauses;
+        self.sources.clone_from(&parsed.in_sources);
         for call in rule_calls(clauses) {
             self.rule(call)?;
         }
@@ -504,6 +509,15 @@ impl<'q> Compiler<'q> {
         let mut predicates = Vec::new();
         let mut nots = Vec::new();
         for clause in clauses {
+            if let WhereClause::Pred(Predicate { args, .. })
+            | WhereClause::WhereFn(WhereFn { args, .. }) = clause
+            {
+                for arg in args {
+                    if let FnArg::SrcVar(source) = arg {
+                        self.source(source)?;
+                    }
+                }
+            }
             match clause {
                 WhereClause::Pattern(p) => patterns.push(p),
                 WhereClause::RuleExpr(r) => calls.push(r),
@@ -551,6 +565,33 @@ impl<'q> Compiler<'q> {
             self.not(&mut b, n)?;
         }
         Ok(b)
+    }
+
+    /// Check that `source` is the query's database.  It can have a name of its
+    /// own, `:in $people`, if it is the only one.
+    fn source(&self, source: &SrcVar) -> Result<(), Error> {
+        let SrcVar::NamedSrc(name) = source else {
+            return Ok(());
+        };
+        let declared: Vec<String> = self
+            .sources
+            .iter()
+            .map(|s| match s {
+                SrcVar::DefaultSrc => "$".to_string(),
+                SrcVar::NamedSrc(name) => format!("${name}"),
+            })
+            .collect();
+        let problem = match declared.as_slice() {
+            [_] if self.sources.contains(source) => return Ok(()),
+            [_, _, ..] => format!(":in declares {}", declared.join(" and ")),
+            _ => format!(":in does not declare ${name}"),
+        };
+        Err(format!(
+            ":db.error/unsupported-source A query reads one database, and {problem}. Leave the \
+             source out, or declare only that one. To combine two stores, query each and join \
+             the results in SQL."
+        )
+        .into())
     }
 
     /// Functions wait for their arguments, which other functions may bind.
@@ -615,12 +656,8 @@ impl<'q> Compiler<'q> {
     }
 
     fn pattern(&mut self, b: &mut Body, p: &Pattern) -> Result<(), Error> {
-        if let Some(SrcVar::NamedSrc(name)) = &p.source {
-            return Err(format!(
-                ":db.error/unsupported-source A query has one database, $; the pattern reads \
-                 ${name}."
-            )
-            .into());
+        if let Some(source) = &p.source {
+            self.source(source)?;
         }
         // The attribute, if it is known now: a constant or a given value.
         let given = match &p.attribute {

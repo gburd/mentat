@@ -582,7 +582,7 @@ fn prepare_query(
         &options.temporal,
         &parsed.rules,
     );
-    let alternatives = compiler.query(&parsed.where_clauses, inputs)?;
+    let alternatives = compiler.query(&parsed, inputs)?;
     let found = find::find(&mut compiler, &parsed, &alternatives, window)?;
     compiler.record_statistics();
     let complexity = QueryComplexity {

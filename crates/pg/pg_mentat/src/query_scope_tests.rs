@@ -320,6 +320,40 @@ mod tests {
         }
     }
 
+    /// The one database a query reads can have a name, as in Datomic.
+    #[pg_test]
+    fn named_sources() {
+        setup();
+        for (sources, clauses) in [
+            ("$", "[$ ?e :q/age 5]"),
+            ("$db", "[$db ?e :q/age 5]"),
+            ("$db", "[?e :q/age 5]"),
+            (
+                "$db",
+                "[?e :q/kw :k/x] [(get-else $db ?e :q/age 0) ?a] [(= ?a 5)]",
+            ),
+        ] {
+            let query = format!(
+                "[:find ?n . :in {sources} :rules [[(r ?e) {clauses}]]
+                  :where [?e :q/name ?n] {clauses} (r ?e)]"
+            );
+            assert_eq!(answer(&query), Ok(json!("ann")), "{query}");
+        }
+        for (sources, clause, want) in [
+            ("$ $b", "[$b ?e :q/age 5]", ":in declares $ and $b"),
+            ("$a $b", "[$b ?e :q/age 5]", ":in declares $a and $b"),
+            ("$ $b", "[(missing? $b ?e :q/age)]", ":in declares $ and $b"),
+            ("$", "[$b ?e :q/age 5]", ":in does not declare $b"),
+        ] {
+            let query = format!("[:find ?n :in {sources} :where [$ ?e :q/name ?n] {clause}]");
+            let err = answer(&query).expect_err(&query);
+            assert!(
+                err.contains(":db.error/unsupported-source") && err.contains(want),
+                "{query}: {err}"
+            );
+        }
+    }
+
     /// :limit, :offset, :order and aggregates take effect on every query.
     #[pg_test]
     fn order_limit_and_aggregates() {

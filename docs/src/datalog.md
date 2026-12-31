@@ -390,7 +390,7 @@ booleans, instants, uuids).
 
 ## Input Bindings
 
-The `:in` clause declares external parameters.  `"inputs"` has one value for each binding form, in order.  `$`, the database, can be written but takes no value: a query with `:in $ ?min-age` has one input.
+The `:in` clause declares external parameters.  `"inputs"` has one value for each binding form, in order.  `$`, the database, can be written but takes no value: a query with `:in $ ?min-age` has one input.  It can have another name, `:in $people` with `[$people ?e :person/name ?n]`.  A query reads one database, so patterns that name a source are an error if `:in` declares two.
 
 ### Passing each type
 
