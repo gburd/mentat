@@ -97,6 +97,12 @@ unique value, in either order, or by retracting the old holder:
 [[:db/retractEntity S] {:db/id C :person/handle "jdoe"}]
 ```
 
+The new holder must be an explicit entid. A tempid that names the value
+upserts into the old holder, so the transaction would assert and retract one
+datom, or give the holder two values: it fails with a cardinality conflict.
+(Before 1.23.0 the embedded engine and DuckDB accepted it and dropped the
+assertion, so the value was left on no entity.)
+
 Two explicit entities asserting one new unique value in one transaction is
 a conflict too; two tempids asserting one `:db.unique/identity` value are
 one entity.

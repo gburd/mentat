@@ -59,21 +59,15 @@ pub(crate) struct Generation {
     /// - [:db/add e b OTHERID].
     allocations: Vec<TermWithTempIds>,
 
-    /// Entities that upserted and no longer reference tempids.  These assertions are guaranteed to
-    /// be in the store.
-    upserted: Vec<TermWithoutTempIds>,
-
-    /// Entities that resolved due to other upserts and no longer reference tempids.  These
-    /// assertions may or may not be in the store.
+    /// Entities that upserted, or resolved due to other upserts, and no longer reference tempids.
+    /// These assertions may or may not be in the store: a tempid that upserts through one identity
+    /// attribute can assert another, and the transaction can retract the value it upserted on.
     resolved: Vec<TermWithoutTempIds>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialOrd, PartialEq)]
 pub(crate) struct FinalPopulations {
-    /// Upserts that upserted.
-    pub upserted: Vec<TermWithoutTempIds>,
-
-    /// Allocations that resolved due to other upserts.
+    /// Upserts that upserted, and allocations that resolved due to other upserts.
     pub resolved: Vec<TermWithoutTempIds>,
 
     /// Allocations that required new entid allocations.
@@ -138,7 +132,8 @@ impl Generation {
     }
 
     /// Evolve this generation one step further by rewriting the existing :db/add entities using the
-    /// given temporary IDs.
+    /// given temporary IDs: every tempid resolved so far, not only those of this step, since an
+    /// `UpsertEV` can turn into an `UpsertE` of a tempid that resolved earlier.
     ///
     /// TODO: Considering doing this in place; the function already consumes `self`.
     pub(crate) fn evolve_one_step(self, temp_id_map: &TempIdMap) -> Generation {
@@ -151,7 +146,7 @@ impl Generation {
 
         for UpsertE(t, a, v) in self.upserts_e {
             match temp_id_map.get(&*t) {
-                Some(&n) => next.upserted.push(Term::AddOrRetract(OpType::Add, n, a, v)),
+                Some(&n) => next.resolved.push(Term::AddOrRetract(OpType::Add, n, a, v)),
                 None => {
                     next.allocations
                         .push(Term::AddOrRetract(OpType::Add, Right(t), a, Left(v)))
@@ -374,7 +369,6 @@ impl Generation {
         assert!(self.upserts_ev.is_empty());
 
         let mut populations = FinalPopulations {
-            upserted: self.upserted,
             resolved: self.resolved,
             ..Default::default()
         };

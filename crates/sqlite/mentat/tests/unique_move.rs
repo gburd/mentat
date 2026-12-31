@@ -97,3 +97,103 @@ fn move_a_unique_value_in_one_transaction() {
         }
     }
 }
+
+/// A tempid that names an identity value the same transaction takes away from its holder.  The
+/// tempid upserts to the holder (as pg_mentat and Datomic resolve it, on the database before the
+/// transaction), so the transaction asserts and retracts one datom, or gives the holder two
+/// values: an error, never a name that silently belongs to nobody.
+#[test]
+fn a_tempid_cannot_take_a_value_released_in_the_same_transaction() {
+    let mut s = Store::open("").expect("opened");
+    s.transact(
+        "[{:db/ident :mv/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/ref :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+          {:db/ident :mv/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+    )
+    .unwrap();
+    let e = s
+        .transact(r#"[{:db/id "e" :mv/id "ann" :mv/n 1}]"#)
+        .unwrap()
+        .tempids["e"];
+    for (tx, kind) in [
+        (
+            r#"[[:db/retract EID :mv/id "ann"] {:mv/id "ann" :mv/n 9}]"#,
+            "AddRetractConflict",
+        ),
+        (
+            r#"[[:db/retract EID :mv/id "ann"] [:db/add "x" :mv/id "ann"]]"#,
+            "AddRetractConflict",
+        ),
+        (
+            r#"[[:db/retract [:mv/id "ann"] :mv/id "ann"] {:db/id "x" :mv/id "ann"}]"#,
+            "AddRetractConflict",
+        ),
+        (
+            r#"[[:db/retractEntity EID] {:db/id "x" :mv/id "ann" :mv/n 9}]"#,
+            "AddRetractConflict",
+        ),
+        (
+            r#"[[:db/retractEntity [:mv/id "ann"]] {:mv/id "ann"}]"#,
+            "AddRetractConflict",
+        ),
+        (
+            r#"[[:db/cas EID :mv/id "ann" "bob"] {:mv/id "ann" :mv/n 9}]"#,
+            "AddRetractConflict",
+        ),
+        (
+            r#"[[:db/add EID :mv/id "bob"] {:mv/id "ann" :mv/n 9}]"#,
+            "CardinalityOneAddConflict",
+        ),
+        (
+            r#"[{:db/id [:mv/id "ann"] :mv/id "bob"} {:db/id "x" :mv/id "ann"}]"#,
+            "CardinalityOneAddConflict",
+        ),
+        (
+            r#"[[:db/add EID :mv/id "bob"] {:mv/id "new" :mv/ref {:mv/id "ann"}}]"#,
+            "CardinalityOneAddConflict",
+        ),
+    ] {
+        let tx = tx.replace("EID", &e.to_string());
+        let err = s.transact(&tx).expect_err(&tx).to_string();
+        assert!(err.contains(kind), "{tx}: {err}");
+        assert_eq!(holders(&s, ":mv/id", "ann"), vec![e], "{tx}");
+    }
+}
+
+/// Upserting through one identity attribute can assert another.
+#[test]
+fn an_upserting_entity_keeps_its_other_identity_values() {
+    let mut s = Store::open("").expect("opened");
+    s.transact(
+        "[{:db/ident :mv/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/mail :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/key :db/valueType :db.type/ref :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}]",
+    )
+    .unwrap();
+    let r = s
+        .transact(r#"[{:db/id "a" :mv/id "ann"} {:db/id "b" :mv/id "bob"}]"#)
+        .unwrap();
+    let (a, b) = (r.tempids["a"], r.tempids["b"]);
+    s.transact(r#"[{:mv/id "ann" :mv/mail "a@x"}]"#).unwrap();
+    assert_eq!(holders(&s, ":mv/mail", "a@x"), vec![a]);
+    // And a second time, now through the new value, renaming the entity.
+    s.transact(r#"[{:mv/id "ann2" :mv/mail "a@x"}]"#).unwrap();
+    assert_eq!(holders(&s, ":mv/id", "ann2"), vec![a]);
+    assert!(holders(&s, ":mv/id", "ann").is_empty());
+
+    // Two upserts, one an identity ref to the other: this panicked.
+    let r = s
+        .transact(r#"[{:db/id "x" :mv/id "ann2" :mv/key "y"} {:db/id "y" :mv/id "bob"}]"#)
+        .unwrap();
+    assert_eq!((r.tempids["x"], r.tempids["y"]), (a, b));
+    // The ref alone now finds the entity.
+    let r = s
+        .transact(r#"[{:db/id "x" :mv/key "y" :mv/mail "a2@x"} {:db/id "y" :mv/id "bob"}]"#)
+        .unwrap();
+    assert_eq!(r.tempids["x"], a);
+    assert_eq!(holders(&s, ":mv/mail", "a2@x"), vec![a]);
+}

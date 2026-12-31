@@ -1212,7 +1212,8 @@ where
         // Now we can collect upsert populations.
         let (mut generation, inert_terms) = Generation::from(terms, self.schema)?;
 
-        // And evolve them forward.
+        // And evolve them forward, with every tempid that has upserted so far.
+        let mut upserted = TempIdMap::default();
         while generation.can_evolve() {
             debug!("generation {:?}", generation);
 
@@ -1224,14 +1225,13 @@ where
 
             debug!("resolved avs for tempids {:?}", temp_id_map);
 
-            generation = generation.evolve_one_step(&temp_id_map);
-
             // Errors.  BTree* since we want deterministic results.
             let mut conflicting_upserts: BTreeMap<TempId, BTreeSet<KnownEntid>> =
                 BTreeMap::default();
 
             // Report each tempid that resolves via upsert.
             for (tempid, entid) in temp_id_map {
+                upserted.insert(tempid.clone(), entid);
                 // Since `UpsertEV` instances always transition to `UpsertE` instances, it might be
                 // that a tempid resolves in two generations, and those resolutions might conflict.
                 if let Some(previous) = tempids.insert((*tempid).clone(), entid) {
@@ -1253,6 +1253,8 @@ where
             }
 
             debug!("tempids {:?}", tempids);
+
+            generation = generation.evolve_one_step(&upserted);
         }
 
         generation.allocate_unresolved_upserts()?;
