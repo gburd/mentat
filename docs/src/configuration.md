@@ -33,7 +33,9 @@ COMMIT;
 | Range | 0 - 2147483647 |
 | Context | userset |
 
-Maximum execution time for a single Datalog query in milliseconds: `edn_q`, `edn_q_rows`, `mentat_query_view` and the functions built on them.  Each query has its own time, also when one SQL statement or PL/pgSQL function runs several.  Set to 0 to disable (not recommended in production).
+Maximum time for a single Datalog query or pull in milliseconds: `edn_q`, `edn_q_rows`, `mentat_query_view`, `mentat_explain`, `edn_pull`, `mentat_pull_many`, and the functions and views built on them.  The time counts from reading the query to building its result, so compiling and planning are part of it.  Each query has its own time, also when one SQL statement or PL/pgSQL function runs several; a query that runs inside another, in a row security policy for example, shares the outer one's.  Set to 0 to disable (not recommended in production).
+
+Refreshing a materialized view of a Datalog query runs that query, so the limit applies there too.  For a long refresh, turn it off in that transaction: `SET LOCAL mentat.query_timeout_ms = 0`.
 
 A query that runs out of time fails with SQLSTATE `57014` (`query_canceled`) and an error that names this setting:
 
@@ -43,6 +45,8 @@ HINT:   SET LOCAL mentat.query_timeout_ms = 300000 (0 = no limit) allows this tr
 ```
 
 It works beside PostgreSQL's `statement_timeout` and never changes it: whichever is shorter ends the query.  PL/pgSQL's `WHEN OTHERS` does not catch this error; name `query_canceled` to handle it.
+
+The limit needs one of the 10 timers that PostgreSQL has for all extensions of a session.  If the others have taken all of them, PostgreSQL ends the session at its first query with `FATAL: cannot add more timeout reasons`.  With `mentat.query_timeout_ms = 0` no timer is used.
 
 Before 1.23.0 this setting did not stop a running query.  Instead, it replaced the caller's `statement_timeout` for the rest of the transaction.
 

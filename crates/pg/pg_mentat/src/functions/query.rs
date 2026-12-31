@@ -630,6 +630,10 @@ fn patterns(parsed: &ParsedQuery) -> impl Iterator<Item = &edn::query::Pattern> 
 }
 
 impl PreparedQuery {
+    fn settings(&self) -> limits::Settings {
+        limits::Settings::apply(self.complexity.is_complex())
+    }
+
     fn read_row(&self, row: &pgrx::spi::SpiHeapTupleData<'_>) -> Result<Vec<Cell>, Error> {
         self.columns
             .iter()
@@ -748,14 +752,18 @@ pub(crate) fn mentat_query_internal(
     inputs: JsonB,
     schema_prefix: &str,
 ) -> Result<JsonB, Error> {
-    let mut timer = crate::monitoring::QueryTimer::start(query);
-    let pq = prepare_query(query, &inputs.0, schema_prefix)?;
-    // Record the generated SQL for monitoring (slow query logging)
-    timer.set_sql(&pq.sql);
-    let results = limits::run(pq.complexity.is_complex(), || pq.render(fetch_all(&pq)?))?;
-    let response = format_find_response(&pq.parsed.find_spec, &pq.find_vars, results);
-    let _elapsed_ms = timer.finish();
-    Ok(JsonB(response))
+    limits::run(|| {
+        let mut timer = crate::monitoring::QueryTimer::start(query);
+        let pq = prepare_query(query, &inputs.0, schema_prefix)?;
+        // Record the generated SQL for monitoring (slow query logging)
+        timer.set_sql(&pq.sql);
+        let settings = pq.settings();
+        let results = pq.render(fetch_all(&pq)?)?;
+        drop(settings);
+        let response = format_find_response(&pq.parsed.find_spec, &pq.find_vars, results);
+        let _elapsed_ms = timer.finish();
+        Ok(JsonB(response))
+    })
 }
 
 /// Run the query and read its rows, up to mentat.max_result_rows.
@@ -826,12 +834,8 @@ fn mentat_query_rows(
         &mut *ri
     };
 
-    let mut timer = crate::monitoring::QueryTimer::start(query);
-    let pq = prepare_query(query, &inputs.0, "mentat.")?;
-    timer.set_sql(&pq.sql);
-
     // The tuplestore and its descriptor live for the query. Sized by the
-    // caller's work_mem (read before the optimizer hints may raise it).
+    // caller's work_mem (read before the query's settings may raise it).
     // SAFETY: econtext and expectedDesc are valid for a materialize-mode call.
     let (store, desc) = unsafe {
         let random = rsinfo.allowedModes & SFRM_Materialize_Random as i32 != 0;
@@ -843,7 +847,11 @@ fn mentat_query_rows(
         })
     };
 
-    limits::run(pq.complexity.is_complex(), || {
+    limits::run(|| {
+        let mut timer = crate::monitoring::QueryTimer::start(query);
+        let pq = prepare_query(query, &inputs.0, "mentat.")?;
+        timer.set_sql(&pq.sql);
+        let _settings = pq.settings();
         Spi::connect(|client| {
             let mut cursor = client
                 .try_open_cursor(pq.sql.as_str(), &pq.params)
@@ -892,14 +900,15 @@ fn mentat_query_rows(
                     pg_sys::SPI_freetuptable(tuptable);
                 }
             }
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        })
+            Ok::<_, Error>(())
+        })?;
+        let _elapsed_ms = timer.finish();
+        Ok(())
     })?;
 
     rsinfo.returnMode = SFRM_Materialize;
     rsinfo.setResult = store;
     rsinfo.setDesc = desc;
-    let _elapsed_ms = timer.finish();
     Ok(())
 }
 
@@ -1081,13 +1090,18 @@ fn datalog_plan(pq: &PreparedQuery, schema_prefix: &str) -> DatalogPlan {
     plan
 }
 
-/// Internal implementation of EXPLAIN for a Datalog query, parameterized by schema prefix.
+/// EXPLAIN for a Datalog query, planned as edn_q plans it.
 fn mentat_explain_internal(
     query: &str,
     inputs: JsonB,
     schema_prefix: &str,
 ) -> Result<JsonB, Error> {
-    let pq = prepare_query(query, &inputs.0, schema_prefix)?;
+    limits::run(|| explain(query, &inputs.0, schema_prefix))
+}
+
+fn explain(query: &str, inputs: &serde_json::Value, schema_prefix: &str) -> Result<JsonB, Error> {
+    let pq = prepare_query(query, inputs, schema_prefix)?;
+    let _settings = pq.settings();
     let format = match crate::planner::hooks::explain_format()
         .to_uppercase()
         .as_str()
@@ -1312,17 +1326,18 @@ fn mentat_query_view_internal(
     inputs: JsonB,
     schema_prefix: &str,
 ) -> Result<Vec<QueryViewRow>, Error> {
-    let pq = prepare_query(query, &inputs.0, schema_prefix)?;
-    if pq.columns.len() > 8 {
-        return Err(Box::new(MentatError::InvalidQuery {
-            message: format!(
-                "query_view supports up to 8 columns, but this query has {}",
-                pq.columns.len()
-            ),
-            suggestion: Some("Use edn_q() for queries with more than 8 columns".to_string()),
-        }));
-    }
-    let rows = limits::run(pq.complexity.is_complex(), || {
+    let rows = limits::run(|| {
+        let pq = prepare_query(query, &inputs.0, schema_prefix)?;
+        if pq.columns.len() > 8 {
+            return Err(Box::new(MentatError::InvalidQuery {
+                message: format!(
+                    "query_view supports up to 8 columns, but this query has {}",
+                    pq.columns.len()
+                ),
+                suggestion: Some("Use edn_q() for queries with more than 8 columns".to_string()),
+            }));
+        }
+        let _settings = pq.settings();
         pq.render_text(fetch_all(&pq)?)
     })?;
     Ok((1i64..)

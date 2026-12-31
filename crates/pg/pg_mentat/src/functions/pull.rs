@@ -7,6 +7,7 @@
 
 use crate::error::MentatError;
 use crate::functions::compile::Compiler;
+use crate::functions::limits;
 use crate::functions::query::{
     resolve_schema_prefix, resolve_store_id, select_cached, TemporalOption,
 };
@@ -190,9 +191,11 @@ pub fn pull_with_options(
     entity_id: i64,
     options: JsonB,
 ) -> Result<JsonB, PullError> {
-    let (temporal, style) = parse_options(&options.0)?;
-    let mut maps = pull_entities(store, pattern, &[entity_id], &temporal, style)?;
-    Ok(JsonB(maps.pop().unwrap_or(Json::Null)))
+    limits::run(|| {
+        let (temporal, style) = parse_options(&options.0)?;
+        let mut maps = pull_entities(store, pattern, &[entity_id], &temporal, style)?;
+        Ok(JsonB(maps.pop().unwrap_or(Json::Null)))
+    })
 }
 
 /// Pull entity data using a pull pattern from a named store.
@@ -234,9 +237,11 @@ pub fn mentat_pull_many(pattern: &str, entity_ids: Vec<i64>) -> Result<JsonB, Pu
 /// ```
 #[pg_extern]
 pub fn pull_many(store: &str, pattern: &str, entity_ids: Vec<i64>) -> Result<JsonB, PullError> {
-    let now = TemporalOption::default();
-    let maps = pull_entities(store, pattern, &entity_ids, &now, Style::Pull)?;
-    Ok(JsonB(Json::Array(maps)))
+    limits::run(|| {
+        let now = TemporalOption::default();
+        let maps = pull_entities(store, pattern, &entity_ids, &now, Style::Pull)?;
+        Ok(JsonB(Json::Array(maps)))
+    })
 }
 
 /// Pull `pattern` on each of `ids`, on the given basis; also edn_q's

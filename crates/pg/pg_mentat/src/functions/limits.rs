@@ -13,13 +13,12 @@ use pgrx::PgSqlErrorCode;
 use std::ffi::{c_int, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Run `f`, which executes a query's SQL, under the limits.  `complex`: the
-/// query has joins, aggregates or rules that a larger work_mem helps.
-pub(crate) fn run<R>(complex: bool, f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+/// Run `f`, all of a query or pull from its text to its result, within
+/// mentat.query_timeout_ms, and describe the errors of the limits.
+pub(crate) fn run<R>(f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
     let mut f = Some(f);
     // Caught errors are only described better and raised again.
     PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
-        let _settings = Settings::apply(complex);
         let timer = Timer::start();
         let result = (f.take().expect("runs once"))();
         timer.stop();
@@ -187,14 +186,16 @@ impl Drop for Timer {
 // Settings
 // ---------------------------------------------------------------------------
 
-/// PostgreSQL settings for the length of a query, as a function's SET clause
-/// makes them.
-struct Settings {
+/// PostgreSQL settings for planning and running a query's SQL, as a function's
+/// SET clause makes them: until this is dropped.
+pub(crate) struct Settings {
     nest_level: c_int,
 }
 
 impl Settings {
-    fn apply(complex: bool) -> Settings {
+    /// `complex`: the query has joins, aggregates or rules that a larger
+    /// work_mem helps.
+    pub(crate) fn apply(complex: bool) -> Settings {
         // SAFETY: opens a level that drop() or the transaction's abort closes.
         let nest_level = unsafe { pg_sys::NewGUCNestLevel() };
         let settings = Settings { nest_level };
