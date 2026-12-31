@@ -421,9 +421,20 @@ impl<'a, 'c> InProgress<'a, 'c> {
         Ok(())
     }
 
-    pub fn rollback_savepoint(&self, name: &str) -> Result<()> {
+    /// Undo what was transacted since `savepoint(name)`, which stays open.  Attributes cached since
+    /// then stay cached.  If this fails, roll back or drop the whole `InProgress`.
+    pub fn rollback_savepoint(&mut self, name: &str) -> Result<()> {
         self.transaction
             .execute(&format!("ROLLBACK TO {}", name), rusqlite::params![])?;
+        // What this `InProgress` holds in memory follows the store.
+        let db = mentat_db::db::read_db(&self.transaction)?;
+        self.partition_map = db.partition_map;
+        if *self.schema != db.schema {
+            self.schema = Arc::new(db.schema);
+        }
+        self.cache.rolled_back(&self.schema, &self.transaction);
+        let last_tx = self.last_tx_id();
+        self.tx_observer_watcher.txes.retain(|&tx, _| tx <= last_tx);
         Ok(())
     }
 

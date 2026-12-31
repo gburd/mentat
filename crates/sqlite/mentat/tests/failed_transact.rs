@@ -112,6 +112,49 @@ fn commit_fails_once_sqlite_has_rolled_back() {
     s.transact(&format!("[[:db/add {a} :f/v 4]]")).unwrap();
 }
 
+/// Rolling back to a savepoint also undoes what the `InProgress` holds in memory.  It kept an
+/// attribute that the store no longer had, so later transactions could write to it.
+#[test]
+fn rollback_to_a_savepoint_leaves_nothing_behind() {
+    let (mut s, a) = setup();
+    s.cache(&kw!(:f/v), CacheDirection::Both).unwrap();
+    let f_v = s.current_schema().unwrap().get_entid(&kw!(:f/v)).unwrap().0;
+    let (send, heard) = mpsc::channel();
+    let send = Mutex::new(send);
+    s.register_observer(
+        "watch".to_string(),
+        Arc::new(TxObserver::new([f_v].into(), move |_, batch| {
+            let txs: Vec<i64> = batch.into_iter().map(|(tx, _)| *tx).collect();
+            send.lock().unwrap().send(txs).unwrap();
+        })),
+    );
+    let mut ip = s.begin_transaction().unwrap();
+    let kept = ip.transact(format!("[[:db/add {a} :f/v 2]]")).unwrap();
+    ip.savepoint("sp").unwrap();
+    let undone = ip
+        .transact(format!(
+            r#"[[:db/add {a} :f/v 3] {{:db/id "new" :f/id "new"}}
+                {{:db/ident :f/new :db/valueType :db.type/long :db/cardinality :db.cardinality/one}}]"#
+        ))
+        .unwrap();
+    ip.rollback_savepoint("sp").unwrap();
+    let value = format!("[:find ?v . :where [{a} :f/v ?v]]");
+    assert!(q(&ip, &value).contains("Long(2)"));
+    assert_eq!(ip.last_tx_id(), kept.tx_id);
+    let to_new = format!("[[:db/add {a} :f/new 5]]");
+    assert!(ip.transact(to_new.as_str()).is_err());
+    let again = ip.transact(r#"[{:db/id "b" :f/id "b"}]"#).unwrap();
+    assert_eq!(again.tx_id, undone.tx_id);
+    assert_eq!(again.tempids["b"], undone.tempids["new"]);
+    ip.release_savepoint("sp").unwrap();
+    ip.commit().unwrap();
+
+    assert!(q(&s, &value).contains("Long(2)"));
+    assert!(s.transact(&to_new).is_err());
+    let wait = std::time::Duration::from_secs(5);
+    assert_eq!(heard.recv_timeout(wait).unwrap(), vec![kept.tx_id]);
+}
+
 #[test]
 fn speculation_stays_out_of_the_cache_and_observers() {
     let (mut s, a) = setup();

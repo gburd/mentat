@@ -1667,7 +1667,7 @@ pub struct InProgressSQLiteAttributeCache {
     pub overlay: AttributeCaches,
     unregistered_forward: BTreeSet<Entid>,
     unregistered_reverse: BTreeSet<Entid>,
-    /// Attributes read anew (see `schema_changed`): `commit_to` drops the old values.
+    /// Attributes read anew (see `reread()`): `commit_to` drops the old values.
     reread: BTreeSet<Entid>,
 }
 
@@ -1686,33 +1686,46 @@ impl InProgressSQLiteAttributeCache {
     /// Follow a schema change.  Values are held by the attribute's cardinality and uniqueness, so
     /// a cached attribute that changed is read again, and one that is gone is dropped.
     pub fn schema_changed(&mut self, old: &Schema, new: &Schema, sqlite: &rusqlite::Connection) {
-        let cached: BTreeSet<Entid> = [&*self.inner, &self.overlay]
+        for a in self.cached_attributes() {
+            if old.attribute_for_entid(a) != new.attribute_for_entid(a) {
+                self.reread(a, new, sqlite);
+            }
+        }
+    }
+
+    /// Follow a rollback of a part of the transaction, which any cached value may be from.
+    pub fn rolled_back(&mut self, schema: &Schema, sqlite: &rusqlite::Connection) {
+        for a in self.cached_attributes() {
+            self.reread(a, schema, sqlite);
+        }
+    }
+
+    fn cached_attributes(&self) -> BTreeSet<Entid> {
+        [&*self.inner, &self.overlay]
             .into_iter()
             .flat_map(|c| [&c.forward_cached_attributes, &c.reverse_cached_attributes])
             .flatten()
             .copied()
-            .collect();
-        for a in cached {
-            let attribute = new.attribute_for_entid(a);
-            if old.attribute_for_entid(a) == attribute {
-                continue;
-            }
-            let forward = self.is_attribute_cached_forward(a);
-            let reverse = self.is_attribute_cached_reverse(a);
+            .collect()
+    }
+
+    fn reread(&mut self, a: Entid, schema: &Schema, sqlite: &rusqlite::Connection) {
+        let forward = self.is_attribute_cached_forward(a);
+        let reverse = self.is_attribute_cached_reverse(a);
+        self.unregister(a);
+        Arc::make_mut(&mut self.inner).unregister_attribute(a);
+        self.reread.insert(a);
+        let exists = schema.attribute_for_entid(a).is_some();
+        let read = match (exists, forward, reverse) {
+            (true, true, true) => self.register(schema, sqlite, a),
+            (true, true, false) => self.register_forward(schema, sqlite, a),
+            (true, false, true) => self.register_reverse(schema, sqlite, a),
+            _ => Ok(()),
+        };
+        // An attribute that isn't cached is read from the store, so this loses only speed.
+        if let Err(e) = read {
+            log::warn!("dropped attribute {a} from the cache: {e}");
             self.unregister(a);
-            Arc::make_mut(&mut self.inner).unregister_attribute(a);
-            self.reread.insert(a);
-            let read = match (attribute.is_some(), forward, reverse) {
-                (true, true, true) => self.register(new, sqlite, a),
-                (true, true, false) => self.register_forward(new, sqlite, a),
-                (true, false, true) => self.register_reverse(new, sqlite, a),
-                _ => Ok(()),
-            };
-            // An attribute that isn't cached is read from the store, so this loses only speed.
-            if let Err(e) = read {
-                log::warn!("dropped attribute {a} from the cache: {e}");
-                self.unregister(a);
-            }
         }
     }
 
