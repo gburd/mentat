@@ -425,6 +425,12 @@ fn create_subscription_trigger(
     )
 }
 
+/// Fire the triggers on the store's `datoms` view (subscriptions, `on_write` views)
+/// after a change that isn't a transaction's.
+pub(crate) fn fire_datoms_triggers(quoted_schema: &str) -> Result<(), pgrx::spi::SpiError> {
+    Spi::run(&format!("DELETE FROM {quoted_schema}.datoms WHERE false"))
+}
+
 /// Generate SQL to drop the trigger and function for a subscription.
 fn drop_trigger_sql(schema: &str, subscription_name: &str) -> String {
     let trigger_name = format!("mentat_sub_trg_{}", subscription_name);

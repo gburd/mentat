@@ -265,6 +265,8 @@ BEGIN
             INTO n USING store;
         total := total + n;
     END LOOP;
+    -- Fires the subscriptions and on_write views.
+    EXECUTE format('DELETE FROM %I.datoms WHERE false', s);
     IF cardinality(kept) > 0 THEN
         RAISE WARNING 'pg_mentat: the log and the current state contradict each other on % facts, which stay as they are: %',
             cardinality(kept),

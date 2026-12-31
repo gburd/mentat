@@ -268,8 +268,9 @@ fn excise_internal(
         crate::cache::invalidate_store_cache(store);
         crate::cache::bump_store_generation(store);
     }
-    // Materialized views (materialize(), or any view over the store) keep
-    // their rows until REFRESH; docs/src/sql-functions.md says so.
+    // Other materialized views than on_write ones keep their rows until REFRESH;
+    // docs/src/sql-functions.md says so.
+    crate::functions::subscriptions::fire_datoms_triggers(&schema_name)?;
 
     // Remove transaction log entries that ONLY contain datoms for excised entities.
     // (We preserve transactions that also contain datoms for non-excised entities.)

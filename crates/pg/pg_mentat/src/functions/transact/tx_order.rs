@@ -19,6 +19,7 @@ use super::rows::{by_index, read_value, run, Datom, Pair, Rows, TYPES};
 use super::{format_typed_value, BoxErr, TypedValue};
 use crate::error::MentatError;
 use crate::functions::store_management::{get_schema_for_store, quote_ident};
+use crate::functions::subscriptions::fire_datoms_triggers;
 use crate::functions::write_locks::{lock_store, StoreUse};
 use pgrx::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -59,6 +60,8 @@ enum Trust {
     Current,
     Log,
 }
+
+const REPAIRED: &str = "repaired";
 
 /// Repair history whose transaction ids are out of order, by moving changes
 /// between the transactions that changed the same fact. A dry run (the default)
@@ -147,7 +150,7 @@ fn repair_tx_order(
                 Ok(_) if dry_run => "would repair".to_string(),
                 Ok(steps) => {
                     by_index(|| rewrite(&h, &steps, &rows))?;
-                    "repaired".to_string()
+                    REPAIRED.to_string()
                 }
                 Err(why) => why,
             };
@@ -159,6 +162,9 @@ fn repair_tx_order(
                 action,
             ));
         }
+    }
+    if !dry_run && out.iter().any(|row| row.3 == REPAIRED) {
+        fire_datoms_triggers(&qs)?;
     }
     Ok(TableIterator::new(out))
 }

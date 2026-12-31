@@ -111,6 +111,15 @@ mod tests {
         }
     }
 
+    fn entity(id: &str) -> String {
+        Spi::get_one_with_args::<i64>(
+            "SELECT e FROM mentat_sf.current_text WHERE v = $1",
+            &[id.into()],
+        )
+        .expect(id)
+        .map_or_else(|| panic!("no {id}"), |e| e.to_string())
+    }
+
     #[pg_test]
     fn a_subscription_hears_of_every_change_of_its_result() {
         crate::ensure_extension_loaded();
@@ -209,11 +218,18 @@ mod tests {
         for (e, v) in [(1, 7), (2, 1), (2, 2), (3, 3)] {
             c.t(&format!("[[:db/add [:s/id \"e{e}\"] :s/m {v}]]"));
         }
-        // Not through t(), but the datoms view.
+        // Not through t(): the datoms view, and excision.
         let n = "(SELECT entid FROM mentat_sf.schema WHERE ident = ':s/n')";
         c.sql(&format!(
             "INSERT INTO mentat_sf.datoms (e, a, value_type_tag, v_long, tx, added) \
              VALUES (2000000, {n}, 2, 1, (SELECT max(tx) FROM mentat_sf.transactions), true)"
+        ));
+        run("UPDATE mentat_sf.partitions SET allow_excision = true");
+        c.t("[[:db/add [:s/id \"e1\"] :s/r [:s/id \"e1\"]] [:db/add [:s/id \"e1\"] :s/n 1]]");
+        c.t("[{:s/id \"x\" :s/n 1 :s/m [2 3] :s/t \"running\" :s/k :k/a :s/c [{:s/n 9}]}]");
+        c.sql(&format!(
+            "SELECT mentat_excise(ARRAY[{}], 'sf')",
+            entity("x")
         ));
 
         for (query, n) in QUERIES.iter().zip(&c.changes) {

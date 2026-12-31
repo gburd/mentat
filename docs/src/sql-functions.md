@@ -390,10 +390,10 @@ entid creates new data on it. It must run under READ COMMITTED and fails with
 Excision deletes the entities' datoms from the log and from the current-state
 projection, their text from the store's fulltext table, their rows in the
 default store's vector and geometry tables, and an excised enum entity's
-`:db/ident`, all in the calling transaction. A materialized view
-(`materialize`, or any `CREATE MATERIALIZED VIEW` over the store) keeps the
-rows it computed until it is refreshed: run `refresh(store, view)` for each
-one after excising. Before 1.19.0 excision left the current-state projection
+`:db/ident`, all in the calling transaction. It refreshes the store's `on_write`
+views (since 1.23.0). Any other materialized view (`materialize`, or any
+`CREATE MATERIALIZED VIEW` over the store) keeps the rows it computed until it
+is refreshed: run `refresh(store, view)` for each one after excising. Before 1.19.0 excision left the current-state projection
 in place, so queries, `pull` and `entity` still returned the excised values.
 
 PostgreSQL itself can still hold copies of excised values for a while. The
@@ -404,9 +404,9 @@ those tables can see them. To clear them at once, run `VACUUM ANALYZE` on the
 store's `datoms_<type>_new`, `current_<type>` and fulltext tables after
 excising. WAL and existing backups keep their copies until they expire.
 
-Excision sends no subscription notification. A `subscribe` listener keeps the
-last payload it received, which can include the excised values, until the
-next transaction on the store sends a new one.
+Every subscription of the store sends a notification after an excision (since
+1.23.0). Before, a `subscribe` listener kept the last payload it had received,
+which can include the excised values, until a later transaction sent a new one.
 
 ---
 
@@ -438,8 +438,10 @@ LISTEN mentat_new_people;
 ```
 
 **Which transactions notify.** One that changed an attribute the query reads, whether
-the result changed or not, and one that changed the schema or a `:db/ident`. Repairs,
-and statements of your own on the store's tables, don't: run `DELETE FROM mentat.datoms WHERE false` after them (the view in
+the result changed or not, and one that changed the schema or a `:db/ident`. So do
+`mentat_excise`, `mentat.rebuild_current_projection`, and a real run of
+`mentat.repair_tx_order`. Other repairs, and statements of your own on the store's
+tables, don't: run `DELETE FROM mentat.datoms WHERE false` after them (the view in
 the store's schema), which notifies every subscription of the store. Since
 1.23.0 a transaction that changed only other attributes sends nothing. It isn't
 known which attributes a query reads if it has a pull, a variable or an entity id
