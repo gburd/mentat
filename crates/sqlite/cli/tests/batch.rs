@@ -263,6 +263,22 @@ fn test_startup_options() {
     assert_eq!(code, Some(1), "{err}");
 }
 
+/// A file name without -d was ignored: the commands ran on an empty database in memory.
+#[test]
+fn test_an_argument_without_an_option_is_an_error() {
+    let d = Db::new();
+    let path = d.path();
+    let query = "[:find ?n :where [_ :person/name ?n]]";
+    for args in [[&path, "-q", query], ["-q", query, &path]] {
+        let (code, out, err) = run(&args);
+        assert_eq!(code, Some(1), "{args:?}: {out}");
+        assert!(
+            err.contains("unexpected argument") && err.contains("-d"),
+            "{err}"
+        );
+    }
+}
+
 // Nothing runs against the in-memory store that a failed open leaves in place.
 #[test]
 fn test_failed_open_stops() {

@@ -133,6 +133,14 @@ pub fn run() -> i32 {
         return 0;
     }
 
+    if let Some(arg) = matches.free.first() {
+        eprintln!(
+            "{}: unexpected argument {arg:?} (-d opens a database)",
+            args[0]
+        );
+        return 1;
+    }
+
     // It's still possible to pass this in even if it's not a documented flag above.
     let key = match cfg!(feature = "sqlcipher") {
         true => matches.opt_str("key"),
