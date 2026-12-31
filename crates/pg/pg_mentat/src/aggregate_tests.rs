@@ -4,6 +4,7 @@
 #[pgrx::pg_schema]
 mod tests {
     use pgrx::prelude::*;
+    use serde_json::json;
 
     fn setup() {
         crate::ensure_extension_loaded();
@@ -437,6 +438,33 @@ mod tests {
         assert!((s.as_f64().expect("f64") - 8.0).abs() < 1e-9, "sum {s}");
         let s = scalar_result("[:find (sum ?w) . :with ?m :where [?m :monster/weight ?w]]");
         assert!((s.as_f64().expect("f64") - 10.5).abs() < 1e-9, "sum {s}");
+    }
+
+    /// min and max can read the end of an index instead of every value; beside
+    /// an aggregate that repeated tuples do change, the tuples are still a set.
+    #[pg_test]
+    fn test_agg_min_max_from_an_index() {
+        setup();
+        setup_monsters();
+        for (find, want) in [
+            ("(min ?h) (max ?h)", json!([[1, 3]])),
+            ("(min ?h) (count ?h)", json!([[1, 2]])),
+            ("(max ?h) (sum ?h)", json!([[3, 4]])),
+        ] {
+            let q = format!("[:find {find} :where [_ :monster/heads ?h]]");
+            assert_eq!(json!(rows(&q)), want, "{q}");
+        }
+        assert_eq!(
+            json!(rows(
+                "[:find ?h (max ?w) :where [?m :monster/heads ?h] [?m :monster/weight ?w]]"
+            )),
+            json!([[1, 2.5], [3, 4.0]])
+        );
+        let none = "[:find (min ?h) :where [_ :monster/heads ?h] [(> ?h 99)]]";
+        assert_eq!(json!(rows(none)), json!([]));
+        // Either would make PostgreSQL read all of them.
+        let sql = sql_of("[:find (min ?h) (max ?h) :where [_ :monster/heads ?h]]");
+        assert!(!sql.contains("DISTINCT") && !sql.contains("COUNT"), "{sql}");
     }
 
     #[pg_test]

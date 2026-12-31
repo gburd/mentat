@@ -133,6 +133,16 @@ fn aggregate_args(a: &Aggregate) -> Result<(Option<i64>, &str), Error> {
     }
 }
 
+/// Whether `a` is SQL's own min or max for a column of type `ty`.
+fn is_extreme(a: &Aggregate, ty: ColTy) -> bool {
+    let sql_has_it = match ty {
+        ColTy::One(t) => !matches!(t, Ty::Uuid | Ty::Bytes),
+        ColTy::Number => true,
+        ColTy::Any => false,
+    };
+    matches!(a.func.0 .0.as_str(), "min" | "max") && sql_has_it
+}
+
 /// The SQL of a query with these alternatives of its `:where`.
 pub(crate) fn find(
     c: &mut Compiler<'_>,
@@ -208,8 +218,21 @@ pub(crate) fn find(
 
     // A single value or tuple is the first row, repeated or not.
     let first_only = spec.is_unit_limited() && !aggregated;
+    // Repeated tuples change neither a group nor its smallest and largest
+    // value, and without a DISTINCT below it a min ends at the first entry of
+    // an index. (A count-distinct over a join that repeats its values often is
+    // faster with one.)
+    let extremes_only = aggregated
+        && spec.columns().all(|e| match e {
+            Element::Aggregate(a) => match aggregate_args(a) {
+                Ok((None, var)) => is_extreme(a, types[tuple.index(var)]),
+                _ => false,
+            },
+            _ => true,
+        });
     let set = match alternatives {
         _ if first_only && window.offset.is_none() => true,
+        _ if extremes_only => true,
         [(clauses, body)] => is_key(c, clauses, body, &tuple.0),
         _ => false,
     };
@@ -300,7 +323,12 @@ pub(crate) fn find(
         } else if nullable {
             // SQL has one row for no input. The aggregate of nothing is nil,
             // so the :find has none; a count of nothing is 0.
-            sql.push_str(" HAVING COUNT(*) > 0");
+            sql.push_str(&if extremes_only {
+                // With a COUNT, PostgreSQL would not read a min from an index.
+                format!(" HAVING {} IS NOT NULL", outputs[0])
+            } else {
+                " HAVING COUNT(*) > 0".to_string()
+            });
         }
     }
 
