@@ -17,6 +17,10 @@ const LARGE_CLASS: u64 = 350;
 /// place and by recursion.
 const MAX_CALLS: usize = 50;
 
+/// The most groups inside each other, and in all, that `fancy-regex` copies for
+/// references to them. See [`Copies`].
+const MAX_COPIES: (usize, usize) = (19, 1024);
+
 pub struct Cost {
     /// The pattern in the syntax of the `regex` crate, if it is plain.
     pub plain: Option<String>,
@@ -34,7 +38,7 @@ pub struct Cost {
 impl Cost {
     /// `calls` is whether the pattern calls some of its groups.
     pub fn new(source: &str, expr: &Expr, calls: bool) -> Cost {
-        let mut groups = Groups::new(expr, calls);
+        let mut groups = Groups::new(expr);
         let mut plain = String::new();
         let mut whole = Piece::of(expr, &mut groups);
         let hoisted = hoist(expr, &mut groups);
@@ -50,14 +54,19 @@ impl Cost {
             expr.to_str(&mut plain, 0);
         }
         // The slowest engine keeps the groups for each state.
-        let states = whole.states.saturating_mul(500 + 32 * whole.groups);
+        let mut memory = whole.states.saturating_mul(500 + 32 * whole.groups);
+        if !whole.plain {
+            let mut copies = Copies::default();
+            copies.count(expr, &groups.called);
+            memory = memory.saturating_add(300 * copies.nodes);
+        }
         // Rewriting takes time in proportion to the square of the repeats, and
         // makes `A\KB` a plain pattern.
         let keeps_out = |expr: &Expr| matches!(expr, Expr::KeepOut);
         Cost {
             plain: whole.plain.then_some(plain),
             hoisted: hoisted.is_some(),
-            memory: states.saturating_add(200 * source.len() as u64),
+            memory: memory.saturating_add(200 * source.len() as u64),
             optimize: source.len() <= 4096 && !expr.has_descendant_or_self(keeps_out),
             instructions: if calls { 1000 } else { 10_000 },
             whole,
@@ -66,6 +75,12 @@ impl Cost {
 
     pub fn groups(&self) -> usize {
         self.whole.groups as usize
+    }
+
+    /// The nanoseconds that `fancy-regex` takes to compare the classes of
+    /// neighbours, each range with each.
+    pub fn comparing(&self) -> u64 {
+        self.whole.compared / 2
     }
 
     /// The most bytes from the start of a match that decide it, lookahead
@@ -162,6 +177,10 @@ struct Piece {
     /// About how many states the `regex` crate has for it. Compiling takes 500
     /// bytes for each, and as much for a node of a pattern that backtracks.
     states: u64,
+    /// The ranges of its classes, and how many pairs of ranges two neighbours in it
+    /// have.
+    ranges: u64,
+    compared: u64,
     /// Whether it can match without taking text.
     empty: bool,
     /// The positions that backtracking saves in it if it goes through all of it
@@ -189,6 +208,8 @@ const EMPTY: Piece = Piece {
     reach: 0,
     groups: 0,
     states: 1,
+    ranges: 0,
+    compared: 0,
     empty: true,
     saves: 0,
     looped: 0,
@@ -240,7 +261,10 @@ impl Piece {
                 let large = count("\\w") + count("\\W") + count("\\p") + count("\\P");
                 let digits = count("\\d") + count("\\D");
                 let states = LARGE_CLASS * large + 30 * digits + inner.len() as u64;
-                Piece::leaf(1, 4, 10 + states)
+                Piece {
+                    ranges: 2 * states + 100 * large,
+                    ..Piece::leaf(1, 4, 10 + states)
+                }
             }
             // The other case of a character can take more bytes.
             Expr::Literal { val, casei } => {
@@ -259,7 +283,7 @@ impl Piece {
                 all.node(2)
             }
             Expr::Group(_) => {
-                let mut all = Piece::all(pieces, true).node(2);
+                let mut all = Piece::all(pieces, true).node(3);
                 all.groups += 1;
                 all
             }
@@ -279,13 +303,15 @@ impl Piece {
             }
             Expr::SubroutineCall(group) => groups.call(*group),
             // A group that hasn't matched, or the wrong place, makes these fail
-            // at once. Comparing in another case takes as long as a few positions.
+            // at once. Comparing in another case takes as long as a few positions. A
+            // group that refers to itself saves two positions more.
             Expr::Backref { .. }
             | Expr::KeepOut
             | Expr::ContinueFromPreviousMatchEnd
             | Expr::BackrefExistsCondition { .. }
             | Expr::BacktrackingControlVerb(_) => Piece {
                 far: 13,
+                saves: 2,
                 fails_unseen: true,
                 ..ANY_LENGTH
             },
@@ -309,7 +335,9 @@ impl Piece {
         // The `regex` crate gets plain neighbours together.
         let mut together = EMPTY;
         let mut all = Piece { plain, ..EMPTY };
+        let mut last = EMPTY;
         for piece in pieces {
+            let compared = last.ranges.saturating_mul(piece.ranges);
             if piece.plain {
                 together.positions = together.positions.saturating_add(piece.positions);
                 together.reach = together.reach.saturating_add(piece.reach);
@@ -320,6 +348,10 @@ impl Piece {
                 reach: all.reach.saturating_add(piece.reach),
                 groups: all.groups + piece.groups,
                 states: all.states.saturating_add(piece.states),
+                ranges: all.ranges.saturating_add(piece.ranges),
+                compared: (all.compared)
+                    .saturating_add(piece.compared)
+                    .saturating_add(compared),
                 empty: all.empty && piece.empty,
                 saves: all.saves.saturating_add(piece.saves),
                 looped: all.looped.max(piece.looped),
@@ -329,6 +361,7 @@ impl Piece {
                 looks: all.looks || piece.looks,
                 fails_unseen: all.fails_unseen || piece.fails_unseen,
             };
+            last = piece;
         }
         // `fancy-regex` can turn `X+Y?X+` into `X+(?:YX+|X)`.
         let positions = together.positions.saturating_mul(2);
@@ -388,7 +421,42 @@ fn needs_backtracking(a: &Assertion) -> bool {
     )
 }
 
-/// The groups of a pattern that calls some of them.
+/// The copy of a pattern in which `fancy-regex` puts the group itself in the place
+/// of each reference to it. It finds out from that where a match can start.
+#[derive(Default)]
+struct Copies {
+    nodes: u64,
+    references: usize,
+    /// The groups that this is in the place of.
+    inside: Vec<usize>,
+}
+
+impl Copies {
+    fn count(&mut self, expr: &Expr, groups: &[&Expr]) {
+        // That is 5 GB: more than any limit allows.
+        if self.nodes > 1 << 24 {
+            return;
+        }
+        self.nodes += match expr {
+            Expr::Delegate { inner, .. } => 1 + inner.len() as u64 / 64,
+            _ => 1,
+        };
+        if let Expr::Backref { group, .. } | Expr::SubroutineCall(group) = expr {
+            let (deepest, most) = MAX_COPIES;
+            let copied = self.inside.len() < deepest && self.references < most;
+            if copied && *group < groups.len() && !self.inside.contains(group) {
+                self.references += 1;
+                self.inside.push(*group);
+                self.count(groups[*group], groups);
+                self.inside.pop();
+            }
+        }
+        expr.children_iter()
+            .for_each(|child| self.count(child, groups));
+    }
+}
+
+/// The groups of a pattern.
 struct Groups<'a> {
     /// The whole pattern, then what is in each group.
     called: Vec<&'a Expr>,
@@ -398,7 +466,7 @@ struct Groups<'a> {
 }
 
 impl<'a> Groups<'a> {
-    fn new(expr: &'a Expr, calls: bool) -> Groups<'a> {
+    fn new(expr: &'a Expr) -> Groups<'a> {
         fn collect<'a>(expr: &'a Expr, called: &mut Vec<&'a Expr>) {
             if let Expr::Group(child) = expr {
                 called.push(child);
@@ -407,9 +475,7 @@ impl<'a> Groups<'a> {
                 .for_each(|child| collect(child, called));
         }
         let mut called = vec![expr];
-        if calls {
-            collect(expr, &mut called);
-        }
+        collect(expr, &mut called);
         Groups {
             known: vec![None; called.len()],
             called,

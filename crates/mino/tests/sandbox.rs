@@ -290,6 +290,15 @@ fn a_slow_regex_can_be_cancelled() {
         ("^(?i)(?:\\pL{1,100})*$", "𐐷".repeat(1 << 18)),
         // It takes long to compile.
         (&"a*".repeat(1 << 16), a(4)),
+        // The ranges of all classes are compared.
+        (
+            &format!(
+                "(?:(?:{})+(?:{})(?!b))+",
+                "\\w".repeat(200),
+                "\\W".repeat(200)
+            ),
+            a(4),
+        ),
     ] {
         for panics in [false, true] {
             let mut it = Interpreter::sandboxed();
@@ -622,6 +631,10 @@ fn limited_scripts_use_limited_memory() {
         keep("(try (re-find (re-pattern (str \"\\\\w{100}\" i)) \"a\") (catch :default e nil))"),
         "(re-find (re-pattern (loop [i 0 s \"\\\\w\"] (if (< i 17) (recur (inc i) (str s s)) s))) \"a\")".into(),
         format!("(re-find #\"(?:(?=k)((((((((k)))))))))*$\" {mb})"),
+        // Each reference to a large group makes a copy of it.
+        "(let [many (fn [n x] (clojure.string/join (repeat n x)))] \
+           (re-find (re-pattern (str \"(\" (many 20000 \"a\") \")\" (many 100 \"(?!c)\\\\1\"))) \"a\"))"
+            .into(),
     ] {
         let peak = peak_of(&src, 1);
         assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);

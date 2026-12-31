@@ -175,7 +175,7 @@ fn build(source: &str, cost: &Cost, ctx: &str) -> Result<Engine, Throw> {
         };
     }
     let branches = cost.branches(LONGEST_PASS);
-    if branches == 0 {
+    if branches == 0 || cost.comparing() > LONGEST_PASS {
         return Err(too_slow(ctx));
     }
     let regex = fancy_regex::RegexBuilder::new(source)
@@ -642,9 +642,9 @@ fn too_slow(ctx: &str) -> Throw {
         "eval/contract",
         "MCT001",
         &format!(
-            "{ctx}: this pattern is too slow: it could take more than {} s on a text of this \
-             size without a chance to cancel it; match shorter pieces of the text, or make the \
-             pattern simpler",
+            "{ctx}: this pattern is too slow: it could take more than {} s, for itself or on a \
+             text of this size, without a chance to cancel it; match shorter pieces of the text, \
+             or make the pattern simpler",
             LONGEST_PASS / 1_000_000_000
         ),
     )
@@ -1054,6 +1054,21 @@ mod tests {
     fn a_group_that_never_runs_is_nil() {
         assert_eq!(ev(r#"(re-find #"(a)(b){0}" "ab")"#), r#"["a" "a" nil]"#);
         assert_eq!(ev(r#"(re-find #"(b){0}a(?=b)" "ab")"#), r#"["a" nil]"#);
+    }
+
+    /// Repeats that backtrack: each group is what it matched last, and a
+    /// reference in any case takes a character of another length.
+    #[test]
+    fn repeated_groups_that_backtrack_are_right() {
+        for (source, text, found) in [
+            (r"(a+?)*(?!a)", "aab", r#"["aa" "a"]"#),
+            (r"(?!c)(b?)+", "bb", r#"["bb" "b"]"#),
+            (r"^(?:(\d+)+,)\1$", "12,2", r#"["12,2" "2"]"#),
+            (r"((?(1)a|b)+)+", "baab", r#"["baa" "aa"]"#),
+            (r"(?i)(.)\1", "K\u{212a}", "[\"K\u{212a}\" \"K\"]"),
+        ] {
+            assert_eq!(ev(&format!("(re-find #\"{source}\" \"{text}\")")), found);
+        }
     }
 
     #[test]
