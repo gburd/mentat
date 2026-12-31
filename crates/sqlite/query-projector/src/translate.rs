@@ -304,7 +304,12 @@ fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> Result<Tabl
 
                         // Each arm simply turns into a subquery.
                         // The SQL translation will stuff "UNION" between each arm.
-                        let projection = Projection::Columns(columns);
+                        // Arms that share no variable with the query only have to match something.
+                        let projection = if columns.is_empty() {
+                            Projection::One
+                        } else {
+                            Projection::Columns(columns)
+                        };
                         cc_to_select_query(projection, cc, false, vec![], None, Limit::Unlimited)
                     })
                     .collect::<Result<_>>()?,

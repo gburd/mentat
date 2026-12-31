@@ -331,6 +331,26 @@ fn or_join_with_an_arm_of_the_wrong_type() {
     );
 }
 
+/// Panicked.
+#[test]
+fn or_without_variables() {
+    let s = setup();
+    for (or, want) in [
+        (
+            "(or [_ :v/s \"1\"] (and [_ :v/l 1] [_ :v/l 2]))",
+            vec!["five", "one"],
+        ),
+        ("(or [_ :v/s \"2\"] (and [_ :v/l 1] [_ :v/l 2]))", vec![]),
+        (
+            "(or-join [?x] (and [?x :v/s \"1\"] [_ :v/l 5]))",
+            vec!["five", "one"],
+        ),
+    ] {
+        let query = format!("[:find [?i ...] :where [_ :v/id ?i] {or}]");
+        expect(&s, &query, &want);
+    }
+}
+
 /// A constant in :find is still something to group by.
 #[test]
 fn aggregates_over_a_constant() {
