@@ -38,10 +38,14 @@ CREATE OPERATOR @extschema@.<> (
     JOIN = pg_catalog.neqjoinsel
 );
 
--- For hash joins, GROUP BY, and DISTINCT. Each `=` is the other's commutator,
--- and the planner may use either in a join, so both need a class; a class has
--- room for one `=`.
-CREATE OPERATOR CLASS mentat.edn_hash_ops DEFAULT FOR TYPE mentat.edn USING hash AS
+-- For hash joins. Each `=` is the other's commutator, and the planner may use
+-- either in a join, so both need a class; a class has room for one `=`.
+--
+-- Neither is the DEFAULT class of the type. With one, ANALYZE counts distinct
+-- values, and each comparison parses two documents: it took a minute for 40,000
+-- rows of 270 bytes. DISTINCT and GROUP BY need a default class, so they don't
+-- work on this type.
+CREATE OPERATOR CLASS mentat.edn_hash_ops FOR TYPE mentat.edn USING hash AS
     OPERATOR 1 mentat.= (mentat.edn, mentat.edn),
     FUNCTION 1 mentat.edn_hash(mentat.edn);
 

@@ -23,7 +23,7 @@ pg_mentat provides a native PostgreSQL `edn` type for storing and manipulating [
 The `edn` type is a first-class PostgreSQL type implemented via pgrx. It supports:
 
 - Text I/O: Parse EDN text on input, print EDN text on output
-- Equality comparison: `=` and `<>` operators, with hashing for joins, `GROUP BY`, and `SELECT DISTINCT`
+- Equality comparison: `=` and `<>` operators, with hashing for joins
 - Collection access: `edn_get`, `edn_nth`, `edn_count`
 - Type checking: `edn_is_nil`, `edn_is_map`, etc.
 - Collection operations: `edn_contains`, `edn_keys`, `edn_values`
@@ -115,7 +115,7 @@ SELECT '{:x 1}'::edn <> '{:x 2}'::edn;          -- true
 
 Equality is structural: two edn values are equal if they represent the same EDN data. `5` and `5.0` are different values.
 
-There is no ordering, so `ORDER BY` and `count(DISTINCT ...)` need a cast to `text`. `SELECT DISTINCT` and `GROUP BY` work.
+There is no ordering, and no default way to hash. `ORDER BY`, `SELECT DISTINCT`, `GROUP BY`, `count(DISTINCT ...)`, `UNION` without `ALL`, and a unique constraint need a cast to `text`. Equal values have the same text, except `0.0` and `-0.0`.
 
 ---
 

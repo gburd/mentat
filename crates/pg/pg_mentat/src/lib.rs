@@ -959,9 +959,9 @@ mod mentat {
         pub(crate) inner: edn::Value,
     }
 
-    /// The hash that goes with `mentat.=`, for hash joins, GROUP BY, and
-    /// DISTINCT. (pgrx's PostgresHash would declare the operator class for
-    /// whichever `=` is first in the search_path.)
+    /// The hash that goes with `mentat.=`, for hash joins. (pgrx's PostgresHash
+    /// would declare a default operator class, for whichever `=` is first in the
+    /// search_path.)
     #[pg_extern(immutable, strict, parallel_safe)]
     fn edn_hash(value: Edn) -> i32 {
         ::pgrx::misc::pgrx_seahash(&value) as i32
@@ -1603,7 +1603,25 @@ mod tests {
                 "SELECT count(*) = 50 FROM lots WHERE d {op} ANY (SELECT d FROM few)"
             )));
         }
-        assert!(is("SELECT count(*) = 50 FROM (SELECT DISTINCT d FROM (TABLE few UNION ALL TABLE few) t) u"));
+        // As in the versions without these operators: see the operator classes.
+        let e = get_error_message("SELECT DISTINCT d FROM few");
+        assert!(e.contains("could not identify an equality operator"), "{e}");
+    }
+
+    /// ANALYZE, and so autovacuum, doesn't compare the documents of a column with
+    /// each other. For this table that took 20 seconds in a debug build.
+    #[pg_test]
+    fn test_edn_column_is_quick_to_analyze() {
+        setup_test_db();
+        Spi::run(
+            "CREATE TEMP TABLE docs AS
+             SELECT ('{:id ' || g || ' :text \"' || repeat('some text ', 25) || '\"}')::mentat.edn AS d
+             FROM generate_series(1, 2000) g",
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        Spi::run("ANALYZE docs").unwrap();
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[pg_test]
