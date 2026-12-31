@@ -101,7 +101,7 @@ update() {
     if out=$(psql -X -qAt -v ON_ERROR_STOP=1 -d "$1" -c "ALTER EXTENSION pg_mentat UPDATE TO '$2'" 2>&1); then
         echo ok
     elif grep -q "deadlock detected" <<<"$out"; then echo deadlock
-    elif grep -q "could not lock the stores' tables" <<<"$out"; then echo busy
+    elif grep -qE "could not lock the stores' tables|the stores stayed busy" <<<"$out"; then echo busy
     else echo "error: $(grep -m1 ERROR <<<"$out")"
     fi
 }

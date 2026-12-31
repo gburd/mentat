@@ -623,7 +623,18 @@ mod tests {
         let ext_schema = text(
             "SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'pg_mentat'",
         );
-        script[start..end + close.len()].replace("@extschema@", &ext_schema)
+        // Without the stores that other tests have committed: they can drop one while the
+        // block looks at it. (The upgrade itself locks mentat.stores against that.)
+        Spi::run(
+            "CREATE OR REPLACE TEMP VIEW own_stores AS SELECT * FROM mentat.stores \
+              WHERE store_name = 'default' \
+                 OR pg_catalog.pg_xact_status(xmin::text::pg_catalog.xid8) = 'in progress'",
+        )
+        .expect("own_stores");
+        script[start..end + close.len()]
+            .replace("@extschema@", &ext_schema)
+            .replace(" mentat.stores s\n", " pg_temp.own_stores s\n")
+            .replace(" mentat.stores s ", " pg_temp.own_stores s ")
     }
 
     // The 1.17.2 -> 1.18.0 DO block runs as the bootstrap superuser. It must
@@ -1021,10 +1032,8 @@ mod tests {
 
     // subscribe(store, ...) put its trigger on the store's datoms view but
     // ran edn_q, so a t() on the named store NOTIFYed the default store's
-    // result. The trigger keeps the hash of what it sent in a session
-    // setting: it must be the hash of the named store's result.
-    // (CREATE OR REPLACE TRIGGER, which subscribe uses, needs PostgreSQL 14.)
-    #[cfg(not(feature = "pg13"))]
+    // result. The trigger keeps the hash of what it sent in a setting
+    // until the transaction ends: it must be the hash of the named store's result.
     #[pg_test]
     fn subscribe_on_a_named_store_queries_that_store() {
         setup();
@@ -1050,7 +1059,7 @@ mod tests {
         tx("sb_s", "[{:p/name \"in-named\"}]");
         let fired = json("SELECT jsonb_agg(n) FROM public.sb_fired");
         assert_eq!(fired, serde_json::json!([1]), "fired once, after the data");
-        let sent = text("SELECT current_setting('mentat.sub_hash_sb_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_sb_names', true)");
         let named = text(&format!(
             "SELECT md5(q('sb_s', '{query}', '{{}}'::jsonb)::text)"
         ));
@@ -1094,7 +1103,6 @@ mod tests {
     // The subscription trigger baked in the store's name: after rename_store
     // every t() on the store failed with "Store 'sb_a' not found", and
     // unsubscribe could not remove the trigger under either name.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_survives_rename_store() {
         setup();
@@ -1110,7 +1118,7 @@ mod tests {
         tx("sbr_b", "[{:p/name \"after\"}]");
         // The trigger ran q() on the renamed store (see
         // subscribe_on_a_named_store_queries_that_store for the hash).
-        let sent = text("SELECT current_setting('mentat.sub_hash_sbr_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_sbr_names', true)");
         let now = text(&format!(
             "SELECT md5(q('sbr_b', '{query}', '{{}}'::jsonb)::text)"
         ));
@@ -1136,6 +1144,7 @@ mod tests {
         .expect("again");
         Spi::run("SELECT drop_store('sbr_b')").expect("drop");
         Spi::run("SELECT create_store('sbr_c')").expect("create c");
+        tx("sbr_c", SCHEMA_TX);
         Spi::run(&format!(
             "SELECT subscribe('sbr_c', 'sbr_names', '{query}')"
         ))
@@ -1149,7 +1158,6 @@ mod tests {
     // (mentat_<name>) and the hash setting carry no store, so a listener for
     // one store's "names" got the other store's results. A name is now one
     // per database.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_names_are_shared_by_all_stores() {
         setup();
@@ -1173,7 +1181,6 @@ mod tests {
     // subscribe('kb', 'names') both passed, and `LISTEN mentat_Names` (as
     // printed) got kb's results. On one store 'Foo' and 'foo' shared one
     // trigger, so unsubscribe('Foo') dropped foo's.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_names_ignore_case() {
         setup();
@@ -1214,7 +1221,7 @@ mod tests {
     }
 
     // The unique index behind subscribe()'s check: it holds for rows written
-    // any way, and CREATE OR REPLACE TRIGGER (PostgreSQL 14) is not needed.
+    // any way.
     #[pg_test]
     fn subscription_names_unique_index() {
         setup();
@@ -1238,7 +1245,6 @@ mod tests {
     // can't see the other's uncommitted row, so both succeeded and one
     // channel carried both stores' results. Two dblink sessions; everything
     // they do is committed, so the stores are dropped again at the end.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn concurrent_subscribes_of_one_name() {
         crate::ensure_extension_loaded();
@@ -1410,8 +1416,6 @@ mod tests {
     // (mentat_sub_trg_<name>) fits 63. 1.17 took 58: a 57-character name
     // made every t() on its store fail ("channel name too long"), and two
     // names over 48 that start the same way shared one trigger.
-    // (subscribe() uses CREATE OR REPLACE TRIGGER, PostgreSQL 14+.)
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_names_are_at_most_48_characters() {
         setup();
@@ -1673,7 +1677,6 @@ mod tests {
     // An on_write materialized view's trigger baked in the store's schema,
     // and its body the store's name: after rename_store every t() on the
     // store failed with `schema "mentat_mv_a" does not exist`.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn on_write_matview_survives_rename_store() {
         setup();
@@ -2057,7 +2060,6 @@ mod tests {
     // or format() in a schema ahead of pg_mentat's (or of pg_catalog, when
     // the path names it) on the writer's path was called instead of
     // pg_mentat's / pg_catalog's (#383).
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn generated_triggers_pin_the_search_path() {
         setup();
@@ -2085,7 +2087,7 @@ mod tests {
         Spi::run("SET search_path TO mentat, public").expect("path back");
         let hits = json("SELECT coalesce(jsonb_agg(f), '[]') FROM public.sp_hits");
         assert_eq!(hits, serde_json::json!([]), "called from the triggers");
-        let sent = text("SELECT current_setting('mentat.sub_hash_sp_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_sp_names', true)");
         let now = text(&format!(
             "SELECT md5(q('sp_s', '{query}', '{{}}'::jsonb)::text)"
         ));
@@ -2110,7 +2112,6 @@ mod tests {
     // subscribe() put the query into a $$-quoted function body with only '
     // doubled: a query containing $$ ended the body early, so subscribe
     // failed with a syntax error (or ran the rest as SQL) (#383).
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_query_with_dollar_quotes() {
         setup();
@@ -2123,7 +2124,7 @@ mod tests {
         ))
         .expect("subscribe a query containing $$");
         tx("dq_s", "[{:p/name \"one\"}]");
-        let sent = text("SELECT current_setting('mentat.sub_hash_dq_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_dq_names', true)");
         let now = text(&format!(
             "SELECT md5(q('dq_s', $q${query}$q$, '{{}}'::jsonb)::text)"
         ));
@@ -2140,7 +2141,6 @@ mod tests {
     // the generated pull() / edn_pull() call is qualified (#382, #383). The
     // view on the default store (edn_pull) and on a named store (pull); the
     // subscription on the named store (subscribe refuses 'default').
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn find_pull_triggers_fire_under_the_pinned_path() {
         // Before setup(), as in default_store_view_triggers_fire_after_the_data:
@@ -2168,7 +2168,7 @@ mod tests {
             assert_eq!(rows, vec![format!("{store}-1")], "{store}");
             Spi::run(&format!("SELECT drop_matview('{store}', 'fpt_mv')")).expect("drop_matview");
         }
-        let sent = text("SELECT current_setting('mentat.sub_hash_fpt_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_fpt_names', true)");
         let now = text(&format!(
             "SELECT md5(q('fpt_s', '{pull_q}', '{{}}'::jsonb)::text)"
         ));
@@ -2186,7 +2186,6 @@ mod tests {
     // ":db.error/invalid-store-name ... 'default' is a reserved name". A
     // default-store subscription fires on edn_t, also a find-pull one under
     // the pinned path (#383).
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscribe_on_the_default_store() {
         // Before setup(): the trigger goes on mentat.datoms (see
@@ -2203,7 +2202,7 @@ mod tests {
         Spi::run("SELECT edn_t('[{:p/name \"sd-1\"}]')").expect("edn_t");
         for (sub, query) in [("sd_names", names_q), ("sd_pull", pull_q)] {
             let sent = text(&format!(
-                "SELECT current_setting('mentat.sub_hash_{sub}', true)"
+                "SELECT current_setting('mentat.sub_sent_{sub}', true)"
             ));
             let now = text(&format!(
                 "SELECT md5(edn_q('{query}', '{{}}'::jsonb)::text)"
@@ -2229,7 +2228,6 @@ mod tests {
     // to it failed with a raw duplicate-key error, and subscribe() said
     // "already exists" (#380). The 1.19.0 upgrade deletes rows of stores that
     // no longer exist; rename_store explains what is in the way.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn upgrade_deletes_rows_of_dropped_stores() {
         setup();
@@ -2421,7 +2419,6 @@ mod tests {
     // result over the NOTIFY limit made pg_notify raise in the trigger, so
     // every t() on the store failed (#400): it is sent as a token with
     // "too_large". Real sessions (dblink): a NOTIFY is delivered on commit.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_token_payloads() {
         crate::ensure_extension_loaded();
@@ -2591,6 +2588,214 @@ mod tests {
         .expect("disconnect");
     }
 
+    // Every function that takes a store names an unknown one, instead of an
+    // SPI error or "relation ... does not exist".
+    #[pg_test]
+    fn an_unknown_store_is_store_not_found() {
+        setup();
+        for call in [
+            r#"t('nosuch', '[{:db/doc "x"}]')"#,
+            r#""with"('nosuch', '[{:db/doc "x"}]')"#,
+            "q('nosuch', '[:find ?e :where [?e :db/doc _]]', '{}'::jsonb)",
+            "pull('nosuch', '[*]', 100)",
+            "mentat_excise(ARRAY[1000001]::bigint[], 'nosuch')",
+        ] {
+            let err = text(&format!(
+                "SELECT pg_temp.capture({})",
+                pgrx::spi::quote_literal(&format!("SELECT {call}"))
+            ));
+            assert!(
+                err.contains(":db.error/store-not-found Store 'nosuch' not found."),
+                "{call}: {err}"
+            );
+        }
+    }
+
+    // A trigger on a store's table may run a transaction of its own, on another
+    // store or the same one. Its rows get their store's id (the outer call's used
+    // to be reused), and the outer call goes on in its own store. It can't change
+    // a fact the outer call is writing.
+    #[pg_test]
+    fn a_triggers_transaction_writes_its_own_store() {
+        setup();
+        Spi::run("SELECT create_store('audit_s')").expect("create_store");
+        let schema = "[{:db/ident :n/v :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+                       {:db/ident :n/last :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+                       {:db/ident :n/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+                        :db/unique :db.unique/identity}]";
+        for store in ["default", "audit_s"] {
+            tx(store, schema);
+        }
+        Spi::run(
+            "CREATE FUNCTION pg_temp.audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF NEW.a = (SELECT entid FROM mentat.idents WHERE ident = ':n/v') THEN \
+                 PERFORM t('audit_s', format('[{:n/id \"log\" :n/v %s}]', NEW.v)); \
+                 PERFORM t('default', format('[{:n/id \"log\" :n/last %s}]', NEW.v)); \
+                 IF NEW.v = 13 THEN PERFORM t('default', format('[[:db/add %s :n/v 14]]', NEW.e)); END IF; \
+               END IF; RETURN NEW; END $$; \
+             CREATE TRIGGER n_audit AFTER INSERT ON mentat.current_long \
+             FOR EACH ROW EXECUTE FUNCTION pg_temp.audit()",
+        )
+        .expect("trigger");
+        let r = tx("default", "[{:n/id \"main\" :n/v 11}]");
+        let find = |attr: &str| {
+            format!(
+                "[:find ?v . :where [?e :n/id \"{}\"] [?e {attr} ?v]]",
+                if attr == ":n/v" { "main" } else { "log" }
+            )
+        };
+        assert_eq!(q("default", &find(":n/v"), "{}")["result"], 11);
+        assert_eq!(q("default", &find(":n/last"), "{}")["result"], 11);
+        assert_eq!(
+            q(
+                "audit_s",
+                "[:find ?v . :where [?e :n/id \"log\"] [?e :n/v ?v]]",
+                "{}"
+            )["result"],
+            11
+        );
+        // The outer transaction's own id is the current one again.
+        assert_eq!(
+            text("SELECT current_setting('mentat.current_tx', true)"),
+            format!("mentat:{}", r["db-after"]["basis-t"])
+        );
+        let err =
+            text("SELECT pg_temp.capture($q$SELECT t('default', '[{:n/id \"main\" :n/v 13}]')$q$)");
+        assert!(err.contains("a trigger can't change"), "{err}");
+        assert_eq!(q("default", &find(":n/v"), "{}")["result"], 11, "undone");
+        Spi::run("DROP TRIGGER n_audit ON mentat.current_long").expect("drop trigger");
+        Spi::run("SELECT drop_store('audit_s')").expect("drop_store");
+    }
+
+    // A dump leaves out the triggers on the default store's `datoms`, which
+    // belongs to the extension. restore_triggers() makes them again, with
+    // token_only as it was, and says what it can't restore.
+    #[pg_test]
+    fn restore_triggers_after_a_dump() {
+        // Before setup(): the triggers go on mentat.datoms (see
+        // default_store_view_triggers_fire_after_the_data).
+        Spi::run("LOCK TABLE mentat.datoms IN SHARE ROW EXCLUSIVE MODE").expect("lock");
+        setup();
+        tx("default", SCHEMA_TX);
+        let query = "[:find ?n :where [_ :p/name ?n]]";
+        // Its text looks like the test in a token-only function.
+        let odd = "[:find ?n :where [_ :p/name ?n] [(!= ?n \"IF true OR pg_catalog.octet_length(payload)\")]]";
+        Spi::run(&format!(
+            "SELECT subscribe('default', 'Rt_plain', '{odd}'), \
+                    subscribe('default', 'rt_token', '{query}', true), \
+                    subscribe('default', 'rt_gone', '{query}'), \
+                    materialize('default', 'rt_view', '{query}', 'on_write'), \
+                    materialize('default', 'rt_lost', '{query}', 'on_write'), \
+                    materialize('default', 'rt_manual', '{query}')"
+        ))
+        .expect("subscribe and materialize");
+        let bodies = "SELECT string_agg(prosrc, '' ORDER BY proname) FROM pg_proc \
+                      WHERE proname IN ('mentat_sub_rt_plain', 'mentat_sub_rt_token')";
+        let before = text(bodies);
+        Spi::run(
+            "DO $$ DECLARE t NAME; BEGIN \
+               FOR t IN SELECT tgname FROM pg_trigger WHERE tgrelid = 'mentat.datoms'::regclass \
+                          AND tgname ~ '^mentat_(sub|matview)_trg_rt_' LOOP \
+                 EXECUTE format('DROP TRIGGER %I ON mentat.datoms', t); END LOOP; END $$; \
+             DROP FUNCTION mentat.mentat_sub_rt_gone(); \
+             DROP MATERIALIZED VIEW mentat.rt_lost",
+        )
+        .expect("as after a dump and restore");
+        for _ in 0..2 {
+            let n: Option<i64> = Spi::get_one("SELECT mentat.restore_triggers()").expect("restore");
+            // It counts those that other tests have committed as well.
+            assert!(n >= Some(3), "{n:?}");
+            assert_eq!(
+                text(
+                    "SELECT string_agg(tgname, ' ' ORDER BY tgname) FROM pg_trigger \
+                      WHERE tgrelid = 'mentat.datoms'::regclass AND tgname ~ '_trg_rt_'"
+                ),
+                "mentat_matview_trg_rt_view mentat_sub_trg_rt_plain mentat_sub_trg_rt_token",
+                "without rt_gone and rt_lost"
+            );
+        }
+        assert_eq!(text(bodies), before);
+        tx("default", "[{:p/name \"rt-1\"}]");
+        for sub in ["rt_plain", "rt_token"] {
+            let sent = text(&format!(
+                "SELECT current_setting('mentat.sub_sent_{sub}', true)"
+            ));
+            assert_eq!(sent.len(), 32, "{sub} fired: {sent:?}");
+        }
+        assert_eq!(
+            text("SELECT n FROM mentat.rt_view WHERE n = 'rt-1'"),
+            "rt-1"
+        );
+    }
+
+    // The triggers of two on_write views had one name when the views' names
+    // differed only in case or after 40 characters: one view was never
+    // refreshed, and dropping the other removed the trigger.
+    #[pg_test]
+    fn two_on_write_views_never_share_a_trigger() {
+        setup();
+        Spi::run("SELECT create_store('mvt')").expect("create_store");
+        tx("mvt", SCHEMA_TX);
+        let make = |name: &str, policy: &str| {
+            format!("SELECT materialize('mvt', '{name}', '[:find ?n :where [_ :p/name ?n]]', '{policy}')")
+        };
+        let refused = |sql: &str| text(&format!("SELECT pg_temp.capture($q${sql}$q$)"));
+        Spi::run(&make("Abc", "on_write")).expect("Abc");
+        let err = refused(&make("abc", "on_write"));
+        assert!(
+            err.contains("The on_write view 'Abc' of store 'mvt'"),
+            "{err}"
+        );
+        let long = "a".repeat(41);
+        let err = refused(&make(&long, "on_write"));
+        assert!(
+            err.contains("the limit for an on_write view is 40"),
+            "{err}"
+        );
+        Spi::run(&make(&long[1..], "on_write")).expect("40 characters");
+
+        // A manual view has no trigger: any name will do, and dropping it leaves
+        // the other view's alone.
+        for name in ["abc", &long] {
+            Spi::run(&make(name, "manual")).expect(name);
+            Spi::run(&format!("SELECT drop_matview('mvt', '{name}')")).expect(name);
+        }
+        tx("mvt", "[{:p/name \"fresh\"}]");
+        for name in ["Abc", &long[1..]] {
+            assert_eq!(
+                text(&format!("SELECT n FROM mentat_mvt.\"{name}\"")),
+                "fresh"
+            );
+        }
+        Spi::run("SELECT drop_store('mvt')").expect("drop_store");
+    }
+
+    // mentat.current() gives an instant in UTC, whatever the session's time zone.
+    #[pg_test]
+    fn current_gives_instants_in_utc() {
+        setup();
+        tx(
+            "default",
+            "[{:db/ident :tz/at :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}]",
+        );
+        let r = tx(
+            "default",
+            "[{:db/id \"e\" :tz/at #inst \"2020-01-01T12:00:00Z\"}]",
+        );
+        let e = &r["tempids"]["e"];
+        Spi::run("SET LOCAL timezone = 'America/New_York'").expect("time zone");
+        for call in [
+            format!("mentat.current({e}, ':tz/at')"),
+            // Without the attribute's type, it looks in every table.
+            format!("(SELECT mentat.current({e}, a, 0) FROM mentat.current_instant WHERE e = {e})"),
+        ] {
+            assert_eq!(
+                text(&format!("SELECT {call}")),
+                "2020-01-01T12:00:00.000000Z"
+            );
+        }
+    }
+
     // edn_t and t() record their transaction's tx, by schema, for the
     // subscription trigger's token (mentat.current_tx, transaction-local).
     #[pg_test]
@@ -2716,7 +2921,6 @@ mod tests {
 
     // Trigger functions made before 1.19.0 have no pinned search_path (#383),
     // and the upgrade doesn't regenerate them: it names them in a WARNING.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn upgrade_names_unpinned_trigger_functions() {
         setup();
@@ -4060,10 +4264,11 @@ mod tests {
         );
         Spi::run("SET LOCAL lock_timeout = '200ms'").expect("lock_timeout");
         // Rolled back either way, so its locks don't block the cleanup.
-        let msg = text(&format!(
-            "SELECT pg_temp.try_rollback($cap${}$cap$)",
-            upgrade_119_block("views")
-        ));
+        let block = upgrade_119_block("views").replace(
+            "pg_temp.own_stores s",
+            "(SELECT * FROM mentat.stores WHERE store_name = 'lk_s') s",
+        );
+        let msg = text(&format!("SELECT pg_temp.try_rollback($cap${block}$cap$)"));
         Spi::run("RESET lock_timeout").expect("reset");
         on("lk_b", "ROLLBACK");
         on("lk_a", drop);

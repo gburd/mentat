@@ -7,11 +7,16 @@
 /// Metadata about each materialized view is stored in the
 /// `mentat.materialized_views` table for tracking and management.
 use crate::error::MentatError;
-use crate::functions::store_management::{get_schema_for_store, quote_ident, validate_store_name};
+use crate::functions::query::ext_qualified;
+use crate::functions::store_management::{
+    get_schema_for_store, lock_store_by_name, quote_ident, validate_store_name,
+};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::JsonB;
 use serde_json::json;
+
+type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
 // ---------------------------------------------------------------------------
 // Validation helpers
@@ -19,6 +24,10 @@ use serde_json::json;
 
 /// Maximum length for a view name.
 const MAX_VIEW_NAME_LEN: usize = 58;
+
+/// Maximum length for the name of an `on_write` view: its trigger function's
+/// name (mentat_matview_refresh_<name>) must fit PostgreSQL's 63.
+const MAX_ON_WRITE_NAME_LEN: usize = 63 - "mentat_matview_refresh_".len();
 
 /// A view's store: "default" (the default store, schema `mentat`) or a
 /// name create_store() accepts. validate_store_name alone refuses
@@ -38,7 +47,7 @@ pub(crate) fn validate_view_store(store_name: &str) -> Result<(), MentatError> {
 /// - Must be <= 58 characters
 /// - Must start with a letter or underscore
 /// - Must contain only letters, digits, and underscores
-fn validate_view_name(name: &str) -> Result<(), MentatError> {
+pub(crate) fn validate_view_name(name: &str) -> Result<(), MentatError> {
     if name.is_empty() {
         return Err(MentatError::InvalidQuery {
             message: "View name cannot be empty.".to_string(),
@@ -99,6 +108,42 @@ fn validate_refresh_policy(policy: &str) -> Result<(), MentatError> {
 // Metadata helpers
 // ---------------------------------------------------------------------------
 
+/// Refuse an `on_write` view whose trigger another one has already: their names
+/// fold to lower case. Views of 1.22 and before can share one (`restore_triggers`
+/// says which).
+fn check_on_write_name(store_name: &str, view_name: &str) -> Result<(), BoxErr> {
+    let refuse = |message: String| {
+        Err(MentatError::InvalidQuery {
+            message,
+            suggestion: Some("Choose another view name.".to_string()),
+        }
+        .into())
+    };
+    if view_name.len() > MAX_ON_WRITE_NAME_LEN {
+        return refuse(format!(
+            "View name '{view_name}' is {} characters; the limit for an on_write view is \
+             {MAX_ON_WRITE_NAME_LEN}, so that its trigger's names fit PostgreSQL's 63.",
+            view_name.len(),
+        ));
+    }
+    let taken: Option<String> = Spi::get_one_with_args(
+        "SELECT pg_catalog.min(view_name) FROM mentat.materialized_views \
+         WHERE store_name = $1 AND refresh_policy = 'on_write' \
+           AND pg_catalog.left(pg_catalog.lower(view_name), $3) = pg_catalog.lower($2)",
+        &[
+            store_name.into(),
+            view_name.into(),
+            (MAX_ON_WRITE_NAME_LEN as i32).into(),
+        ],
+    )?;
+    taken.map_or(Ok(()), |other| {
+        refuse(format!(
+            "The on_write view '{other}' of store '{store_name}' has the trigger that \
+             '{view_name}' would get: the names ignore case."
+        ))
+    })
+}
+
 /// Check if a materialized view with the given name exists for a store.
 fn matview_exists(store_name: &str, view_name: &str) -> Result<bool, pgrx::spi::SpiError> {
     Spi::connect(|client| {
@@ -121,6 +166,13 @@ fn matview_exists(store_name: &str, view_name: &str) -> Result<bool, pgrx::spi::
 // Helpers: create refresh triggers
 // ---------------------------------------------------------------------------
 
+/// In a PL/pgSQL exception handler: does the error come from the query that ran, or from
+/// its result, so that it helps to change or remove the query? Others, such as a
+/// deadlock, a cancel, a full disk or a missing privilege, say nothing about it.
+pub(crate) const IS_QUERY_ERROR: &str = "(pg_catalog.starts_with(SQLERRM, ':db.error/') \
+     OR pg_catalog.left(SQLSTATE, 2) IN ('0A', '21', '22', '23', '42', '54', 'P0') \
+        AND SQLSTATE <> '42501')";
+
 /// Generate the SQL for the trigger function that refreshes a materialized view
 /// when datoms change.
 ///
@@ -135,9 +187,24 @@ fn refresh_trigger_function_sql(schema: &str, view_name: &str) -> String {
         r"
 CREATE OR REPLACE FUNCTION {func_name}() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    detail TEXT;
+    hint TEXT;
 BEGIN
     EXECUTE pg_catalog.format('REFRESH MATERIALIZED VIEW %I.%I', TG_TABLE_SCHEMA, '{view_name}');
     RETURN NULL;
+EXCEPTION WHEN query_canceled OR OTHERS THEN
+    IF NOT {IS_QUERY_ERROR} THEN
+        RAISE;
+    END IF;
+    -- The write fails with it: say whose refresh it is.
+    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, hint = PG_EXCEPTION_HINT;
+    RAISE EXCEPTION USING ERRCODE = SQLSTATE,
+        MESSAGE = pg_catalog.format('%s (in the refresh of the on_write view ''{view_name}'' after each write; '
+                  'drop_matview(''%s'', ''{view_name}'') removes it)', SQLERRM,
+                  (SELECT s.store_name FROM mentat.stores s WHERE s.schema_name = TG_TABLE_SCHEMA)),
+        DETAIL = COALESCE(NULLIF(detail, ''), 'The write is undone.'),
+        HINT = COALESCE(NULLIF(hint, ''), 'Make the query work again, or remove the view.');
 END;
 $$;
 ",
@@ -146,36 +213,47 @@ $$;
     )
 }
 
-/// Generate the SQL for the trigger that fires the refresh function.
-fn refresh_trigger_sql(schema: &str, view_name: &str) -> String {
-    let trigger_name = format!("mentat_matview_trg_{}", view_name);
-    let func_name = format!("{}.mentat_matview_refresh_{}", schema, view_name);
-
-    format!(
-        r"
-CREATE OR REPLACE TRIGGER {trigger_name}
-    AFTER INSERT OR UPDATE OR DELETE ON {schema}.datoms
-    FOR EACH STATEMENT
-    EXECUTE FUNCTION {func_name}();
-",
-        trigger_name = trigger_name,
-        schema = schema,
-        func_name = func_name,
-    )
+/// Create the trigger that calls `func_name` after each write to the store in the
+/// (quoted) schema, unless it is there. Names fold to lower case and are cut at 63
+/// characters. Not CREATE OR REPLACE TRIGGER, which needs PostgreSQL 14.
+pub(crate) fn create_datoms_trigger(
+    schema: &str,
+    trigger_name: &str,
+    func_name: &str,
+) -> Result<(), pgrx::spi::SpiError> {
+    let exists: Option<bool> = Spi::get_one_with_args(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
+          WHERE tgrelid = $1::pg_catalog.regclass::pg_catalog.oid \
+            AND tgname = pg_catalog.lower($2)::pg_catalog.name)",
+        &[format!("{schema}.datoms").into(), trigger_name.into()],
+    )?;
+    if exists == Some(true) {
+        return Ok(());
+    }
+    Spi::run(&format!(
+        "CREATE TRIGGER {trigger_name} AFTER INSERT OR UPDATE OR DELETE ON {schema}.datoms \
+         FOR EACH STATEMENT EXECUTE FUNCTION {schema}.{func_name}()"
+    ))
 }
 
-/// Create the refresh trigger for a materialized view (on_write policy).
-fn create_refresh_trigger(
+/// Create the refresh function of an `on_write` view, or renew it.
+pub(crate) fn create_refresh_function(
     schema: &str,
     view_name: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let func_sql = refresh_trigger_function_sql(schema, view_name);
-    Spi::run(&func_sql)?;
+) -> Result<(), pgrx::spi::SpiError> {
+    Spi::run(&refresh_trigger_function_sql(schema, view_name))
+}
 
-    let trg_sql = refresh_trigger_sql(schema, view_name);
-    Spi::run(&trg_sql)?;
-
-    Ok(())
+/// Create the trigger that calls an `on_write` view's function, unless it is there.
+pub(crate) fn create_refresh_trigger(
+    schema: &str,
+    view_name: &str,
+) -> Result<(), pgrx::spi::SpiError> {
+    create_datoms_trigger(
+        schema,
+        &format!("mentat_matview_trg_{view_name}"),
+        &format!("mentat_matview_refresh_{view_name}"),
+    )
 }
 
 /// Drop the refresh trigger and function for a materialized view.
@@ -250,6 +328,12 @@ pub fn materialize(
         }));
     }
 
+    if refresh_policy == "on_write" {
+        // No write may commit between the view's first rows and its trigger.
+        lock_store_by_name(store_name)?;
+        check_on_write_name(store_name, view_name)?;
+    }
+
     let schema = get_schema_for_store(store_name);
     let quoted_schema = quote_ident(&schema);
 
@@ -311,7 +395,8 @@ pub fn materialize(
     let create_sql = if store_name == "default" {
         format!(
             "CREATE MATERIALIZED VIEW {schema}.{view} AS \
-             SELECT {cols} FROM mentat_query_view('{query}', '{{}}'::jsonb)",
+             SELECT {cols} FROM {f}('{query}', '{{}}'::jsonb)",
+            f = ext_qualified("pg_mentat", "mentat_query_view"),
             schema = quoted_schema,
             view = quote_ident(view_name),
             cols = col_defs,
@@ -329,9 +414,10 @@ pub fn materialize(
         })?;
         format!(
             "CREATE MATERIALIZED VIEW {schema}.{view} AS \
-             SELECT {cols} FROM mentat_query_view_store(\
+             SELECT {cols} FROM {f}(\
                (SELECT store_name FROM mentat.stores WHERE store_id = {store_id}), \
                '{query}', '{{}}'::jsonb)",
+            f = ext_qualified("pg_mentat", "mentat_query_view_store"),
             schema = quoted_schema,
             view = quote_ident(view_name),
             cols = col_defs,
@@ -343,6 +429,7 @@ pub fn materialize(
 
     // Set up on_write trigger if requested
     if refresh_policy == "on_write" {
+        create_refresh_function(&quoted_schema, view_name)?;
         create_refresh_trigger(&quoted_schema, view_name)?;
     }
 
@@ -460,8 +547,18 @@ pub fn drop_matview(
     let schema = get_schema_for_store(store_name);
     let quoted_schema = quote_ident(&schema);
 
-    // Drop any refresh trigger (safe even if none exists)
-    drop_refresh_trigger(&quoted_schema, view_name)?;
+    // A manual view has no trigger, but an on_write view whose name differs only
+    // in case would have one by that name.
+    let on_write: Option<bool> = Spi::get_one_with_args(
+        "SELECT refresh_policy = 'on_write' FROM mentat.materialized_views \
+         WHERE store_name = $1 AND view_name = $2",
+        &[store_name.into(), view_name.into()],
+    )?;
+    if on_write == Some(true) {
+        // Not beside restore_triggers(), which would make the trigger again.
+        lock_store_by_name(store_name)?;
+        drop_refresh_trigger(&quoted_schema, view_name)?;
+    }
 
     // Drop the materialized view
     let qualified_view = format!("{}.{}", quoted_schema, quote_ident(view_name));
@@ -606,15 +703,6 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("EXECUTE pg_catalog.format("), "{sql}");
-    }
-
-    #[test]
-    fn test_refresh_trigger_sql_format() {
-        let sql = refresh_trigger_sql("mentat", "people_cache");
-        assert!(sql.contains("mentat_matview_trg_people_cache"));
-        assert!(sql.contains("AFTER INSERT OR UPDATE OR DELETE"));
-        assert!(sql.contains("FOR EACH STATEMENT"));
-        assert!(sql.contains("mentat.datoms"));
     }
 
     #[test]

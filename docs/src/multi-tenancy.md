@@ -101,8 +101,12 @@ view in every `t()`, so it must own the view, or on PostgreSQL 17 and later
 hold `MAINTAIN` on it (`GRANT MAINTAIN ON mentat_acme.<view> TO acme_app`).
 Otherwise every `t()` fails with `permission denied for materialized view`.
 A role that runs `rename_store` or `drop_store` also needs `UPDATE` and
-`DELETE` on `mentat.subscriptions` and `mentat.materialized_views`; the
-installing role of a trusted install has them.
+`DELETE` on `mentat.subscriptions` and `mentat.materialized_views`, and since
+1.23.0 `UPDATE` on `mentat.excision_log` for `rename_store`. One that excises
+needs `INSERT` on that table. One that runs `mentat.repair_tx_order` or
+`mentat.rebuild_current_projection` needs `SELECT` on it (since 1.23.0), and
+`INSERT` if they finish an excision. The installing role of a trusted install
+has all of these.
 
 ### Upgrading from 1.17
 
@@ -405,9 +409,11 @@ SELECT mentat.enable_multi_tenant_rls(true);
 ALTER SYSTEM SET mentat.enable_multi_tenant_rls = on;
 SELECT pg_reload_conf();
 
--- Two tenants
+-- Two tenants. Their data is in the shared tables of schema mentat. A row here
+-- only reserves an id and a name, and schema_name must be unique.
 INSERT INTO mentat.stores (store_name, schema_name)
-VALUES ('alice', 'mentat'), ('bob', 'mentat');
+VALUES ('alice', 'shared:alice'), ('bob', 'shared:bob')
+RETURNING store_id, store_name;              -- 1 | alice, 2 | bob
 
 -- One role per tenant, each pinned to its store_id via ALTER ROLE
 CREATE ROLE tenant_alice LOGIN PASSWORD 'redacted' NOSUPERUSER NOBYPASSRLS;

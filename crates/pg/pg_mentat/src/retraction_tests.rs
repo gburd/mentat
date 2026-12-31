@@ -500,4 +500,68 @@ mod tests {
             assert!(v["result"].is_null(), "Entity {} should be retracted", i);
         }
     }
+
+    /// Up to 1.22.0 `[:db/add -1 ..]` was stored on entity -1. Such data can be
+    /// removed in every way that other data can.
+    #[pg_test]
+    fn data_on_negative_entids_can_be_removed() {
+        setup();
+        setup_retract_schema();
+        let run = |sql: &str| Spi::run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let left = || {
+            Spi::get_one::<String>(
+                "SELECT string_agg(concat(e, ' ', a, ' ', v), ', ' ORDER BY e, a, v) FROM ( \
+                   SELECT e, a::text AS a, v::text FROM mentat.current_ref WHERE e < 0 OR v < 0 \
+                   UNION ALL SELECT e, 'name', v FROM mentat.current_text WHERE e < 0) x",
+            )
+            .expect("left")
+        };
+        // As 1.22.0 stored it: entities -1 to -4 with a name, each with a ref to the
+        // one before, and one from an ordinary entity to -1.
+        let e = create_entity();
+        for (ty, attr, rows) in [
+            (
+                "text",
+                ":rt/name",
+                "SELECT -n, 'old' FROM generate_series(1, 4) n".to_string(),
+            ),
+            (
+                "ref",
+                ":rt/ref",
+                format!("SELECT -n, 1 - n FROM generate_series(2, 4) n UNION ALL SELECT {e}, -1"),
+            ),
+        ] {
+            for (table, columns, values) in [
+                (format!("datoms_{ty}_new"), ", added", ", true"),
+                (format!("current_{ty}"), "", ""),
+            ] {
+                run(&format!(
+                    "INSERT INTO mentat.{table} (store_id, e, a, v, tx{columns}) \
+                     SELECT 0, o.e, i.entid, o.v, 1000000000001{values} \
+                       FROM ({rows}) o(e, v), mentat.idents i WHERE i.ident = '{attr}'"
+                ));
+            }
+        }
+
+        run("SELECT edn_t('[[:db/retract -1 :rt/name \"old\"]]')");
+        run(&format!("SELECT edn_t('[[:db/retract {e} :rt/ref -1]]')"));
+        // With the ref to it.
+        run("SELECT edn_t('[[:db/retractEntity -1]]')");
+        run("SELECT mentat.retract_entity(-2)");
+        let excise = "SELECT mentat_excise(ARRAY[-3, -4])";
+        run("UPDATE mentat.partitions SET allow_excision = false");
+        let refused = Spi::get_one::<String>(&format!(
+            "CREATE FUNCTION pg_temp.capture(stmt TEXT) RETURNS TEXT LANGUAGE plpgsql AS \
+             $$ BEGIN EXECUTE stmt; RETURN ''; EXCEPTION WHEN OTHERS THEN RETURN SQLERRM; END $$; \
+             SELECT pg_temp.capture('{excise}')"
+        ));
+        assert!(refused.unwrap().unwrap().contains("excision-denied"));
+        run("UPDATE mentat.partitions SET allow_excision = true WHERE name = 'db.part/user'");
+        run(excise);
+        assert_eq!(left(), None);
+        let logged = Spi::get_one::<i64>("SELECT count(*) FROM mentat.datoms WHERE e IN (-3, -4)");
+        assert_eq!(logged, Ok(Some(0)), "excised from the log");
+        let verify = Spi::get_one::<i64>("SELECT mentat.verify_current_projection(0)");
+        assert_eq!(verify, Ok(Some(0)));
+    }
 }

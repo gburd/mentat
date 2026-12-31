@@ -7,6 +7,19 @@
 /// without parsing free-form text.
 use std::fmt;
 
+/// Stands for the id of the transaction being planned, which is drawn only once
+/// it holds every lock. No entity has it: a literal negative entid is rejected.
+pub(crate) const TX_PENDING: i64 = i64::MIN;
+
+/// Entity `e` in a message.
+pub(crate) fn entity_name(e: i64) -> String {
+    if e == TX_PENDING {
+        "\"datomic.tx\"".to_string()
+    } else {
+        e.to_string()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MentatError enum
 // ---------------------------------------------------------------------------
@@ -135,9 +148,13 @@ pub enum MentatError {
     /// Attempted to drop the default store, which is not allowed.
     CannotDropDefaultStore,
 
-    /// A PostgreSQL serialization failure (SQLSTATE 40001) occurred.
-    /// The caller should retry the transaction with backoff.
-    SerializationFailure { message: String, attempt: u32 },
+    /// A value doesn't fit in an index row. `bytes` is its size, `message`
+    /// PostgreSQL's own words.
+    ValueTooLarge {
+        attr: String,
+        bytes: usize,
+        message: String,
+    },
 
     /// Wraps an upstream error (SPI, EDN parse, etc.) with context.
     Internal {
@@ -213,7 +230,12 @@ impl fmt::Display for MentatError {
                      (unique type: :db.unique/{}). The asserted value {} already exists on \
                      entity {} but is being asserted for entity {}. \
                      To reassign the value, first retract it from entity {}.",
-                    attr, unique_type, value, existing_eid, new_eid, existing_eid
+                    attr,
+                    unique_type,
+                    value,
+                    entity_name(*existing_eid),
+                    entity_name(*new_eid),
+                    entity_name(*existing_eid)
                 )
             }
 
@@ -284,7 +306,9 @@ impl fmt::Display for MentatError {
                      but this transaction contains {} assertions for entity {}. \
                      Cardinality-one attributes can only have a single value per entity. \
                      Either remove duplicate assertions or change the attribute to :db.cardinality/many.",
-                    attr, count, entity
+                    attr,
+                    count,
+                    entity_name(*entity)
                 )
             }
 
@@ -297,7 +321,10 @@ impl fmt::Display for MentatError {
                 write!(
                     f,
                     ":db.fn/cas failed on entity {} attribute {}: expected {}, found {}",
-                    entity, attr, expected, actual
+                    entity_name(*entity),
+                    attr,
+                    expected,
+                    actual
                 )
             }
 
@@ -457,11 +484,17 @@ impl fmt::Display for MentatError {
                 )
             }
 
-            Self::SerializationFailure { message, attempt } => {
+            Self::ValueTooLarge {
+                attr,
+                bytes,
+                message,
+            } => {
                 write!(
                     f,
-                    ":db.error/serialization-failure Serialization failure on attempt {}: {}",
-                    attempt, message
+                    ":db.error/value-too-large The value of {attr} ({bytes} bytes) is too large to \
+                     store. A string, keyword, or bytes value is part of an index, so it can have \
+                     about 2,600 bytes after compression. Keep larger content outside the store, \
+                     or in several values. PostgreSQL: {message}"
                 )
             }
 
@@ -547,7 +580,7 @@ impl MentatError {
             Self::StoreNotFound { .. } => ":db.error/store-not-found",
             Self::InvalidStoreName { .. } => ":db.error/invalid-store-name",
             Self::CannotDropDefaultStore => ":db.error/cannot-drop-default-store",
-            Self::SerializationFailure { .. } => ":db.error/serialization-failure",
+            Self::ValueTooLarge { .. } => ":db.error/value-too-large",
             Self::Internal { .. } => ":db.error/internal",
         }
     }

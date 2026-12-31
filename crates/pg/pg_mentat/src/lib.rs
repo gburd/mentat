@@ -193,7 +193,9 @@ extension_sql!(
     ON CONFLICT (name) DO NOTHING;
 
     -- Sequences for lock-free entity ID allocation (replaces UPDATE-based locking)
-    -- CACHE 100 pre-allocates IDs per connection for high concurrency.
+    -- CACHE pre-allocates entity IDs per connection for high concurrency. Not
+    -- transaction ids: a transaction draws its id once it holds the locks on
+    -- what it writes, and a later one must get a larger id (write_locks.rs).
     -- MINVALUE/MAXVALUE bound each sequence to its partition band so an
     -- exhausted partition fails loud rather than silently issuing ids that
     -- collide with the next partition's space. Bands are disjoint, monotonic,
@@ -203,7 +205,7 @@ extension_sql!(
     CREATE SEQUENCE IF NOT EXISTS mentat.partition_user_seq
         START WITH 1000001 MINVALUE 1000001 MAXVALUE 999999999999 CACHE 100;
     CREATE SEQUENCE IF NOT EXISTS mentat.partition_tx_seq
-        START WITH 1000000000001 MINVALUE 1000000000000 MAXVALUE 1999999999999 CACHE 100;
+        START WITH 1000000000001 MINVALUE 1000000000000 MAXVALUE 1999999999999 CACHE 1;
 
     INSERT INTO mentat.transactions (tx, tx_instant)
     VALUES (1000000, '2025-01-01T00:00:00Z')
@@ -900,6 +902,8 @@ mod security_tests;
 mod speculative_transaction_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod stress_scale_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod subscription_filter_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod tempid_not_an_entity_tests;
 #[cfg(any(test, feature = "pg_test"))]

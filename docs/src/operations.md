@@ -15,20 +15,15 @@ accessors and autovacuum defaults described here is **1.4.0**.
 
 Each `mentat.t()` call does, regardless of batch size:
 
-1. Allocate a transaction id (`nextval` on the tx sequence) and insert
-   the `mentat.transactions` row + the `:db/txInstant` datom.
-2. Parse the EDN, resolve idents / tempids, validate constraints.
-3. Per **cardinality-one** datom, look up the current value to decide
-   assert / replace / skip.
+1. Parse the EDN and resolve idents and tempids.
+2. Lock what it writes and look up the current values, to resolve lookup refs
+   and upserts, check constraints, and decide assert / replace / skip: a few
+   SELECTs per touched type table, whatever the number of datoms.
+3. Draw a transaction id and insert the `mentat.transactions` row + the
+   `:db/txInstant` datom.
 4. Batch-insert the new datom rows (one INSERT per touched type table).
 
-Step 3 used to run a **9-way `UNION ALL`** probe per datom. As of 1.4.0
-it is a single indexed lookup on the one narrow table matching the
-value's type — a measured **~1.8× speedup** on a cardinality-one
-re-assertion workload (6.2 s → 3.4 s for 2000 calls in the project's
-microbenchmark).
-
-The residual per-call floor (~1–2 ms in that benchmark; higher under
+The per-call floor (~1–2 ms in the project's benchmark; higher under
 production latency and replication) is **tx allocation + the txInstant
 datom + savepoint setup**. It is *fixed per call*, so the way to amortize
 it is fewer, larger transactions — not smaller batches.
@@ -532,6 +527,139 @@ sequence to `GREATEST(intended_ceiling, current_head)` — never below the
 live head — so an overflowed store keeps working. Do not stop at 1.5.6 on
 a store whose sequences may have overflowed.
 
+### Transaction ids out of order (before 1.23.0)
+
+Up to 1.22.0, sessions drew transaction ids in blocks of 100, before they took
+their locks. When two sessions took turns changing one fact, the later change
+could get the smaller id. The current state is right in such a store, but its
+history isn't: `asOf` can return several values of a cardinality-one attribute,
+or a value that had been replaced, and `since` and history list the changes in
+the wrong order. Any store that several sessions wrote to can have this. 1.23.0
+stops it for new writes; it leaves what is already in the log alone.
+
+`mentat.verify_current_projection(store_id)` counts the facts whose newest log
+row disagrees with the current state, for any store (`mentat.stores` has the
+ids; 0 is the default store). To list and repair them:
+
+```sql
+SELECT * FROM mentat.repair_tx_order('default');          -- a dry run: lists
+-- back up, then (writers of the store wait until COMMIT):
+BEGIN;
+SELECT mentat.rebuild_current_projection(0);              -- first, see below
+SELECT * FROM mentat.repair_tx_order('default', false);
+SELECT mentat.verify_current_projection(0);               -- 0, or see below
+COMMIT;
+```
+
+For each entity and attribute (or value, for cardinality-many) whose history
+can't have happened in the order of its ids, the repair looks for an order that
+can: each change starts from the state the one before it left, and the last
+leaves the current value. It then gives the changes the same ids in that order.
+No id is added or removed, and no other fact changes. Know what that means:
+
+- the order is a possible one, not always the one that happened. If a value
+  came back (1, 2, 1, 3), several orders can fit, and it takes one of them;
+- a change can move to another of the transactions that changed the same fact.
+  A `tx` your application stored next to a fact, or the annotations of a
+  transaction, can then belong to a different change of that fact.
+
+Two sessions could also log one change of a cardinality-many value twice. Then
+the repair deletes the spare rows, which recorded no change.
+
+A fact it reports as `skipped` has rows missing from its log, so no order fits:
+its current value and its history stay as they are. It doesn't list a current value that
+the log has never asserted: the rebuild removes that.
+
+The values of an attribute that was ever `:db.cardinality/many` are repaired one by
+one, also if it is `:db.cardinality/one` now: it could rightly hold several of them.
+
+#### Ambiguous facts
+
+If a fact's log makes sense in the order of its ids, but ends at another state than
+the current one, the ids can't tell which side is right. The repair changes nothing
+then. A dry run and a real run both list the fact with the two readings, and
+`rebuild_current_projection` names it in its `WARNING`:
+
+```text
+ entity  | attribute | value | action
+---------+-----------+-------+--------------------------------------------------------------
+ 1000004 | :p/tag    | "x"   | ambiguous: by the log it is live, by the current state it is not live
+```
+
+Once you know which side to believe, for the whole store, say so:
+
+```sql
+SELECT * FROM mentat.repair_tx_order('default', true, trust => 'current');  -- a dry run
+```
+
+- `trust => 'current'`: the current state is right. This is likely for a store that
+  several sessions wrote to before 1.23.0, where nobody changed the `current_<type>`
+  tables by hand. For a value of a cardinality-many attribute, the repair **deletes** the
+  log rows that contradict it. For a cardinality-one attribute it changes nothing, and
+  reports the fact as `skipped`: settle that one alone, as below.
+- `trust => 'log'`: the log is right. This is likely if rows of the `current_<type>`
+  tables were lost, for example by a partial restore. The repair changes the current
+  state, and deletes only log rows that recorded no change.
+
+To settle one fact only, write it in two transactions: first the opposite of what
+you want (retract the value that should be live, or assert the one that should not),
+then what you want. A write that changes nothing by the current state isn't logged,
+so the second one alone can leave the log as it was.
+
+#### Excised entities that the log still has
+
+Up to 1.22.0, `mentat_excise` could miss what another session was writing on the entity
+at that moment. The current state shows nothing of it, but the rows are still in the
+log, where `asOf` and history queries find them, and a rebuild made them current again.
+Since 1.23.0 an excision waits for such writers, and a rebuild or a repair of the store
+(`mentat.rebuild_current_projection`, `mentat.repair_tx_order`) makes no fact current
+that is left of an entity in `mentat.excision_log`:
+
+- If everything the log has on the entity is older than its excision, a real run deletes
+  it, as the excision should have, and says so in a `NOTICE`. It goes by the time of the
+  transactions, and only if no transaction with a smaller id has a later time.
+- If some of it can be newer, it may have been written on purpose. It stays out of the
+  current state and in the log, `verify_current_projection` counts it, and a `WARNING`
+  names the entities. If it is left from before the excision, excise them again:
+
+  ```sql
+  SELECT mentat_excise(ARRAY[1000004], 'default');
+  ```
+
+  This deletes all that the store has on these entities. If you did write it later,
+  assert it again, which makes it current.
+
+If you ever excised data that has to be gone, for example personal data, run
+`SELECT * FROM mentat.repair_tx_order('<store>')` after the upgrade. It is a dry run,
+and its messages name every such entity. An excision counts for the store that has its
+`store_name` now. If you renamed the store since then with 1.22.0, nothing is deleted,
+and the `WARNING` names only entities on which the log and the current state differ:
+excise the ids that `mentat.excision_log` has under the old name again.
+
+#### What a rebuild does
+
+`mentat.rebuild_current_projection(store_id)` repairs the current-state tables
+from the log, and is safe on such a store. It changes only what the log proves: a
+fact that was asserted and never retracted is live (unless its entity was
+[excised](#excised-entities-that-the-log-still-has)), and one that was never
+asserted is not. Where a fact was asserted and retracted, and its newest log row
+disagrees with the current state, it keeps the current state and names the fact
+in a `WARNING`, with what each side says. `repair_tx_order` settles most of those,
+and lists the rest (see above). Up to 1.22.0 the newest row won, so rows lost from
+the current-state tables came back, but so did replaced values. To get lost rows
+back now, run `repair_tx_order` with `trust => 'log'` after it.
+
+Plan for the time, since every writer of the store waits during both. Measured on a
+c7i.8xlarge: a rebuild of 2 million log rows took 9 s. A real run of the repair with
+200,000 facts to repair took 40 s and 1.1 GB of memory in its session (a dry run 10 s
+and 0.13 GB). A dry run and `verify_current_projection` (3 s) hold off no one.
+
+Up to 1.22.0 `rebuild_current_projection` went by the newest row, so on a store
+that several sessions wrote to it could make replaced values current: don't run
+that version there. If somebody did, a cardinality-one attribute can have several
+current values, and `repair_tx_order` finds the right one from the log. For a
+cardinality-many attribute nothing can tell.
+
 ## 7. Automatic index management
 
 `mentat_tune_indexes(dry_run BOOLEAN DEFAULT true)` adds indexes where
@@ -722,3 +850,66 @@ foreign key pointing at it, a column type of its own, or an index, CHECK
 constraint or statistics object that uses a non-superuser's function,
 operator or type. For a skipped store, run `mentat_excise` again on the
 ids `mentat.excision_log` lists after the upgrade.
+
+## 10. Upgrading to 1.23.0
+
+A session keeps the library it has loaded until it ends, also when the file on disk is a
+new one. The library of 1.22.0 and before draws transaction ids too early, so two
+sessions that have it can write history out of order
+([above](#transaction-ids-out-of-order-before-1230)). So after the update, a write fails
+in a session that still has it, and the session has to reconnect. In this order, no write
+fails:
+
+1. Install the new package.
+2. Reconnect every session: restart the application or its connection pool, and mentatd,
+   or end the sessions with `pg_terminate_backend`. If pg_mentat is in `shared_preload_libraries`,
+   restart the server: there, a new session gets the library that the server has loaded.
+   The new library runs the 1.22.0 catalog, so you can take the next step at any time.
+3. Run `ALTER EXTENSION pg_mentat UPDATE`.
+4. If you have subscriptions or `on_write` views, run
+   `SELECT mentat.restore_triggers();` ([SQL functions](sql-functions.md)).
+
+**A session that still has the old library after the update** can read, and every
+function that writes fails there with SQLSTATE 42883 and PostgreSQL's own message:
+
+```text
+ERROR:  could not find function "mentat_transact_wrapper_pg_mentat_was_upgraded_reconnect" in file "/usr/lib/postgresql/17/lib/pg_mentat.so"
+```
+
+The first part of the name is that of the function you called, here `edn_t`. It is the
+same for a write from a view, a trigger, a PL/pgSQL function, or a prepared statement.
+Nothing is written; reconnect. (If new sessions fail too, the server has preloaded the
+old library: restart it.) A statement that was already running when the update committed
+still ends normally. The old package can't run the upgraded catalog for the same reason:
+to go back to 1.22.0, restore a backup. This lists such sessions, on Linux, for a superuser:
+
+```sql
+SELECT a.pid, a.usename, a.application_name, a.backend_start
+  FROM pg_stat_activity a
+ WHERE a.datname = current_database() AND a.backend_type = 'client backend'
+   AND pg_read_file('/proc/' || a.pid || '/maps') ~ 'pg_mentat\.so \(deleted\)';
+```
+
+Between steps 1 and 3, an old and a new session write to one store in turns: each waits
+for the other's transaction to end, whatever the two write. That keeps their history
+right, but it is slow, and two such sessions that write to the same two stores in
+opposite order, in one transaction each, can deadlock.
+
+**The update** itself has to run in a session you open after installing the package. In
+one that has the old library, it fails with `could not find function
+"start_rebuild_wrapper"`, and changes nothing.
+
+From 1.19.1 or later it takes milliseconds once no transaction that wrote to a store is
+open. It waits for such a moment for up to 30 s, and gets it beside clients that write
+without a pause, if their transactions are short: with 16 of them, 10 ms each, it took
+half a second. While it tries, a write or a query waits 0.25 s for it at most. If a
+transaction that wrote to a store stays open for the 30 s, the update fails with SQLSTATE
+55P03, `the stores stayed busy`, and changes nothing. End that transaction, or stop the
+writers, and run it again. It can also fail so if a transaction that has only read stays
+open, and others write to several stores each: end the one that reads.
+
+From 1.18.0, stop the writers for the update. The update runs the 1.18.0 to 1.19.1 step first
+([section 9](#9-upgrading-to-1190)), which needs a moment without any reader or writer
+of a store and gives up after 30 s (`could not lock the stores' tables`): four clients
+that write without a pause are enough to keep it out. If a transaction is open that
+wrote to a store and was rolled back to a savepoint, the update fails as well, at once.

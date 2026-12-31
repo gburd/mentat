@@ -60,6 +60,22 @@ Execute a transaction. Returns a JSON transaction report:
  "schema_changed": false, "datoms_asserted": 2, "datoms_retracted": 0}
 ```
 
+Each `v` in `tx-data` says its type:
+
+| Type | Example |
+|------|---------|
+| ref, long | `42` |
+| boolean | `true` |
+| keyword | `":status/open"` |
+| string | `"plain"`, or `{"_t": "string", "v": ":looks/like-a-keyword"}` if it starts with `:` (since 1.23.0) |
+| double | `{"_t": "double", "v": 2.5}`; NaN and the infinities have a string: `{"_t": "double", "v": "NaN"}`, `"Infinity"`, `"-Infinity"` (since 1.23.0) |
+| instant | `{"_t": "inst", "v": 1714000000000000}`, in microseconds since 1970 |
+| uuid | `{"_t": "uuid", "v": "550e8400-e29b-41d4-a716-446655440000"}` |
+| bytes | `{"_t": "bytes", "v": "00ff"}`, in hex (a plain string before 1.23.0) |
+
+`mentat_with` returns the same report. It is always valid JSON (before 1.23.0 a
+NaN, a control character, or a tempid with a quote broke it).
+
 `datoms_asserted` / `datoms_retracted` count the datoms the transaction wrote,
 leaving out its `:db/txInstant`; both are 0 when the transaction changed
 nothing (e.g. it re-asserted values already there). The embedded engine's
@@ -78,14 +94,46 @@ two new entities claiming one unique value, or a write racing a many-to-one
 alteration can both commit and leave two live values. See "Transaction
 isolation" in `crates/pg/pg_mentat/sql/README.md`.
 
-Three things read the database before those locks are taken: a transaction
-function (`:db/fn`) while it builds its tx-data, `:db/retractEntity` when it
-lists the entity's datoms, and a lookup ref (`[:attr value]`) when it
-resolves. Under READ COMMITTED they can act on a value another transaction
-is changing: a tx-function increment that returns a plain assertion loses
-updates, and a write that races a `retractEntity` can survive it. Run
-read-modify-write through them at SERIALIZABLE (and retry on 40001), or
-have the tx-function return a `:db/cas`, which is compared after the locks.
+The entity a lookup ref (`[:attr value]`) or an upsert names is looked up under
+those locks (since 1.23.0): it still has that value when the transaction commits.
+`:db/retractEntity` retracts what the entity holds once the transactions that are
+changing one of its values have ended. It doesn't keep others from adding to the
+entity: a concurrent transaction that names it by its entity id, or by an ident, can
+give it another value of a cardinality-many attribute, a value of an attribute it had
+none of, or a new ref to it, and that stays.
+One that names it by a lookup ref waits, and then finds no such entity.
+
+A transaction that calls
+a transaction function (`:db/fn`), or retracts a `:db/ident`, has the store to
+itself: it waits for the store's open transactions, and later ones wait for it.
+So a transaction function that reads a value and returns a plain assertion of
+a new one loses no update, as in Datomic. If one takes long, or your own
+transaction stays open after it, every other writer of the store waits.
+
+A serialization failure (SQLSTATE 40001) or a deadlock (40P01) is PostgreSQL's
+own error: retry the whole transaction. `edn_t` doesn't retry by itself.
+
+One call in a transaction of its own (autocommit) that changes no schema can't
+deadlock with others like it. A transaction with several calls holds the locks of
+the first while it waits for those of the next, so it can. To avoid that:
+
+- write in the same order everywhere, entities and stores;
+- change the schema, call a transaction function, retract a `:db/ident`, or run
+  `mentat_excise` in the first call, or in a transaction of its own. Each of
+  these needs the store more or less to itself, so after a write in the same
+  transaction it waits for others that can be waiting for that write;
+- don't retract, in a later call, the value by which other transactions look the
+  entity up;
+- better, put everything in one call: its items can be about any number of
+  entities.
+
+And retry on 40P01 all the same.
+
+A trigger on a store's tables can call `t()` or `edn_t` itself, on any store. It
+can't change a fact that the transaction that fired it is writing.
+
+The transaction gets its id (`basis-t`) once it holds its locks. See
+[Transaction IDs](time-travel.md#transaction-ids) for the order that gives.
 
 ```sql
 SELECT mentat.t('[
@@ -354,13 +402,25 @@ SELECT mentat_excise(ARRAY[1000042, 1000043]::BIGINT[]);
 SELECT mentat_excise(ARRAY[1000042]::BIGINT[], 'acme', 'GDPR request 17');
 ```
 
+Excision waits for the store's open transactions to end, and writes to the
+store wait until the excising transaction ends, so nothing an open transaction
+wrote on the entities survives a reported success (since 1.23.0). A write that
+was waiting then runs as if it had started after the excision: a lookup ref to
+an excised entity no longer resolves, but a write that names the entity by its
+entid creates new data on it. It must run under READ COMMITTED and fails with
+`:db.error/excision-isolation` otherwise. Reads don't wait.
+
+An excision by an earlier version could leave behind what another session was writing:
+[Excised entities that the log still has](operations.md#excised-entities-that-the-log-still-has)
+says how to find and delete it.
+
 Excision deletes the entities' datoms from the log and from the current-state
 projection, their text from the store's fulltext table, their rows in the
 default store's vector and geometry tables, and an excised enum entity's
-`:db/ident`, all in the calling transaction. A materialized view
-(`materialize`, or any `CREATE MATERIALIZED VIEW` over the store) keeps the
-rows it computed until it is refreshed: run `refresh(store, view)` for each
-one after excising. Before 1.19.0 excision left the current-state projection
+`:db/ident`, all in the calling transaction. It refreshes the store's `on_write`
+views (since 1.23.0). Any other materialized view (`materialize`, or any
+`CREATE MATERIALIZED VIEW` over the store) keeps the rows it computed until it
+is refreshed: run `refresh(store, view)` for each one after excising. Before 1.19.0 excision left the current-state projection
 in place, so queries, `pull` and `entity` still returned the excised values.
 
 PostgreSQL itself can still hold copies of excised values for a while. The
@@ -371,9 +431,9 @@ those tables can see them. To clear them at once, run `VACUUM ANALYZE` on the
 store's `datoms_<type>_new`, `current_<type>` and fulltext tables after
 excising. WAL and existing backups keep their copies until they expire.
 
-Excision sends no subscription notification. A `subscribe` listener keeps the
-last payload it received, which can include the excised values, until the
-next transaction on the store sends a new one.
+Every subscription of the store sends a notification after an excision (since
+1.23.0). Before, a `subscribe` listener kept the last payload it had received,
+which can include the excised values, until a later transaction sent a new one.
 
 ---
 
@@ -382,12 +442,19 @@ next transaction on the store sends a new one.
 ### `mentat.subscribe(store, name, query [, token_only])`
 
 Subscribe to changes matching a Datalog query pattern. Uses PostgreSQL `LISTEN`/`NOTIFY`:
-the channel is `mentat_<name>`. After each write to the store whose result
-differs from the last one this session sent, the payload is the query
-result as JSON. PostgreSQL limits a payload to just under 8000 bytes; a
-larger result is sent as a token instead (`{"tx": T, "hash": H,
-"too_large": true}`, see below), so the write still succeeds and the
-listener re-runs the query.
+the channel is `mentat_<name>`. After each transaction that can change it (see
+below), the payload is the query result as JSON, whether it changed or not.
+
+The payload is the result as the writing transaction saw it. If two transactions
+overlap, neither sees the other's changes, so no payload has both, not even the
+last one. A listener that needs the current result has to run the query again when
+it hears something, as with `token_only` (see below); then it always ends up with
+it. (Before 1.23.0 it could miss that too: a session skipped a result equal to the
+last one it had sent itself.)
+
+PostgreSQL limits a payload to just under 8000 bytes; a larger result is sent as
+a token instead (`{"tx": T, "hash": H, "too_large": true}`, see below), so the
+write still succeeds and the listener re-runs the query.
 
 ```sql
 SELECT mentat.subscribe('default', 'new_people',
@@ -396,6 +463,44 @@ SELECT mentat.subscribe('default', 'new_people',
 -- In another session:
 LISTEN mentat_new_people;
 ```
+
+**If the query fails, the write fails.** Each write runs the query, so `subscribe`
+runs it once, and refuses one that fails: with an `:in` clause (there is nobody to give
+the inputs), or with an attribute the store doesn't have (since 1.23.0). A query can
+still break later. A transaction that breaks it, by renaming its attribute or by data
+it can't take, fails itself and changes nothing. If its result outgrows
+`mentat.max_result_rows` or a time or disk limit, every transaction that runs it fails
+until you raise the limit or remove the subscription. The error names the subscription
+and the `unsubscribe` call that removes it.
+
+**Which transactions notify.** One that changed an attribute the query reads, whether
+the result changed or not, and one that changed the schema or a `:db/ident`. So do
+`mentat_excise`, `mentat.rebuild_current_projection`, and a real run of
+`mentat.repair_tx_order`. Other repairs, and statements of your own on the store's
+tables, don't: run `DELETE FROM mentat.datoms WHERE false` after them (the view in
+the store's schema), which notifies every subscription of the store. A trigger of your
+own that writes to the store with `t()`, or through its `datoms` view, notifies. One
+that writes to its `datoms_<type>_new` or `current_<type>` tables directly doesn't,
+unless the transaction that fired it notifies anyway (before 1.23.0 each one did): let
+it run that `DELETE` after its write. Since
+1.23.0 a transaction that changed only other attributes sends nothing. It isn't
+known which attributes a query reads if it has a pull, a variable or an entity id
+in the place of an attribute, or a search function other than `fulltext`; then every
+transaction notifies, and so does every one at REPEATABLE READ or SERIALIZABLE.
+
+**What it costs writers.** PostgreSQL lets transactions that notify commit one at a
+time, each with its own flush of the log to disk. So all transactions that notify,
+in the whole database, together commit at the rate of one session: about 1,000 a
+second on a disk that flushes in 1 ms, however many clients write. Others are not
+held up. Measured with 24 clients and one subscription: 8,690 writes a second to an
+attribute the query doesn't read, 990 to one it does.
+
+If that is too slow, name only the attributes you need in the query. Or set
+`synchronous_commit = off` for those writers: they reached 16,800 a second then.
+The risk is that a crash of the server loses the last transactions, up to about
+three times `wal_writer_delay` (0.6 s by default), although the client was told that
+they had committed. What is left is consistent: no transaction is lost in part, and
+the store isn't damaged.
 
 **Who receives it.** PostgreSQL has no access control on `LISTEN`: every
 role that can connect to the database can `LISTEN mentat_<name>` and gets
@@ -411,11 +516,44 @@ SELECT mentat.subscribe('acme', 'payroll', '[:find ?n :where [_ :p/name ?n]]',
 
 The payload is then `{"tx": T, "hash": H}`: `tx` is the id of the
 transaction's last `t()` / `edn_t()` on this store, `hash` the md5 of the
-result's JSON text. `tx` is null when the write was a plain statement on
+result's JSON text: if it is the one you had last, the result hasn't changed.
+`tx` is null when the write was a plain statement on
 the store's `datoms` view in a transaction that called neither on this
 store. The listener re-runs the query itself, with its
 own privileges. The channel name, and so the subscription name, is still
 visible to every listener.
+
+### `mentat.restore_triggers()`
+
+Make the triggers of all subscriptions and `on_write` views again, and renew
+their functions. Returns how many subscriptions and views have theirs, and
+says in a WARNING which ones it can't restore. Since 1.23.0. Run it
+
+- after restoring a dump. The default store's triggers are on `mentat.datoms`,
+  which belongs to the extension, so `pg_dump` leaves them out. Until then its
+  subscriptions send nothing and its `on_write` views keep their old rows;
+- once after `ALTER EXTENSION pg_mentat UPDATE`, for the functions of the new
+  version.
+
+It runs the query of each, and refreshes the views. One whose query fails it names in
+a WARNING, with the call that removes it, and goes on. (Before 1.23.0 `subscribe` took
+any query.) That one gets no trigger if it has none, but one that is there stays, and
+writes keep failing until you remove the subscription or view. An error that isn't the
+query's own (a cancel, a timeout, a missing privilege) ends the call, and nothing has
+changed.
+
+```sql
+SELECT mentat.restore_triggers();
+```
+
+It waits for the open writers of every store that has a subscription or an `on_write`
+view, one store after the other by `store_id`, and holds off new ones until its
+transaction ends. So call it on its own, not in a longer transaction. Queries go on,
+except those of an `on_write` view itself. A transaction that writes to several such
+stores in another order can deadlock with it (SQLSTATE 40P01): retry the one that failed.
+
+The caller must own the functions (whoever called `subscribe` and
+`materialize`), or be a superuser.
 
 ### `mentat.unsubscribe(store, name)`
 
@@ -425,9 +563,19 @@ Remove a subscription.
 
 ## Materialized View Functions
 
-### `mentat.materialize(store, name, query)`
+### `mentat.materialize(store, name, query [, refresh_policy])`
 
 Create a materialized view from a Datalog query for faster repeated access.
+With the policy `'manual'` (the default) it keeps its rows until you call
+`refresh`. With `'on_write'` every transaction that writes to the store
+refreshes it, by running the whole query again. If that fails, so does the
+transaction, with an error that names the view and the `drop_matview` call that
+removes it.
+
+The name of an `on_write` view has at most 40 characters, and can't differ from
+another one of the store only in case (since 1.23.0): two such views shared one
+trigger, so one of them was never refreshed. `restore_triggers()` names the
+views from before that do.
 
 ```sql
 SELECT mentat.materialize('default', 'active_users',

@@ -104,3 +104,53 @@ fn the_1_23_0_edge_has_the_fresh_edn_operators() {
         assert!(edge.contains(s), "{s}");
     }
 }
+
+/// The 1.22.0 -> 1.23.0 upgrade replaces each function with the definition a
+/// fresh install gets.
+#[test]
+fn the_1_23_0_edge_has_the_fresh_definitions() {
+    let edge = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
+    // From CREATE to the end of the body's closing dollar quote.
+    let def = |s: &'static str, name: &str| -> &'static str {
+        let start = s
+            .find(&format!("CREATE OR REPLACE FUNCTION {name}("))
+            .unwrap_or_else(|| panic!("no {name}"));
+        let body = start + s[start..].find("\nAS $").expect("body") + 4;
+        let tag_len = s[body + 1..].find('$').expect("tag") + 2;
+        let tag = &s[body..body + tag_len];
+        let end = body + tag_len + s[body + tag_len..].find(tag).expect("end of body");
+        &s[start..end]
+    };
+    for (fresh, names) in [
+        (
+            include_str!("../sql/23_operational_accessors.sql"),
+            &["mentat.current"][..],
+        ),
+        (
+            include_str!("../sql/24_current_projection.sql"),
+            &[
+                "mentat.rebuild_current_projection",
+                "mentat.verify_current_projection",
+            ][..],
+        ),
+        (
+            include_str!("../sql/29_pg_turbovec_helpers.sql"),
+            &["mentat.create_turbovec_index"][..],
+        ),
+    ] {
+        for name in names {
+            assert_eq!(def(edge, name), def(fresh, name), "{name}");
+        }
+    }
+}
+
+/// The upgrade to 1.23.0 gives the functions that write their new C symbols as a fresh
+/// install does, after everything else: a definition that came later would undo it.
+#[test]
+fn the_1_23_0_edge_ends_with_the_write_symbols() {
+    let block = |s: &'static str| &s[s.find("DO $write_symbols$").expect("the block")..];
+    assert_eq!(
+        block(include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql")),
+        block(include_str!("../sql/27_dump_config.sql"))
+    );
+}

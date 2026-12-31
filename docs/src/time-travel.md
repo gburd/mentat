@@ -8,9 +8,27 @@ This immutable history enables temporal queries -- looking at the database as it
 
 ### Transaction IDs
 
-Every transaction is assigned a monotonically increasing 64-bit integer (`tx`). Transaction IDs serve as both:
-- A unique identifier for the transaction
-- A logical timestamp (total ordering of all changes)
+Every transaction has a 64-bit integer id (`tx`), larger than the id of every
+transaction whose changes it could see or replace. Per fact, ids are in the
+order in which the changes took effect: if two transactions assert or retract
+the same `[entity attribute value]`, or change the same cardinality-one
+attribute of one entity, the later one has the larger id. So `asOf`, `since`
+and history are right for every fact: `asOf` never shows two values of a
+cardinality-one attribute, or a value that had been retracted by then.
+
+Between transactions that have nothing in common the order is not the order of
+their commits. Writers of different facts run at the same time, and the one that
+commits first can have the larger id. A reader that takes the newest `tx` it can
+see and later asks for `asOf` that `tx` can therefore see a transaction with a
+smaller id that was still open the first time. Datomic runs one transaction at a
+time, so there this can't happen. If you need it, for example to page through
+changes with `since`, serialize the writers yourself: take one advisory lock of
+your own at the start of each writing transaction, and hold it to the end.
+
+Before 1.23.0, sessions drew ids in blocks of 100 and before they took their
+locks, so the ids of one fact could be out of order. See
+[Operations](operations.md#transaction-ids-out-of-order-before-1230) for how to
+find and repair such history.
 
 ### Basis-t
 

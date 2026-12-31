@@ -594,7 +594,7 @@ SELECT mentat.attribute_values(':person/name');
 
 ### mentat.retract_entity
 
-Retract all facts about an entity (generating individual retraction datoms).
+Retract all facts about an entity: the same as `[[:db/retractEntity eid]]`, so its `:db/isComponent` children go too, and so do the refs other entities have to it.
 
 ```sql
 mentat.retract_entity(entity_id BIGINT) -> BIGINT
@@ -605,7 +605,7 @@ SELECT mentat.retract_entity(10042);
 -- Returns: 5  (number of facts retracted)
 ```
 
-This differs from `[:db/retractEntity eid]` in that it generates individual `[:db/retract ...]` operations for each fact, giving a more explicit retraction trail.
+The count includes the children's facts and the refs to the entity. An entity with no facts is `:db.error/nothing-to-retract`.
 
 ---
 

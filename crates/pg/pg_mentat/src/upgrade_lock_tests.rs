@@ -5,6 +5,9 @@
 // started in between. test/upgrade_with_writers.sh runs the real ALTER
 // EXTENSION UPDATE against a writer loop.
 //
+// The 1.22.0 -> 1.23.0 upgrade locks each store's sequence of transaction ids the
+// same way (its $txseq$ block).
+//
 // Each case runs in a database of its own, through two dblink sessions: the
 // other tests share the test database and lock its mentat tables. Skipped
 // (passes) without dblink.
@@ -241,5 +244,109 @@ mod tests {
                 .expect("drain");
         }
         finish("mentat_ul_short");
+    }
+
+    /// The DO $txseq$ block of the 1.22.0 -> 1.23.0 script.
+    fn sequence_block() -> &'static str {
+        const SCRIPT: &str = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
+        let start = SCRIPT.find("DO $txseq$").expect("block");
+        let end = SCRIPT[start..].find("$txseq$;").unwrap() + start + "$txseq$;".len();
+        &SCRIPT[start..end]
+    }
+
+    /// CACHE of the two stores' transaction id sequences.
+    fn caches() -> String {
+        get(
+            "up",
+            "SELECT string_agg(cache_size::text, ',') FROM pg_sequences \
+              WHERE sequencename = 'partition_tx_seq'",
+        )
+    }
+
+    /// Writers never pause: each transaction starts before the one before it has
+    /// ended. Two of them, so that one is open at all times, and each writes to the
+    /// stores in the order opposite to the upgrade's. The block still gets in, and no
+    /// writer fails.
+    #[pg_test]
+    fn sequence_block_gets_in_beside_steady_writers() {
+        if !setup("mentat_ul_steady") {
+            return;
+        }
+        for s in ["mentat", "mentat_lk_named"] {
+            on(
+                "up",
+                &format!("ALTER SEQUENCE {s}.partition_tx_seq CACHE 100"),
+            );
+        }
+        let conn = text(
+            "SELECT pg_catalog.format('dbname=mentat_ul_steady port=%s host=%s', \
+               current_setting('port'), split_part(current_setting('unix_socket_directories'), ',', 1))",
+        );
+        Spi::run(&format!("SELECT dblink_connect('rd2', '{conn}')")).expect("connect");
+        on("rd2", "SET search_path TO mentat, public");
+        // 15 ms of other work in each transaction, for 4 s.
+        for c in ["rd", "rd2"] {
+            on(
+                c,
+                "CREATE PROCEDURE pg_temp.write() LANGUAGE plpgsql AS $$ BEGIN \
+                   FOR i IN 1..200 LOOP \
+                     PERFORM t('lk_named', '[{:db/doc \"w\"}]'); PERFORM t('default', '[{:db/doc \"w\"}]'); \
+                     PERFORM pg_sleep(0.015); COMMIT; \
+                   END LOOP; END $$",
+            );
+            Spi::run(&format!(
+                "SELECT dblink_send_query('{c}', 'CALL pg_temp.write()')"
+            ))
+            .expect("send");
+        }
+        Spi::run("SELECT pg_sleep(0.2)").expect("sleep");
+        let started = std::time::Instant::now();
+        on("up", sequence_block());
+        let took = started.elapsed().as_secs_f64();
+        let writing: i32 = Spi::get_one("SELECT dblink_is_busy('rd') + dblink_is_busy('rd2')")
+            .unwrap()
+            .unwrap();
+        for c in ["rd", "rd2"] {
+            // One result and the end of the results; an error of the writer raises here.
+            for _ in 0..2 {
+                Spi::run(&format!(
+                    "SELECT count(*) FROM dblink_get_result('{c}') AS t(r TEXT)"
+                ))
+                .expect("a writer failed");
+            }
+        }
+        let caches = caches();
+        Spi::run("SELECT dblink_disconnect('rd2')").expect("close");
+        finish("mentat_ul_steady");
+        assert_eq!(caches, "1,1");
+        assert_eq!(
+            writing, 2,
+            "the writers were done before the block, after {took} s"
+        );
+    }
+
+    /// The first step from 1.18.0 has locked every table of the stores, and an open
+    /// transaction still holds a sequence. Every reader and writer waits for the
+    /// upgrade then, so it gives up at once.
+    #[pg_test]
+    fn sequence_block_gives_up_at_once_when_everybody_waits() {
+        if !setup("mentat_ul_chain") {
+            return;
+        }
+        on("rd", "BEGIN");
+        get("rd", "nextval('mentat_lk_named.partition_tx_seq')");
+        on("up", "BEGIN");
+        on("up", &lock_block(30));
+        let started = std::time::Instant::now();
+        let err = capture("up", sequence_block());
+        let took = started.elapsed().as_secs_f64();
+        on("up", "ROLLBACK");
+        on("rd", "COMMIT");
+        finish("mentat_ul_chain");
+        assert!(
+            err.starts_with("55P03 pg_mentat upgrade: the stores stayed busy"),
+            "{err}"
+        );
+        assert!(took < 2.0, "gave up after {took} s");
     }
 }

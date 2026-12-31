@@ -1,10 +1,17 @@
 use crate::error::MentatError;
-use crate::functions::materialized_views::validate_view_store;
-use crate::functions::store_management::{get_schema_for_store, quote_ident};
+use crate::functions::materialized_views::{
+    create_datoms_trigger, create_refresh_function, create_refresh_trigger, validate_view_name,
+    validate_view_store, IS_QUERY_ERROR,
+};
+use crate::functions::store_management::{get_schema_for_store, lock_store_by_name, quote_ident};
+use crate::functions::transact::with_settings;
+use crate::functions::write_locks::{lock_store, StoreUse};
+use edn::query::{Element, FindSpec, FnArg, OrWhereClause, PatternNonValuePlace, WhereClause};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::JsonB;
 use serde_json::json;
+use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
 // Validation helpers
@@ -179,14 +186,99 @@ fn dollar_tag(body: &str) -> String {
         .expect("some tag is free")
 }
 
+/// What a token-only subscription's trigger function has where others have
+/// "IF false". `restore_triggers` looks for it.
+const TOKEN_ONLY_TEST: &str = "IF true OR pg_catalog.octet_length(payload)";
+
+/// The attributes whose datoms `query` reads, or None if it can read others: its
+/// result stays the same as long as none of these changes, and no ident or schema.
+fn query_attributes(query: &str) -> Option<BTreeSet<String>> {
+    let parsed = mentat_core::parse_query(query).ok()?;
+    // Fails for want of an input, and has to say so.
+    if !parsed.in_bindings.is_empty() {
+        return None;
+    }
+    let finds = match &parsed.find_spec {
+        FindSpec::FindRel(finds) | FindSpec::FindTuple(finds) => finds.as_slice(),
+        FindSpec::FindColl(find) | FindSpec::FindScalar(find) => std::slice::from_ref(find),
+    };
+    // A pull can follow refs to any attribute.
+    if finds.iter().any(|f| matches!(f, Element::Pull(_))) {
+        return None;
+    }
+    let mut out = BTreeSet::new();
+    let bodies = parsed
+        .rules
+        .iter()
+        .flat_map(|r| &r.clauses)
+        .map(|c| &c.body);
+    for clauses in bodies.chain([&parsed.where_clauses]) {
+        clause_attributes(clauses, &mut out)?;
+    }
+    Some(out)
+}
+
+fn clause_attributes(clauses: &[WhereClause], out: &mut BTreeSet<String>) -> Option<()> {
+    for clause in clauses {
+        match clause {
+            WhereClause::Pattern(p) => match &p.attribute {
+                PatternNonValuePlace::Ident(ident) => {
+                    out.insert(ident.to_string());
+                }
+                _ => return None,
+            },
+            WhereClause::NotJoin(not) => clause_attributes(&not.clauses, out)?,
+            WhereClause::OrJoin(or) => {
+                for arm in &or.clauses {
+                    match arm {
+                        OrWhereClause::Clause(c) => {
+                            clause_attributes(std::slice::from_ref(c), out)?;
+                        }
+                        OrWhereClause::And(cs) => clause_attributes(cs, out)?,
+                    }
+                }
+            }
+            WhereClause::Pred(p) => match p.operator.0.as_str() {
+                "missing?" => match p.args.as_slice() {
+                    [FnArg::SrcVar(_), _, FnArg::IdentOrKeyword(ident)] => {
+                        out.insert(ident.to_string());
+                    }
+                    _ => return None,
+                },
+                "<" | ">" | "<=" | ">=" | "=" | "!=" | "like" | "ilike" | "starts-with?"
+                | "ends-with?" | "includes?" => {}
+                _ => return None,
+            },
+            WhereClause::WhereFn(f) => match f.operator.0.as_str() {
+                "ground" | "+" | "-" | "*" | "/" => {}
+                op => match (op, f.args.as_slice()) {
+                    ("get-else", [FnArg::SrcVar(_), _, FnArg::IdentOrKeyword(ident), _]) => {
+                        out.insert(ident.to_string());
+                    }
+                    // The attribute's :db/doc can name its language.
+                    ("fulltext", [FnArg::SrcVar(_), FnArg::IdentOrKeyword(ident), _]) => {
+                        out.extend([ident.to_string(), ":db/doc".to_string()]);
+                    }
+                    _ => return None,
+                },
+            },
+            // The bodies of all rules are read.
+            WhereClause::RuleExpr(_) | WhereClause::TypeAnnotation(_) => {}
+        }
+    }
+    Some(())
+}
+
 /// Generate the SQL for the trigger function that re-evaluates a Datalog query
-/// on datom changes and issues NOTIFY if results differ.
+/// after a write and issues NOTIFY.
 ///
-/// The trigger function:
-/// 1. Runs the subscribed Datalog query against the subscribed store, via q()
-/// 2. Computes an MD5 hash of the result
-/// 3. Compares with the last known hash (stored in a session variable)
-/// 4. Sends NOTIFY on the subscription channel if the hash changed
+/// Every transaction that changed an attribute the query reads notifies, whether its
+/// own result changed or not. A session can't tell: another one may have sent a
+/// different result since, or may be committing a change that only together with this
+/// one makes a difference. Only within one transaction is a repeated result skipped.
+/// A NOTIFY has a price, too: PostgreSQL lets transactions that send one commit one
+/// at a time. So those that changed nothing the query reads (`query_attributes`)
+/// send none.
 ///
 /// It runs as the writer, so its search_path is pinned and every call in it
 /// is qualified: `q_fn` is pg_mentat's q, named through its schema (#383).
@@ -196,8 +288,8 @@ fn dollar_tag(body: &str) -> String {
 /// current transaction (null for a statement in a transaction with none,
 /// see `mentat.current_tx` in transact.rs) and the result's md5. Anyone who
 /// can LISTEN gets the payload (#379); a token tells them only that the
-/// result changed, and they re-run the query with their own privileges. A result over PostgreSQL's NOTIFY limit is sent as
-/// a token with `"too_large": true`, so the write doesn't fail (#400).
+/// store changed, and they re-run the query with their own privileges. A result
+/// over PostgreSQL's NOTIFY limit is sent as a token with `"too_large": true`, so the write doesn't fail (#400).
 fn trigger_function_sql(
     schema: &str,
     subscription_name: &str,
@@ -208,22 +300,52 @@ fn trigger_function_sql(
 ) -> String {
     let func_name = format!("{}.mentat_sub_{}", schema, subscription_name);
 
-    // The session variable key stores the last known hash for this subscription.
-    // We use a custom GUC-like approach with current_setting / set_config.
-    let var_name = format!("mentat.sub_hash_{}", subscription_name);
+    // Settings local to the transaction: the hash it sent last, and how many it sent.
+    let var_name = format!("mentat.sub_sent_{}", subscription_name);
+    let count_name = format!("mentat.sub_count_{}", subscription_name);
 
-    let token_only = if token_only { "true" } else { "false" };
+    let token_only_test = if token_only {
+        TOKEN_ONLY_TEST.to_string()
+    } else {
+        TOKEN_ONLY_TEST.replace("true", "false")
+    };
+    // The query's attributes are looked up on each call, since an ident can move to
+    // another attribute. In the schema table, as a query does: the idents row of an
+    // attribute can be wrong (#415). If one doesn't exist, the query has to say so.
+    let unrelated_test = query_attributes(query).map_or(String::new(), |attrs| {
+        let idents: Vec<String> = attrs.iter().map(|a| sql_literal(a)).collect();
+        format!(
+            r"
+    -- What the t() / edn_t() that fires this changed (functions/transact.rs), if it says so.
+    changed := pg_catalog.string_to_array(pg_catalog.current_setting('mentat.changed_attributes', true), '/');
+    IF changed[1] = pg_catalog.pg_trigger_depth()::TEXT THEN
+        EXECUTE pg_catalog.format(
+            'SELECT pg_catalog.count(*) = {n} FROM %I.schema WHERE ident = ANY ($1) AND entid <> ALL ($2)',
+            TG_TABLE_SCHEMA) INTO unrelated USING ARRAY[{idents}]::TEXT[], changed[2]::BIGINT[];
+        IF unrelated THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+",
+            n = attrs.len(),
+            idents = idents.join(", "),
+        )
+    });
     let body = format!(
         r"
 DECLARE
+    changed TEXT[];
+    unrelated BOOLEAN;
     sub_store TEXT;
     new_hash TEXT;
-    old_hash TEXT;
+    sent INT;
     result_json JSONB;
+    detail TEXT;
+    hint TEXT;
     payload TEXT;
     cur_tx TEXT;
     tx_id BIGINT;
-BEGIN
+BEGIN{unrelated_test}
     -- The store whose datoms view fired this trigger. Looked up from the
     -- view's schema on every call, not baked in, so rename_store doesn't
     -- break it.
@@ -232,28 +354,36 @@ BEGIN
         RAISE EXCEPTION 'subscription {subscription_name}: no store has schema %', TG_TABLE_SCHEMA;
     END IF;
 
-    -- Re-evaluate the subscribed Datalog query
-    SELECT {q_fn}(sub_store, {query_literal}, '{{}}'::jsonb) INTO result_json;
+    -- Re-evaluate the subscribed Datalog query. If it fails, so does the write: say
+    -- whose query it is.
+    BEGIN
+        SELECT {q_fn}(sub_store, {query_literal}, '{{}}'::jsonb) INTO result_json;
+    EXCEPTION WHEN query_canceled OR OTHERS THEN
+        IF NOT {IS_QUERY_ERROR} THEN
+            RAISE;
+        END IF;
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, hint = PG_EXCEPTION_HINT;
+        RAISE EXCEPTION USING ERRCODE = SQLSTATE,
+            MESSAGE = pg_catalog.format('%s (in the query of subscription ''{subscription_name}'', which '
+                      'runs after each write; unsubscribe(''%s'', ''{subscription_name}'') removes it)',
+                      SQLERRM, sub_store),
+            DETAIL = COALESCE(NULLIF(detail, ''), 'The write is undone.'),
+            HINT = COALESCE(NULLIF(hint, ''), 'Make the query work again, or remove the subscription.');
+    END;
 
     -- Compute hash of current results
     new_hash := pg_catalog.md5(result_json::TEXT);
 
-    -- Get last known hash from session state (returns empty string if unset)
-    BEGIN
-        old_hash := pg_catalog.current_setting('{var_name}', true);
-    EXCEPTION WHEN OTHERS THEN
-        old_hash := '';
-    END;
-
-    -- If results changed, notify and update the stored hash
-    IF old_hash IS DISTINCT FROM new_hash THEN
-        PERFORM pg_catalog.set_config('{var_name}', new_hash, false);
+    IF pg_catalog.current_setting('{var_name}', true) IS DISTINCT FROM new_hash THEN
+        sent := COALESCE(NULLIF(pg_catalog.current_setting('{count_name}', true), '')::INT, 0);
+        PERFORM pg_catalog.set_config('{var_name}', new_hash, true),
+                pg_catalog.set_config('{count_name}', (sent + 1)::TEXT, true);
         payload := result_json::TEXT;
         -- PostgreSQL's NOTIFY payload limit (NOTIFY_PAYLOAD_MAX_LENGTH): over
         -- it pg_notify raises, and the write would fail with it (#400).
-        IF {token_only} OR pg_catalog.octet_length(payload) >=
+        {token_only_test} >=
                pg_catalog.current_setting('block_size')::INT
-             - pg_catalog.current_setting('max_identifier_length')::INT - 129 THEN
+             - pg_catalog.current_setting('max_identifier_length')::INT - 129 - 32 THEN
             -- '<schema>:<tx>' of this transaction's last t() / edn_t()
             -- (transaction-local); null unless it wrote this view's store.
             cur_tx := pg_catalog.current_setting('mentat.current_tx', true);
@@ -266,6 +396,12 @@ BEGIN
             payload := pg_catalog.jsonb_build_object('tx', tx_id, 'hash', new_hash)
                 || CASE WHEN {token_only} THEN '{{}}'::JSONB
                         ELSE pg_catalog.jsonb_build_object('too_large', true) END;
+        END IF;
+        -- PostgreSQL drops a payload the transaction has sent before, so after
+        -- 1, 2, 1 a listener would be left with 2. The count in white space, 32
+        -- characters, tells them apart, and it is still the same JSON.
+        IF sent > 0 THEN
+            payload := payload || pg_catalog.translate(sent::BIT(32)::TEXT, '01', E' \t');
         END IF;
         PERFORM pg_catalog.pg_notify('{channel}', payload);
     END IF;
@@ -285,22 +421,73 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS {tag}{body}{tag};
     )
 }
 
-/// Generate the SQL for the trigger that fires the subscription function.
-fn trigger_sql(schema: &str, subscription_name: &str) -> String {
-    let trigger_name = format!("mentat_sub_trg_{}", subscription_name);
-    let func_name = format!("{}.mentat_sub_{}", schema, subscription_name);
-
-    format!(
+/// The error of the query in `statement`, or None if it runs: a PL/pgSQL statement that a
+/// trigger runs after each write. Any other error ends the call.
+fn error_of(statement: &str) -> Result<Option<String>, pgrx::spi::SpiError> {
+    // In PL/pgSQL, for the subtransaction: the caller goes on after an error.
+    let body = format!(
         r"
-CREATE OR REPLACE TRIGGER {trigger_name}
-    AFTER INSERT OR UPDATE OR DELETE ON {schema}.datoms
-    FOR EACH STATEMENT
-    EXECUTE FUNCTION {func_name}();
-",
-        trigger_name = trigger_name,
-        schema = schema,
-        func_name = func_name,
+BEGIN
+    PERFORM pg_catalog.set_config('mentat.trigger_error', '', true);
+    {statement};
+EXCEPTION WHEN query_canceled OR OTHERS THEN
+    IF NOT {IS_QUERY_ERROR} THEN
+        RAISE;
+    END IF;
+    PERFORM pg_catalog.set_config('mentat.trigger_error', SQLERRM, true);
+END
+"
+    );
+    let tag = dollar_tag(&body);
+    with_settings(&[(c"search_path", c"pg_catalog, pg_temp")], || {
+        Spi::run(&format!("DO {tag}{body}{tag}"))
+    })?;
+    Spi::get_one("SELECT NULLIF(pg_catalog.current_setting('mentat.trigger_error'), '')")
+}
+
+/// The error of a subscription's query on the store, or None if it runs.
+fn query_error(store_name: &str, query: &str) -> Result<Option<String>, pgrx::spi::SpiError> {
+    error_of(&format!(
+        "PERFORM {}({}, {}, '{{}}'::pg_catalog.jsonb)",
+        crate::functions::query::ext_qualified("pg_mentat", "q"),
+        sql_literal(store_name),
+        sql_literal(query),
+    ))
+}
+
+/// Create a subscription's trigger function, or renew it.
+fn create_subscription_function(
+    store_name: &str,
+    subscription_name: &str,
+    query: &str,
+    token_only: bool,
+) -> Result<(), pgrx::spi::SpiError> {
+    Spi::run(&trigger_function_sql(
+        &quote_ident(&get_schema_for_store(store_name)),
+        subscription_name,
+        &channel_name(subscription_name),
+        query,
+        &crate::functions::query::ext_qualified("pg_mentat", "q"),
+        token_only,
+    ))
+}
+
+/// Create the trigger that calls a subscription's function, unless it is there.
+fn create_subscription_trigger(
+    store_name: &str,
+    subscription_name: &str,
+) -> Result<(), pgrx::spi::SpiError> {
+    create_datoms_trigger(
+        &quote_ident(&get_schema_for_store(store_name)),
+        &format!("mentat_sub_trg_{subscription_name}"),
+        &format!("mentat_sub_{subscription_name}"),
     )
+}
+
+/// Fire the triggers on the store's `datoms` view (subscriptions, `on_write` views)
+/// after a change that isn't a transaction's.
+pub(crate) fn fire_datoms_triggers(quoted_schema: &str) -> Result<(), pgrx::spi::SpiError> {
+    Spi::run(&format!("DELETE FROM {quoted_schema}.datoms WHERE false"))
 }
 
 /// Generate SQL to drop the trigger and function for a subscription.
@@ -326,8 +513,8 @@ DROP FUNCTION IF EXISTS {func_name}();
 /// Create a subscription that monitors Datalog query results for changes.
 ///
 /// When data in the store's datoms table changes (INSERT, UPDATE, DELETE),
-/// the subscribed query is re-evaluated. If the results differ from the
-/// previous evaluation, a NOTIFY is sent on channel `mentat_<subscription_name>`
+/// the subscribed query is re-evaluated, and its result is sent with a NOTIFY on
+/// channel `mentat_<subscription_name>`
 /// with the new query results as the payload.
 ///
 /// Clients can listen for changes using:
@@ -357,7 +544,7 @@ pub fn subscribe(
 
 /// `subscribe(store, name, query, token_only)`: with `token_only` true the
 /// NOTIFY payload is `{"tx": T, "hash": H}` instead of the query result, so
-/// a listener learns only that the result changed and re-runs the query with
+/// a listener learns only that the store changed and re-runs the query with
 /// its own privileges (any role that can connect can LISTEN, #379). An
 /// overload, not a default, so the three-argument form is unchanged.
 #[pg_extern(name = "subscribe")]
@@ -386,6 +573,9 @@ fn subscribe_impl(
         }));
     }
 
+    // CREATE TRIGGER waits for the store's writers. Wait for them here, holding nothing.
+    lock_store_by_name(store_name)?;
+
     // The channel (mentat_<name>) and the hash setting carry no store, and
     // the trigger and function names fold to lower case, so a name is one per
     // database, ignoring case: a second store reusing it would NOTIFY the
@@ -399,7 +589,7 @@ fn subscribe_impl(
     let inserted: i64 = Spi::get_one_with_args(
         "WITH ins AS (INSERT INTO mentat.subscriptions (store_name, name, query) \
                       VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1) \
-         SELECT count(*) FROM ins",
+         SELECT pg_catalog.count(*) FROM ins",
         &[
             DatumWithOid::from(store_name),
             DatumWithOid::from(subscription_name),
@@ -421,35 +611,26 @@ fn subscribe_impl(
         );
     }
 
-    let schema = get_schema_for_store(store_name);
-    let quoted_schema = quote_ident(&schema);
-    let channel = channel_name(subscription_name);
-
-    // Create the trigger function
-    let q_fn = crate::functions::query::ext_qualified("pg_mentat", "q");
-    let func_sql = trigger_function_sql(
-        &quoted_schema,
-        subscription_name,
-        &channel,
-        query,
-        &q_fn,
-        token_only,
-    );
-    Spi::run(&func_sql)?;
-
-    // Create the trigger on the datoms table.
-    // The datoms table may be partitioned; for the default store the trigger
-    // goes on mentat.datoms (the parent). PostgreSQL propagates statement-level
-    // triggers to partitions automatically when using AFTER ... FOR EACH STATEMENT.
-    let trg_sql = trigger_sql(&quoted_schema, subscription_name);
-    Spi::run(&trg_sql)?;
+    create_subscription_function(store_name, subscription_name, query, token_only)?;
+    create_subscription_trigger(store_name, subscription_name)?;
+    // Each write runs the query, and fails if it does. Checked last: the trigger is
+    // there now, so no other session can change the schema in between.
+    if let Some(error) = query_error(store_name, query)? {
+        return Err(MentatError::InvalidQuery {
+            message: format!("The query fails, and every write would fail with it: {error}"),
+            suggestion: Some(
+                "A subscription's query has no inputs, and its attributes must exist.".to_string(),
+            ),
+        }
+        .into());
+    }
 
     // Quoted when it has capitals: an unquoted LISTEN folds to lower case,
     // and pg_notify's channel does not.
     Ok(format!(
         "Subscription '{}' created. LISTEN {} to receive notifications.",
         subscription_name,
-        quote_ident(&channel)
+        quote_ident(&channel_name(subscription_name))
     ))
 }
 
@@ -474,6 +655,9 @@ pub fn unsubscribe(
 ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
     validate_view_store(store_name)?;
     validate_subscription_name_chars(subscription_name)?;
+
+    // Not beside restore_triggers(), which would make the trigger again.
+    lock_store_by_name(store_name)?;
 
     // Verify subscription exists
     if !subscription_exists(store_name, subscription_name)? {
@@ -506,6 +690,164 @@ pub fn unsubscribe(
         "Subscription '{}' removed from store '{}'.",
         subscription_name, store_name
     ))
+}
+
+/// Make the triggers of every subscription and `on_write` view again, and renew
+/// their functions. Returns how many subscriptions and views have theirs.
+///
+/// Run it after restoring a dump: the default store's triggers are on
+/// `mentat.datoms`, which belongs to the extension, so pg_dump leaves them out.
+/// Run it once after an upgrade too, for the functions of this version. It leaves
+/// out, with a WARNING, what it can't restore.
+///
+/// It holds off every writer of a store with one of them until its transaction ends.
+#[pg_extern(schema = "mentat")]
+fn restore_triggers() -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+    // Refreshing the views and making triggers takes locks that a write takes as well,
+    // in another order, so there can be no writer. All stores first, by their id: while
+    // this waits for the writers of one, it holds nothing that a query needs.
+    let stores: Vec<i64> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT store_id FROM mentat.stores \
+                  WHERE store_name IN (SELECT store_name FROM mentat.subscriptions) \
+                     OR store_name IN (SELECT store_name FROM mentat.materialized_views \
+                                        WHERE refresh_policy = 'on_write') \
+                  ORDER BY store_id",
+                None,
+                &[],
+            )?
+            .map(|r| Ok(r.get(1)?.unwrap_or_default()))
+            .collect::<Result<_, pgrx::spi::SpiError>>()
+    })?;
+    for &store_id in &stores {
+        lock_store(store_id, StoreUse::Whole);
+    }
+
+    // Not one of a store that got its first since then. With its function's body, the only
+    // record of token_only. NULL: it has none.
+    let subscriptions = rows_of(
+        "SELECT s.store_name, s.name, s.query, \
+                (SELECT p.prosrc FROM pg_catalog.pg_proc p \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                  WHERE n.nspname = st.schema_name AND p.pronargs = 0 \
+                    AND p.proname = pg_catalog.lower('mentat_sub_' || s.name)::pg_catalog.name) \
+           FROM mentat.subscriptions s LEFT JOIN mentat.stores st ON st.store_name = s.store_name \
+          WHERE st.store_id IS NULL OR st.store_id = ANY ($1) ORDER BY s.id",
+        &stores,
+    )?;
+    // With the view, NULL if it is gone, and an older view that has the same trigger.
+    let views = rows_of(
+        "SELECT v.store_name, v.view_name, \
+                (SELECT c.relname::text FROM pg_catalog.pg_class c \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                  WHERE n.nspname = st.schema_name AND c.relname = v.view_name \
+                    AND c.relkind = 'm'), \
+                (SELECT pg_catalog.min(o.view_name) FROM mentat.materialized_views o \
+                  WHERE o.store_name = v.store_name AND o.refresh_policy = 'on_write' \
+                    AND o.id < v.id \
+                    AND pg_catalog.lower('mentat_matview_refresh_' || o.view_name)::pg_catalog.name \
+                      = pg_catalog.lower('mentat_matview_refresh_' || v.view_name)::pg_catalog.name) \
+           FROM mentat.materialized_views v LEFT JOIN mentat.stores st ON st.store_name = v.store_name \
+          WHERE v.refresh_policy = 'on_write' AND (st.store_id IS NULL OR st.store_id = ANY ($1)) \
+          ORDER BY v.id",
+        &stores,
+    )?;
+
+    let mut restored = 0;
+    for [store, name, query, body] in subscriptions {
+        let (store, name) = (store.unwrap_or_default(), name.unwrap_or_default());
+        validate_view_store(&store)?;
+        validate_subscription_name_chars(&name)?;
+        // Without the body, a guess could send results to roles that must not
+        // see them.
+        let Some(body) = body else {
+            warning!(
+                "subscription '{name}' of store '{store}' has no trigger function: run \
+                 unsubscribe('{store}', '{name}'), and subscribe() again"
+            );
+            continue;
+        };
+        // The query is in the body too, before the test.
+        let token_only = body
+            .rfind("OR pg_catalog.octet_length(payload)")
+            .is_some_and(|at| body[..at].ends_with("IF true "));
+        let query = query.unwrap_or_default();
+        create_subscription_function(&store, &name, &query, token_only)?;
+        // Up to 1.22.0 subscribe() took any query.
+        if let Some(error) = query_error(&store, &query)? {
+            warn_broken(
+                &format!("subscription '{name}'"),
+                "unsubscribe",
+                &store,
+                &name,
+                &error,
+            );
+            continue;
+        }
+        create_subscription_trigger(&store, &name)?;
+        restored += 1;
+    }
+    for [store, name, view, same_trigger] in views {
+        let (store, name) = (store.unwrap_or_default(), name.unwrap_or_default());
+        validate_view_store(&store)?;
+        validate_view_name(&name)?;
+        // Its trigger would make every write to the store fail.
+        if view.is_none() {
+            warning!(
+                "materialized view '{name}' of store '{store}' does not exist: run \
+                 drop_matview('{store}', '{name}'), and materialize() again"
+            );
+            continue;
+        }
+        if let Some(other) = same_trigger {
+            warning!(
+                "on_write views '{other}' and '{name}' of store '{store}' share one trigger, \
+                 which refreshes only '{other}': run drop_matview('{store}', '{name}') and \
+                 restore_triggers(), and materialize() it under another name"
+            );
+            continue;
+        }
+        let schema = quote_ident(&get_schema_for_store(&store));
+        create_refresh_function(&schema, &name)?;
+        // As its trigger does: a view has no limit on its rows, where a query has.
+        let refresh = format!("REFRESH MATERIALIZED VIEW {schema}.{}", quote_ident(&name));
+        if let Some(error) = error_of(&refresh)? {
+            warn_broken(
+                &format!("on_write view '{name}'"),
+                "drop_matview",
+                &store,
+                &name,
+                &error,
+            );
+            continue;
+        }
+        create_refresh_trigger(&schema, &name)?;
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+/// Say that a subscription or an `on_write` view is broken. It gets no trigger, so that
+/// it stops no write, if it has none; one that is there stays.
+fn warn_broken(what: &str, remove: &str, store: &str, name: &str, error: &str) {
+    warning!(
+        "the query of {what} of store '{store}' fails: {error} If it has a trigger, writes \
+         fail with it. Run {remove}('{store}', '{name}'), or restore_triggers() again once the \
+         query works"
+    );
+}
+
+/// The rows of a query with four text columns.
+fn rows_of(sql: &str, stores: &[i64]) -> Result<Vec<[Option<String>; 4]>, pgrx::spi::SpiError> {
+    // Not select(), which can use the snapshot of the calling statement: that is older
+    // than the wait for the stores' writers.
+    Spi::connect_mut(|client| {
+        client
+            .update(sql, None, &[stores.to_vec().into()])?
+            .map(|r| Ok([r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]))
+            .collect()
+    })
 }
 
 /// List all active subscriptions, optionally filtered by store.
@@ -738,12 +1080,46 @@ mod tests {
     }
 
     #[test]
-    fn test_trigger_sql_format() {
-        let sql = trigger_sql("mentat", "test_sub");
-        assert!(sql.contains("mentat_sub_trg_test_sub"));
-        assert!(sql.contains("AFTER INSERT OR UPDATE OR DELETE"));
-        assert!(sql.contains("FOR EACH STATEMENT"));
-        assert!(sql.contains("mentat.datoms"));
+    fn query_attributes_are_what_the_query_reads() {
+        let of = |query: &str| {
+            let attrs = query_attributes(query)?;
+            Some(attrs.into_iter().collect::<Vec<_>>().join(" "))
+        };
+        let some = |attrs: &str| Some(attrs.to_string());
+        assert_eq!(
+            of("[:find (count ?e) . :where [?e :a/x ?v] [(> ?v 1)]]"),
+            some(":a/x")
+        );
+        assert_eq!(
+            of("[:find ?e ?l :where [?e :a/x] (not [?e :a/y 1]) (or [?e :a/z 1] (and [?e :a/u ?r] [?r :a/v])) \
+                 [(get-else $ ?e :a/w 0) ?l] [(missing? $ ?e :a/m)]]"),
+            some(":a/m :a/u :a/v :a/w :a/x :a/y :a/z")
+        );
+        assert_eq!(
+            of("[:find ?a :with [[(up ?x ?y) [?x :a/p ?y]] [(up ?x ?y) [?x :a/p ?z] [?q :a/r ?z] (up ?z ?y)]] \
+                 :where (up ?a 5)]"),
+            some(":a/p :a/r")
+        );
+        assert_eq!(
+            of("[:find ?e :where [(fulltext $ :a/t \"w\") [[?e ?v]]]]"),
+            some(":a/t :db/doc")
+        );
+        assert_eq!(
+            of("[:find ?e :where [?e :a/x] (not [?e :a/r ?x] (not-join [?x] [?x :a/n ?y] (or [?y :a/o] [?y :a/p])))]"),
+            some(":a/n :a/o :a/p :a/r :a/x")
+        );
+        for unknown in [
+            "[:find ?a :where [?e ?a 1]]",
+            "[:find ?a :where [?e 65 1]]",
+            "[:find ?a :where [?e :a/x] (not [?e ?a 1])]",
+            "[:find (pull ?e [:a/x]) :where [?e :a/x]]",
+            "[:find ?e :where [(some-search $ :a/t \"w\") [[?e ?v]]]]",
+            "[:find ?e :in $ ?a :where [?e ?a 1]]",
+            "[:find ?v :in $ ?e :where [?e :a/x ?v]]",
+            "not a query",
+        ] {
+            assert_eq!(of(unknown), None, "{unknown}");
+        }
     }
 
     #[test]

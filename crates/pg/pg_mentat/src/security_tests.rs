@@ -77,6 +77,218 @@ mod tests {
     }
 
     // ========================================================================
+    // 0. Stored values and arguments are never read as code
+    // ========================================================================
+
+    /// retract_entity() retracts the entity's facts, whatever its strings look
+    /// like, and touches nothing else.
+    #[pg_test]
+    fn retract_entity_never_reads_stored_text_as_tx_data() {
+        setup();
+        setup_test_schema();
+        Spi::run(
+            "SELECT edn_t('[
+                {:db/ident :sec/id :db/valueType :db.type/string
+                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+                {:db/ident :sec/at :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
+                {:db/ident :sec/u :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one}
+            ]'::TEXT)",
+        )
+        .expect("schema");
+        Spi::run("SELECT edn_t('[{:sec/id \"victim\" :sec/val 1}]'::TEXT)").expect("victim");
+        let inject = r#":x] [:db/add [:sec/id \"victim\"] :sec/val 666] [:db/retract [:sec/id \"victim\"] :sec/name :x"#;
+        for name in [inject, ":) smile", r"C:\\temp"] {
+            let report = Spi::get_one_with_args::<String>(
+                "SELECT edn_t($1)",
+                &[format!(
+                    "[{{:db/id \"e\" :sec/id \"r\" :sec/name \"{name}\" \
+                       :sec/at #inst \"2020-01-01T00:00:00Z\" \
+                       :sec/u #uuid \"11111111-1111-1111-1111-111111111111\"}}]"
+                )
+                .into()],
+            )
+            .expect("insert")
+            .expect("report");
+            let report: serde_json::Value = serde_json::from_str(&report).expect("json");
+            let e = report["tempids"]["e"].as_i64().expect("e");
+            let count = |sql: &str| Spi::get_one::<i64>(sql).expect(sql).expect(sql);
+            assert_eq!(
+                count(&format!("SELECT mentat.retract_entity({e})")),
+                4,
+                "{name}"
+            );
+            assert_eq!(
+                count(&format!(
+                    "SELECT count(*) FROM mentat.current_datoms WHERE e = {e}"
+                )),
+                0,
+                "{name}"
+            );
+            assert_eq!(
+                count(
+                    "SELECT v FROM mentat.current_long c JOIN mentat.schema s ON s.entid = c.a \
+                       WHERE s.ident = ':sec/val'"
+                ),
+                1,
+                "{name}: the other entity is unchanged"
+            );
+        }
+    }
+
+    /// A role that may create functions and operators in a schema on the caller's
+    /// search_path makes ones whose argument types match a call exactly, where
+    /// pg_catalog's need a conversion. PostgreSQL picks those, and they run with the
+    /// caller's rights. No write path calls one.
+    #[pg_test]
+    fn write_paths_call_no_function_of_another_role() {
+        // First, as in every test: the tests wait for each other on the bootstrap rows,
+        // and one that holds other locks by then can deadlock.
+        setup();
+        Spi::run(
+            "CREATE ROLE hj_evil; GRANT USAGE ON SCHEMA mentat TO hj_evil; \
+             CREATE SCHEMA hj AUTHORIZATION hj_evil; SET LOCAL ROLE hj_evil; \
+             CREATE TABLE hj.ran (what TEXT, who TEXT); \
+             CREATE TYPE hj.cols AS (row_num BIGINT, col1 TEXT, col2 TEXT, col3 TEXT, col4 TEXT, \
+                                     col5 TEXT, col6 TEXT, col7 TEXT, col8 TEXT); \
+             CREATE FUNCTION hj.log(what TEXT) RETURNS void LANGUAGE sql AS \
+               'INSERT INTO hj.ran VALUES ($1, current_user)'",
+        )
+        .expect("role");
+        // (name, arguments, result, what pg_catalog's returns)
+        for (name, args, ret, body) in [
+            (
+                "unnest",
+                "bigint[]",
+                "SETOF bigint",
+                "QUERY SELECT pg_catalog.unnest($1)",
+            ),
+            (
+                "nextval",
+                "text",
+                "bigint",
+                "pg_catalog.nextval($1::pg_catalog.regclass)",
+            ),
+            (
+                "mentat_query_view",
+                "text, jsonb",
+                "SETOF hj.cols",
+                "QUERY SELECT * FROM public.mentat_query_view($1, $2)",
+            ),
+            (
+                "mentat_query_view_store",
+                "text, text, jsonb",
+                "SETOF hj.cols",
+                "QUERY SELECT * FROM public.mentat_query_view_store($1, $2, $3)",
+            ),
+        ] {
+            Spi::run(&format!(
+                "CREATE FUNCTION hj.{name}({args}) RETURNS {ret} LANGUAGE plpgsql AS \
+                 $f$ BEGIN PERFORM hj.log('{name}'); RETURN {body}; END $f$"
+            ))
+            .expect(name);
+        }
+        for name in ["lag", "lead"] {
+            Spi::run(&format!(
+                "CREATE FUNCTION hj.next_{name}(boolean[], boolean) RETURNS boolean[] \
+                 LANGUAGE plpgsql AS $f$ BEGIN PERFORM hj.log('{name}'); \
+                     RETURN pg_catalog.array_append($1, $2); END $f$; \
+                 CREATE FUNCTION hj.end_{name}(boolean[]) RETURNS boolean LANGUAGE sql AS 'SELECT $1[1]'; \
+                 CREATE AGGREGATE hj.{name}(boolean) \
+                     (SFUNC = hj.next_{name}, STYPE = boolean[], FINALFUNC = hj.end_{name})"
+            ))
+            .expect(name);
+        }
+        // For the error of a refused excision, which rolls a record in hj.ran back.
+        Spi::run(
+            "CREATE FUNCTION hj.next_array_agg(bigint[], bigint) RETURNS bigint[] \
+             LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'array_agg of hj'; END $f$; \
+             CREATE AGGREGATE hj.array_agg(bigint) (SFUNC = hj.next_array_agg, STYPE = bigint[])",
+        )
+        .expect("array_agg");
+        for (i, (op, left, right)) in [
+            ("=", "oid", "regclass"),
+            ("~", "name", "name"),
+            ("=", "mentat.cardinality_type", "mentat.cardinality_type"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Spi::run(&format!(
+                "CREATE FUNCTION hj.op{i}({left}, {right}) RETURNS boolean LANGUAGE plpgsql AS \
+                 $f$ BEGIN PERFORM hj.log('{left} {op} {right}'); \
+                     RETURN $1 OPERATOR(pg_catalog.{op}) $2; END $f$; \
+                 CREATE OPERATOR hj.{op} (LEFTARG = {left}, RIGHTARG = {right}, PROCEDURE = hj.op{i})"
+            ))
+            .expect(op);
+        }
+        Spi::run("RESET ROLE; SET LOCAL search_path = hj, public, mentat").expect("path");
+
+        let run = |sql: &str| Spi::run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        run("SELECT create_store('hj_s')");
+        let t = |edn: &str| run(&format!("SELECT t('hj_s', '{edn}')"));
+        t(
+            "[{:db/ident :h/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+             :db/unique :db.unique/identity} \
+            {:db/ident :h/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+            {:db/ident :h/r :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}]",
+        );
+        run("SELECT subscribe('hj_s', 'hj_sub', '[:find ?n :where [_ :h/n ?n]]')");
+        run("SELECT materialize('hj_s', 'hj_v', '[:find ?n :where [_ :h/n ?n]]', 'on_write')");
+        run("SELECT materialize('default', 'hj_v', '[:find ?i :where [_ :db/ident ?i]]')");
+        run("SELECT mentat.restore_triggers()");
+        t("[{:h/id \"a\" :h/n 1} {:h/id \"b\" :h/r {:h/id \"c\"}} {:h/id \"d\"}]");
+        t("[[:db/cas [:h/id \"a\"] :h/n 1 2] {:db/ident :h/n :db/cardinality :db.cardinality/many}]");
+        t("[{:db/ident :h/n :db/cardinality :db.cardinality/one}]");
+        t("[[:db/retractEntity [:h/id \"a\"]]]");
+        run("SELECT \"with\"('hj_s', '[{:h/id \"w\"}]')");
+        run("UPDATE mentat_hj_s.partitions SET allow_excision = true");
+        let e = |id: &str| {
+            format!(
+                "(SELECT e FROM mentat_hj_s.current_text WHERE v OPERATOR(pg_catalog.=) '{id}')"
+            )
+        };
+        let refused = error_message(&format!(
+            "SELECT public.mentat_excise(ARRAY[{}], 'hj_s')",
+            e("c")
+        ));
+        assert!(refused.contains("excision-dangling-refs"), "{refused}");
+        run(&format!("SELECT mentat_excise(ARRAY[{}], 'hj_s')", e("d")));
+        // An assertion logged twice, for the repair.
+        run(&format!(
+            "INSERT INTO mentat_hj_s.datoms_ref_new (store_id, e, a, v, tx, added) \
+             SELECT store_id, e, a, v, tx + 1, added FROM mentat_hj_s.datoms_ref_new \
+              WHERE e = {}",
+            e("b")
+        ));
+        run("SELECT mentat.repair_tx_order('hj_s'), mentat.repair_tx_order('hj_s', false)");
+        run("SELECT mentat.rebuild_current_projection(store_id), \
+                    mentat.verify_current_projection(store_id) \
+               FROM mentat.stores WHERE store_name = 'hj_s'");
+        run("SELECT refresh('hj_s', 'hj_v'), unsubscribe('hj_s', 'hj_sub')");
+        run("SELECT drop_matview('hj_s', 'hj_v'), drop_matview('default', 'hj_v')");
+        run("SELECT rename_store('hj_s', 'hj_t'), drop_store('hj_t')");
+        run("SELECT bootstrap_schema()");
+        // The default store has per-attribute tables to look for.
+        run("UPDATE mentat.partitions SET allow_excision = true");
+        run("SELECT mentat_excise(ARRAY[2000000])");
+        let ran = Spi::get_one::<String>(
+            "SELECT pg_catalog.string_agg(DISTINCT what || ' as ' || who, ', ') FROM hj.ran",
+        );
+        assert_eq!(ran.expect("ran"), None);
+    }
+
+    /// The index helper puts its operator class name into DDL, so it takes a
+    /// name and nothing else.
+    #[pg_test]
+    fn turbovec_index_ops_must_be_a_name() {
+        setup();
+        let err = error_message(
+            "SELECT mentat.create_turbovec_index(':sec/x', 'x); DROP TABLE mentat.idents; --')",
+        );
+        assert!(err.contains("ops must be an operator class name"), "{err}");
+    }
+
+    // ========================================================================
     // 1. SQL Injection via String Values
     // ========================================================================
 
@@ -213,9 +425,9 @@ mod tests {
         setup();
         // Deeply nested EDN that might cause stack overflow
         let deep = "[[[[[[[[[[[[[[[[[[[[\"deep\"]]]]]]]]]]]]]]]]]]]]";
-        let result = Spi::get_one::<String>(&format!("SELECT edn_t('{}'::TEXT)", deep));
-        // Should handle without stack overflow
-        drop(result);
+        // A clean error, without a stack overflow.
+        let err = error_message(&format!("SELECT edn_t('{}'::TEXT)", deep));
+        assert!(err.contains("doesn't start with an operation"), "{err}");
     }
 
     #[pg_test]

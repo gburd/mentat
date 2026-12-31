@@ -33,9 +33,8 @@ fn get_store_id_from_schema(schema: &str) -> Result<i64, PullError> {
     );
 
     store_id.ok_or_else(|| {
-        MentatError::InvalidStoreName {
+        MentatError::StoreNotFound {
             store_name: store_name.to_string(),
-            reason: "Store not found in mentat.stores".to_string(),
         }
         .into()
     })

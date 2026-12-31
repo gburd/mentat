@@ -352,23 +352,85 @@ mod tests {
 
     /// #404: an error inside t() after its schema part (here a trigger on
     /// the narrow table raises) rolls the idents back; the cache drops them.
+    ///
+    /// In a store of its own: CREATE TRIGGER locks the table until the test ends, so
+    /// on a shared store it deadlocks with a test that holds the store's key and is
+    /// about to write the table.
     #[pg_test]
     fn error_after_the_schema_part_leaves_the_cache_clean() {
         setup();
         Spi::run(
-            "CREATE FUNCTION pg_temp.cr_boom() RETURNS trigger LANGUAGE plpgsql AS \
+            "SELECT create_store('cr_b'); \
+             CREATE FUNCTION pg_temp.cr_boom() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN IF NEW.v = 'boom' THEN RAISE EXCEPTION 'boom'; END IF; RETURN NEW; END $$; \
-             CREATE TRIGGER cr_boom BEFORE INSERT ON mentat.datoms_text_new \
+             CREATE TRIGGER cr_boom BEFORE INSERT ON mentat_cr_b.datoms_text_new \
              FOR EACH ROW EXECUTE FUNCTION pg_temp.cr_boom()",
         )
         .expect("trigger");
         let err = error_of(
-            "SELECT edn_t('[{:db/ident :cr/boom :db/valueType :db.type/string \
+            "SELECT t('cr_b', '[{:db/ident :cr/boom :db/valueType :db.type/string \
              :db/cardinality :db.cardinality/one} {:cr/boom \"boom\"}]')",
         );
         assert!(err.contains("boom"), "got: {err:?}");
-        let err = unknown("default", ":cr/boom");
+        let err = unknown("cr_b", ":cr/boom");
         assert!(err.contains(":db.error/unknown-attribute"), "got: {err:?}");
-        Spi::run("DROP TRIGGER cr_boom ON mentat.datoms_text_new").expect("drop trigger");
+    }
+
+    /// A write that changes no schema keeps the cached query plans, and neither
+    /// it nor a schema change reads the store's idents table through: only the
+    /// idents a transaction names.
+    #[pg_test]
+    fn a_write_reads_only_the_idents_it_names() {
+        setup();
+        Spi::run(
+            "SELECT edn_t('[{:db/ident :cw/n :db/valueType :db.type/long \
+                             :db/cardinality :db.cardinality/one} \
+                            {:db/ident :cw/color :db/valueType :db.type/ref \
+                             :db/cardinality :db.cardinality/one}]')",
+        )
+        .expect("schema");
+        Spi::run(
+            "SELECT edn_t((SELECT '[' || string_agg(format('{:db/ident :cw.color/v%s}', i), ' ') \
+                                  || ']' FROM generate_series(1, 500) i))",
+        )
+        .expect("idents");
+        Spi::run("ANALYZE mentat.idents").expect("analyze");
+        Spi::run("SELECT mentat_stmt_cache_clear()").expect("clear");
+        Spi::run("SELECT edn_q('[:find ?n . :where [_ :cw/n ?n]]', '{}')").expect("q");
+        let plans = || {
+            Spi::get_one::<i64>("SELECT (mentat_stmt_cache_stats()->>'size')::bigint")
+                .expect("stats")
+                .expect("size")
+        };
+        assert_eq!(plans(), 1);
+        // Rows of idents read by this transaction so far, by scan or by index.
+        let idents_read = || {
+            Spi::get_one::<i64>(
+                "SELECT pg_stat_get_xact_tuples_returned('mentat.idents'::regclass) \
+                      + pg_stat_get_xact_tuples_fetched('mentat.idents'::regclass)",
+            )
+            .expect("stats")
+            .expect("rows")
+        };
+        for tx in [
+            "[{:cw/n 1}]",
+            "[{:cw/n 2 :cw/color :cw.color/v7}]",
+            "[{:db/ident :cw.color/new}]",
+            "[{:cw/n 3 :cw/color :cw.color/new}]",
+        ] {
+            let before = idents_read();
+            Spi::run_with_args("SELECT edn_t($1)", &[tx.into()]).expect(tx);
+            let read = idents_read() - before;
+            assert!(read < 20, "{tx} read {read} rows of 500 idents");
+            assert_eq!(plans(), 1, "{tx} kept the plan");
+        }
+        let colors = Spi::get_one::<pgrx::JsonB>(
+            "SELECT edn_q('[:find [?i ...] :where [_ :cw/color ?c] [?c :db/ident ?i]]', '{}') -> 'result'",
+        )
+        .expect("q")
+        .expect("NULL");
+        let mut colors: Vec<String> = serde_json::from_value(colors.0).expect("idents");
+        colors.sort();
+        assert_eq!(colors, [":cw.color/new", ":cw.color/v7"]);
     }
 }

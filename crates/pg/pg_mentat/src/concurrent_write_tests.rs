@@ -42,6 +42,38 @@ mod tests {
         ))
     }
 
+    /// Start `sql` in session `c`.
+    fn send(c: &str, sql: &str) {
+        Spi::run(&format!("SELECT dblink_send_query('{c}', $q${sql}$q$)")).expect("send");
+    }
+
+    /// Wait until what session `c` was sent waits for a lock, or is done: did it wait?
+    fn waits(c: &str) -> bool {
+        for _ in 0..100 {
+            let waits = text(&format!(
+                "SELECT wait_event_type FROM pg_stat_activity \
+                  WHERE application_name = '{c}' || pg_backend_pid()"
+            ));
+            let busy = Spi::get_one::<i32>(&format!("SELECT dblink_is_busy('{c}')"));
+            if waits == "Lock" || busy == Ok(Some(0)) {
+                return waits == "Lock";
+            }
+            Spi::run("SELECT pg_sleep(0.05)").unwrap();
+        }
+        false
+    }
+
+    /// Wait for what session `c` was sent. Its error, or "".
+    fn error_of(c: &str) -> String {
+        let result = format!(
+            "SELECT pg_temp.capture($q$SELECT * FROM dblink_get_result('{c}') AS t(r text)$q$)"
+        );
+        let err = text(&result);
+        // Drain the end-of-results marker so the connection can run more.
+        let _ = text(&result);
+        err
+    }
+
     impl Race {
         /// Connect two sessions, with a fresh store `name`. None without dblink.
         fn new(name: &str) -> Option<Race> {
@@ -57,7 +89,7 @@ mod tests {
                 "CREATE EXTENSION IF NOT EXISTS dblink; \
                  CREATE OR REPLACE FUNCTION pg_temp.capture(stmt TEXT) RETURNS TEXT \
                  LANGUAGE plpgsql AS $$ BEGIN EXECUTE stmt; RETURN ''; \
-                 EXCEPTION WHEN OTHERS THEN RETURN SQLERRM; END $$",
+                 EXCEPTION WHEN query_canceled OR OTHERS THEN RETURN SQLERRM; END $$",
             )
             .expect("dblink");
             let conn = text(
@@ -66,7 +98,7 @@ mod tests {
                    split_part(current_setting('unix_socket_directories'), ',', 1))",
             );
             Spi::run(&format!(
-                "SELECT dblink_connect('cw_a', '{conn}'), dblink_connect('cw_b', '{conn}')"
+                "SELECT dblink_connect(c, '{conn} application_name=' || c || pg_backend_pid()) FROM unnest(ARRAY['cw_a', 'cw_b']) c"
             ))
             .expect("connect");
             for c in ["cw_a", "cw_b"] {
@@ -107,38 +139,18 @@ mod tests {
         /// A: BEGIN; t(a) -- B: t(b) in the background -- wait for B to block
         /// or finish -- A: COMMIT. Returns (B waited on a lock, B's error or "").
         fn race(&self, a: &str, b: &str) -> (bool, String) {
+            let t = |edn: &str| format!("t('{}', '{edn}')", self.store);
+            self.race_sql(&t(a), &t(b))
+        }
+
+        /// `race`, with any two function calls.
+        fn race_sql(&self, a: &str, b: &str) -> (bool, String) {
             on("cw_a", "BEGIN");
-            on(
-                "cw_a",
-                &format!("DO $d$ BEGIN PERFORM t('{}', '{a}'); END $d$", self.store),
-            );
-            let pid_b = get("cw_b", "pg_backend_pid()");
-            Spi::run(&format!(
-                "SELECT dblink_send_query('cw_b', $q$SELECT t('{}', '{b}')::text$q$)",
-                self.store
-            ))
-            .expect("send");
-            let mut waited = false;
-            for _ in 0..100 {
-                waited = text(&format!(
-                    "SELECT wait_event_type FROM pg_stat_activity WHERE pid = {pid_b}"
-                )) == "Lock";
-                let busy: i32 = Spi::get_one("SELECT dblink_is_busy('cw_b')")
-                    .unwrap()
-                    .unwrap();
-                if waited || busy == 0 {
-                    break;
-                }
-                Spi::run("SELECT pg_sleep(0.05)").unwrap();
-            }
+            on("cw_a", &format!("DO $d$ BEGIN PERFORM {a}; END $d$"));
+            send("cw_b", &format!("SELECT ({b})::text"));
+            let waited = waits("cw_b");
             on("cw_a", "COMMIT");
-            let err = text(
-                "SELECT pg_temp.capture($q$SELECT * FROM dblink_get_result('cw_b') AS t(r text)$q$)",
-            );
-            // Drain the end-of-results marker so the connection can run more.
-            let _ = text(
-                "SELECT pg_temp.capture($q$SELECT * FROM dblink_get_result('cw_b') AS t(r text)$q$)",
-            );
+            let err = error_of("cw_b");
             (waited, err)
         }
 
@@ -694,6 +706,11 @@ mod tests {
                 "DO $d$ BEGIN PERFORM t('{st}', '[{{:c/name \"after\" :c/color :color/red}}]'); END $d$"
             ))
         ));
+        // The 1.19.0 upgrade tests read the log of excisions of all stores.
+        on(
+            "cw_b",
+            &format!("DELETE FROM mentat.excision_log WHERE store_name = '{st}'"),
+        );
         let _ = text(&format!(
             "SELECT pg_temp.capture($q$SELECT dblink_exec('cw_b', {}) $q$)",
             pgrx::spi::quote_literal("COMMIT")
@@ -708,13 +725,6 @@ mod tests {
             "cw_a",
             &format!("SELECT count(*) FROM mentat.moved_idents('{st}')"),
         );
-        // The excise committed through dblink: drop its excision_log row, which
-        // outlives the test's transaction (the 1.19.0 upgrade tests read that
-        // table).
-        on(
-            "cw_a",
-            &format!("DELETE FROM mentat.excision_log WHERE store_name = '{st}'"),
-        );
         r.finish();
         assert!(waited, "the repair waited for B");
         assert_eq!(b, "", "B's write after the excise commits (no deadlock)");
@@ -722,8 +732,220 @@ mod tests {
         assert_eq!(left, "0");
     }
 
+    /// Excision and an open writer of the same entity, in both orders. The
+    /// excision waits for the writer and deletes what it wrote; a writer that
+    /// comes second waits for the excision, and then its lookup ref names no
+    /// entity. Nothing of the entity is left either way.
+    #[pg_test]
+    fn excision_leaves_nothing_of_an_open_writer() {
+        let Some(r) = Race::new("cw_excise") else {
+            return;
+        };
+        r.t(
+            "cw_a",
+            "[{:db/ident :x/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+               :db/unique :db.unique/identity} \
+              {:db/ident :x/tag :db/valueType :db.type/string :db/cardinality :db.cardinality/many}]",
+        );
+        let st = r.store.clone();
+        on(
+            "cw_a",
+            &format!("UPDATE mentat_{st}.partitions SET allow_excision = true"),
+        );
+        // Without a trace in the log of excisions of all stores, which the 1.19.0
+        // upgrade tests read.
+        on(
+            "cw_a",
+            &format!(
+                "CREATE FUNCTION mentat_{st}.excise(e bigint) RETURNS void LANGUAGE sql AS $$ \
+                   SELECT mentat_excise(ARRAY[e], '{st}'); \
+                   DELETE FROM mentat.excision_log WHERE store_name = '{st}' $$"
+            ),
+        );
+        let mut seen = Vec::new();
+        for writer_first in [true, false] {
+            let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :x/id \"gone\"}]"), "e");
+            let write = format!("t('{st}', '[{{:db/id [:x/id \"gone\"] :x/tag [\"secret\"]}}]')");
+            let excise = format!("mentat_{st}.excise({e})");
+            let (waited, err) = if writer_first {
+                r.race_sql(&write, &excise)
+            } else {
+                r.race_sql(&excise, &write)
+            };
+            let left = get(
+                "cw_a",
+                &format!(
+                    "SELECT (SELECT count(*) FROM mentat_{st}.datoms WHERE e = {e}) \
+                          + (SELECT count(*) FROM mentat_{st}.current_datoms WHERE e = {e})"
+                ),
+            );
+            seen.push((waited, err, left));
+        }
+        // A snapshot from before the wait would miss the writer's rows.
+        on("cw_a", "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        let snapshot = text(&format!(
+            "SELECT pg_temp.capture($q$SELECT * FROM dblink('cw_a', \
+               'SELECT mentat_excise(ARRAY[2000000]::bigint[], ''{st}'')') AS t(r text)$q$)"
+        ));
+        on("cw_a", "ROLLBACK");
+        r.finish();
+        assert_eq!(seen[0], (true, String::new(), "0".into()), "writer first");
+        assert!(seen[1].0, "the writer waited for the excision");
+        assert!(seen[1].1.contains("lookup-ref-not-found"), "{}", seen[1].1);
+        assert_eq!(seen[1].2, "0", "excision first");
+        assert!(snapshot.contains("excision-isolation"), "{snapshot}");
+    }
+
+    const ORDER_SCHEMA: &str = "[{:db/ident :o/id :db/valueType :db.type/string \
+           :db/cardinality :db.cardinality/one :db/unique :db.unique/identity} \
+          {:db/ident :o/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+          {:db/ident :o/tag :db/valueType :db.type/string :db/cardinality :db.cardinality/many}]";
+
+    /// Two sessions take turns changing the same datoms (#412). Each change has
+    /// a larger tx than the one before it, so as-of any of them shows the values
+    /// at that point: one value of a cardinality-one attribute, and a tag that
+    /// comes and goes. In a store whose tx sequence still has the old CACHE 100
+    /// too, where each session used to hand out ids from its own block.
+    #[pg_test]
+    fn tx_ids_follow_the_order_of_changes() {
+        for cache in [1, 100] {
+            let Some(r) = Race::new("cw_txorder") else {
+                return;
+            };
+            let st = r.store.clone();
+            on(
+                "cw_a",
+                &format!("ALTER SEQUENCE mentat_{st}.partition_tx_seq CACHE {cache}"),
+            );
+            r.t("cw_a", ORDER_SCHEMA);
+            let e = tempid(&r.t("cw_b", "[{:db/id \"e\" :o/n 0}]"), "e");
+            let mut seen = Vec::new();
+            for i in 1..=6 {
+                let c = if i % 2 == 0 { "cw_a" } else { "cw_b" };
+                let op = if i % 2 == 0 { "retract" } else { "add" };
+                let report = r.t(
+                    c,
+                    &format!("[[:db/add {e} :o/n {i}] [:db/{op} {e} :o/tag \"t\"]]"),
+                );
+                seen.push((i, report["db-after"]["basis-t"].as_i64().expect("tx")));
+            }
+            let as_of = |tx: i64, attr: &str| {
+                get(
+                    "cw_a",
+                    &format!(
+                        "q('{st}', '[:find [?v ...] :where [{e} :o/{attr} ?v]]', \
+                           '{{\"asOf\": {tx}}}'::jsonb) -> 'result'"
+                    ),
+                )
+            };
+            let shown: Vec<_> = seen
+                .iter()
+                .map(|&(i, tx)| (i, as_of(tx, "n"), as_of(tx, "tag")))
+                .collect();
+            r.finish();
+            assert!(seen.windows(2).all(|w| w[0].1 < w[1].1), "{seen:?}");
+            for (i, n, tag) in shown {
+                assert_eq!(n, format!("[{i}]"), "CACHE {cache}");
+                assert_eq!(
+                    tag,
+                    if i % 2 == 0 { "[]" } else { "[\"t\"]" },
+                    "CACHE {cache}"
+                );
+            }
+        }
+    }
+
+    /// A retraction waits for an open assertion of the same value of a
+    /// cardinality-many attribute, then retracts it, with a larger tx. A second
+    /// value of the attribute doesn't wait.
+    #[pg_test]
+    fn writers_of_one_cardinality_many_value_wait() {
+        let Some(r) = Race::new("cw_many") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/n 0}]"), "e");
+        let add = |v: &str| format!("[[:db/add {e} :o/tag \"{v}\"]]");
+        let same = r.race(&add("x"), &format!("[[:db/retract {e} :o/tag \"x\"]]"));
+        let live = r.live("current_text", e, "o/tag");
+        let log = get(
+            "cw_a",
+            &format!(
+                "SELECT string_agg(added::text, ',' ORDER BY tx) \
+                   FROM mentat_{}.datoms_text_new WHERE e = {e}",
+                r.store
+            ),
+        );
+        let other = r.race(&add("y"), &add("z"));
+        r.finish();
+        assert_eq!(same, (true, String::new()), "the retraction waited");
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(log, "true,false", "asserted, then retracted");
+        assert_eq!(other, (false, String::new()), "another value doesn't wait");
+    }
+
+    /// :db/retractEntity and lookup refs are resolved under the locks (#410):
+    /// a write that commits while a retractEntity waits is retracted too, and a
+    /// lookup ref to an entity retracted meanwhile names nothing.
+    #[pg_test]
+    fn retract_entity_and_lookup_refs_see_what_they_waited_for() {
+        let Some(r) = Race::new("cw_retent") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let write = "[[:db/add [:o/id \"r\"] :o/n 5] [:db/add [:o/id \"r\"] :o/tag \"t\"]]";
+        let retract = "[[:db/retractEntity [:o/id \"r\"]]]";
+        let mut seen = Vec::new();
+        for (a, b) in [(write, retract), (retract, write)] {
+            let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/id \"r\"}]"), "e");
+            let (waited, err) = r.race(a, b);
+            let left = get(
+                "cw_a",
+                &format!(
+                    "SELECT count(*) FROM mentat_{}.current_datoms WHERE e = {e}",
+                    r.store
+                ),
+            );
+            seen.push((waited, err, left));
+        }
+        r.finish();
+        assert_eq!(seen[0], (true, String::new(), "0".into()), "write first");
+        assert!(seen[1].0, "the write waited for the retraction");
+        assert!(seen[1].1.contains("lookup-ref-not-found"), "{}", seen[1].1);
+        assert_eq!(seen[1].2, "0", "retraction first");
+    }
+
+    /// A transaction function reads what it changes with no other writer
+    /// running (#410), so a read-modify-write that returns a plain assertion
+    /// loses no update.
+    #[cfg(feature = "script")]
+    #[pg_test]
+    fn transaction_functions_run_alone() {
+        let Some(r) = Race::new("cw_txfn") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        r.t(
+            "cw_a",
+            "[{:db/ident :o/inc :db/fn \"(fn [db id] \
+                (let [n (ffirst (mentat.store/q db \
+                          (quote [:find ?n :in $ ?id :where [?e :o/id ?id] [?e :o/n ?n]]) id))] \
+                  [[:db/add [:o/id id] :o/n (+ n 1)]]))\"}]",
+        );
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/id \"c\" :o/n 0}]"), "e");
+        let call = "[[:o/inc \"c\"]]";
+        let two = r.race(call, call);
+        let plain = r.race("[[:db/add [:o/id \"c\"] :o/n 10]]", call);
+        let live = r.live("current_long", e, "o/n");
+        r.finish();
+        assert_eq!(two, (true, String::new()));
+        assert_eq!(plain, (true, String::new()));
+        assert_eq!(live, vec!["11"], "0 + 1 + 1, then 10 + 1");
+    }
+
     /// The store key the repair computes in plpgsql is the transactor's: an
-    /// edn_t call holds it shared ("Mnt0" = 0x4d6e7430).
+    /// edn_t call holds it ("Mnt0" = 0x4d6e7430), in a mode the repair's
+    /// ExclusiveLock conflicts with.
     #[pg_test]
     fn store_key_in_sql_matches_the_transactor() {
         crate::ensure_extension_loaded();
@@ -736,7 +958,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let (ns, h) = crate::functions::write_locks::store_key(0);
-        assert_eq!(held, format!("{ns:x} {h:x} ShareLock"));
+        assert_eq!(held, format!("{ns:x} {h:x} RowExclusiveLock"));
         // The repair's computation, from the function's source.
         let src = include_str!("../sql/32_moved_idents.sql");
         let a = src.find("        h := 2166136261;").unwrap();
@@ -753,7 +975,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(mine, format!("{ns:x} {h:x}"), "the key edn_t took shared");
+        assert_eq!(mine, format!("{ns:x} {h:x}"), "the key edn_t took");
         for sid in [1_i64, 7, 1 << 40, -1] {
             let block = format!(
                 "DO $d$ DECLARE sid BIGINT := {sid}; h BIGINT; BEGIN {} \
@@ -773,6 +995,191 @@ mod tests {
                 "store_id {sid}"
             );
         }
+    }
+
+    /// A session that loaded the library of 1.22.0 before an upgrade keeps it. It
+    /// holds the store's key SHARE while it writes, and takes none of the keys of
+    /// this version for what it writes, so a writer waits for it.
+    #[pg_test]
+    fn a_writer_waits_for_a_session_with_the_old_library() {
+        let Some(r) = Race::new("cw_old_lib") else {
+            return;
+        };
+        let id: i64 = get(
+            "cw_a",
+            "SELECT store_id FROM mentat.stores WHERE store_name = 'cw_old_lib'",
+        )
+        .parse()
+        .expect("store_id");
+        let (ns, h) = crate::functions::write_locks::store_key(id);
+        let (waited, err) = r.race_sql(
+            &format!("pg_advisory_xact_lock_shared({}, {})", ns as i32, h as i32),
+            "t('cw_old_lib', '[{:db/doc \"new\"}]')",
+        );
+        r.finish();
+        assert_eq!((waited, err.as_str()), (true, ""));
+    }
+
+    /// Two transactions that add a value to one cardinality-many attribute of one
+    /// entity, and then several, in a later call: they write different values, so
+    /// neither waits. (Each waited for the other to give the attribute up.)
+    #[pg_test]
+    fn adding_one_value_and_then_several_does_not_deadlock() {
+        let Some(r) = Race::new("cw_several") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/id \"e\"}]"), "e");
+        for c in ["cw_a", "cw_b"] {
+            on(c, "BEGIN");
+            on(c, "SET LOCAL lock_timeout = '3s'");
+            r.t(c, &format!("[[:db/add {e} :o/tag \"{c}1\"]]"));
+        }
+        for c in ["cw_a", "cw_b"] {
+            r.t(
+                c,
+                &format!("[[:db/add {e} :o/tag \"{c}2\"] [:db/add {e} :o/tag \"{c}3\"]]"),
+            );
+        }
+        on("cw_a", "COMMIT");
+        on("cw_b", "COMMIT");
+        let live = r.live("current_text", e, "o/tag").len();
+        r.finish();
+        assert_eq!(live, 6);
+    }
+
+    /// A retractEntity that waits for a writer of the entity retracts what that one
+    /// wrote, not what it had read before it waited.
+    #[pg_test]
+    fn retract_entity_retracts_what_it_waited_for() {
+        let Some(r) = Race::new("cw_doomed") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/n 1}]"), "e");
+        let (waited, err) = r.race(
+            &format!("[[:db/add {e} :o/n 2]]"),
+            &format!("[[:db/retractEntity {e}]]"),
+        );
+        let live = r.live("current_long", e, "o/n");
+        r.finish();
+        assert_eq!((waited, err.as_str()), (true, ""));
+        assert_eq!(live, Vec::<String>::new());
+    }
+
+    /// A transaction that retracts an ident has the store to itself: another can be
+    /// about to write a ref to the entity by that name.
+    #[pg_test]
+    fn a_writer_waits_for_the_retraction_of_an_ident() {
+        let Some(r) = Race::new("cw_ident") else {
+            return;
+        };
+        r.t(
+            "cw_a",
+            "[{:db/ident :c/color :db/valueType :db.type/ref :db/cardinality :db.cardinality/one} \
+              {:db/ident :color/red}]",
+        );
+        let (waited, err) = r.race(
+            "[[:db/retract :color/red :db/ident :color/red]]",
+            "[{:c/color :color/red}]",
+        );
+        r.finish();
+        assert_eq!((waited, err.as_str()), (true, ""));
+    }
+
+    /// A transaction that makes an attribute cardinality-one keeps writers of the
+    /// attribute out until it ends, also if the rest of it needs so many keys that it
+    /// lets go of what it has and locks whole attributes.
+    #[pg_test]
+    fn an_alteration_beside_much_data_keeps_its_lock() {
+        let Some(r) = Race::new("cw_pin") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/tag \"x\"}]"), "e");
+        let data: String = (0..100).map(|i| format!("{{:o/n {i}}} ")).collect();
+        let (waited, err) = r.race(
+            &format!("[{{:db/ident :o/tag :db/cardinality :db.cardinality/one}} {data}]"),
+            &format!("[[:db/add {e} :o/tag \"y\"]]"),
+        );
+        let live = r.live("current_text", e, "o/tag");
+        r.finish();
+        assert_eq!((waited, err.as_str()), (true, ""));
+        assert_eq!(live, vec!["y"], "one value, B's");
+    }
+
+    /// The repair functions of the log and the current state wait for the store's open
+    /// writers, and a real repair refuses a snapshot from before that wait.
+    #[pg_test]
+    fn repairs_wait_for_open_writers() {
+        let Some(r) = Race::new("cw_fix") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let id = get(
+            "cw_a",
+            "SELECT store_id FROM mentat.stores WHERE store_name = 'cw_fix'",
+        );
+        let real = "(SELECT count(*) FROM mentat.repair_tx_order('cw_fix', false))";
+        let mut waited = Vec::new();
+        for repair in [
+            real.to_string(),
+            format!("mentat.rebuild_current_projection({id})"),
+        ] {
+            // On a new entity: the repair would wait for a row that is being changed
+            // without the store's key too.
+            waited.push(r.race_sql("t('cw_fix', '[{:o/n 1}]')", &repair));
+        }
+        on("cw_a", "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        let snapshot = text(&format!(
+            "SELECT pg_temp.capture($q$SELECT * FROM dblink('cw_a', \
+               $s$SELECT {real}$s$) AS t(r bigint)$q$)"
+        ));
+        on("cw_a", "ROLLBACK");
+        r.finish();
+        assert_eq!(waited, vec![(true, String::new()), (true, String::new())]);
+        assert!(
+            snapshot.contains("must run under READ COMMITTED"),
+            "{snapshot}"
+        );
+    }
+
+    /// A writer that comes while its store is being dropped waits, and then hears that
+    /// there is no such store.
+    #[pg_test]
+    fn a_writer_of_a_store_being_dropped_finds_no_store() {
+        let Some(r) = Race::new("cw_drop") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        r.t("cw_b", "[{:o/n 1}]");
+        let (waited, err) = r.race_sql("drop_store('cw_drop')", "t('cw_drop', '[{:o/n 2}]')");
+        r.finish();
+        assert!(waited, "B waited for A");
+        assert!(err.contains(":db.error/store-not-found"), "{err}");
+    }
+
+    /// A writer decides by an attribute's ident whether it notifies a subscription, so
+    /// it waits for a transaction that is renaming the attribute.
+    #[pg_test]
+    fn a_writer_waits_for_the_rename_of_its_attribute() {
+        let Some(r) = Race::new("cw_rename") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/n 1}]"), "e");
+        let a = get(
+            "cw_a",
+            "SELECT entid FROM mentat_cw_rename.schema WHERE ident = ':o/n'",
+        );
+        let raced = r.race(
+            "[{:db/id :o/n :db/ident :o/renamed}]",
+            &format!("[[:db/add {e} {a} 2]]"),
+        );
+        let live = r.live("current_long", e, "o/renamed");
+        r.finish();
+        assert_eq!(raced, (true, String::new()));
+        assert_eq!(live, vec!["2"]);
     }
 
     /// The advisory locks a transaction holds, by namespace (classid) and mode.
@@ -812,7 +1219,8 @@ mod tests {
     }
 
     /// One transaction's keys, in one backend (a pgrx test is one transaction,
-    /// so counts are deltas): each written attribute shared, each cardinality-one
+    /// so counts are deltas): each written attribute ROW EXCLUSIVE (which writers
+    /// don't conflict on), each cardinality-one
     /// (e, a) and unique value exclusive. Over the budget (max_locks_per_transaction
     /// per-value keys) the attributes are locked exclusive instead, and the
     /// transaction still commits.
@@ -831,7 +1239,8 @@ mod tests {
         assert_eq!(
             gained(&before),
             vec![
-                "4d6e7431 ShareLock +2",
+                "4d6e7430 RowExclusiveLock +1",
+                "4d6e7431 RowExclusiveLock +2",
                 "4d6e7432 ExclusiveLock +1",
                 "4d6e7433 ExclusiveLock +2"
             ]
@@ -853,5 +1262,244 @@ mod tests {
         );
         // Both attributes whole, exclusive; no per-value keys.
         assert_eq!(gained(&before), vec!["4d6e7431 ExclusiveLock +2"]);
+    }
+
+    /// A write refreshes the on_write views in the order of their triggers' names.
+    /// restore_triggers() refreshed them in the order they were made: the two then
+    /// waited for each other's view.
+    #[pg_test]
+    fn restore_triggers_does_not_deadlock_with_a_writer() {
+        let Some(r) = Race::new("cw_views") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        for view in ["b", "a"] {
+            get(
+                "cw_a",
+                &format!("materialize('cw_views', '{view}', '[:find ?v :where [_ :o/n ?v]]', 'on_write')"),
+            );
+        }
+        // The writer stops here, between the refresh of a and that of b.
+        on(
+            "cw_a",
+            "CREATE FUNCTION mentat_cw_views.pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               PERFORM pg_advisory_xact_lock_shared(4711); RETURN NULL; END $$",
+        );
+        on(
+            "cw_a",
+            "CREATE TRIGGER mentat_matview_trg_aa AFTER INSERT OR DELETE ON mentat_cw_views.datoms \
+             FOR EACH STATEMENT EXECUTE FUNCTION mentat_cw_views.pause()",
+        );
+        Spi::run("SELECT pg_advisory_lock(4711)").expect("pause");
+        // If there is a deadlock, it is the writer that fails.
+        on("cw_a", "SET deadlock_timeout = '1min'");
+        on("cw_b", "SET deadlock_timeout = '10ms'");
+        send("cw_b", "SELECT t('cw_views', '[{:o/n 1}]')");
+        assert!(waits("cw_b"), "the writer is paused");
+        send("cw_a", "SELECT mentat.restore_triggers()::text");
+        assert!(waits("cw_a"), "restore_triggers() waits for the writer");
+        Spi::run("SELECT pg_advisory_unlock(4711)").expect("go on");
+        let writer = error_of("cw_b");
+        let restore = error_of("cw_a");
+        r.finish();
+        assert_eq!((writer.as_str(), restore.as_str()), ("", ""));
+    }
+
+    /// restore_triggers() makes nothing again that another session is removing. (It failed
+    /// with "tuple concurrently updated".)
+    #[pg_test]
+    fn restore_triggers_waits_for_a_removal() {
+        let Some(r) = Race::new("cw_gone") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let query = "[:find ?v :where [_ :o/n ?v]]";
+        get(
+            "cw_a",
+            &format!("subscribe('cw_gone', 'cw_gone', '{query}')"),
+        );
+        get(
+            "cw_a",
+            &format!("materialize('cw_gone', 'v', '{query}', 'on_write')"),
+        );
+        let raced: Vec<(bool, String)> = [
+            "unsubscribe('cw_gone', 'cw_gone')",
+            "drop_matview('cw_gone', 'v')",
+        ]
+        .iter()
+        .map(|remove| r.race_sql(remove, "mentat.restore_triggers()"))
+        .collect();
+        let left = get(
+            "cw_a",
+            "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'mentat_cw_gone.datoms'::regclass \
+              AND tgname ~ '^mentat_(sub|matview)_trg_'",
+        );
+        r.finish();
+        assert_eq!(raced, vec![(true, String::new()), (true, String::new())]);
+        assert_eq!(left, "0");
+    }
+
+    /// Only an error that the query itself makes says that the query is broken, and that
+    /// removing it helps. A timeout or a cancel is reported as it is.
+    #[pg_test]
+    fn a_query_that_is_cancelled_is_not_called_broken() {
+        let Some(r) = Race::new("cw_trial") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let query = "[:find ?v :where [_ :o/n ?v]]";
+        let mut errors = Vec::new();
+        for (make, remove) in [
+            (
+                format!("subscribe('cw_trial', 'cw_old', '{query}')"),
+                "unsubscribe('cw_trial', 'cw_old')",
+            ),
+            (
+                format!("materialize('cw_trial', 'v', '{query}', 'on_write')"),
+                "drop_matview('cw_trial', 'v')",
+            ),
+        ] {
+            get("cw_a", &make);
+            // The queries read this table, and nothing before them does.
+            on("cw_a", "BEGIN");
+            on("cw_a", "LOCK TABLE mentat_cw_trial.current_long");
+            for setting in ["statement_timeout", "lock_timeout"] {
+                on("cw_b", &format!("SET {setting} = '300ms'"));
+                for sql in [
+                    &format!("SELECT subscribe('cw_trial', 'cw_new', '{query}')"),
+                    "SELECT mentat.restore_triggers()::text",
+                    "DELETE FROM mentat_cw_trial.datoms WHERE false",
+                ] {
+                    send("cw_b", sql);
+                    errors.push((setting, sql.to_string(), error_of("cw_b")));
+                }
+                on("cw_b", &format!("RESET {setting}"));
+            }
+            on("cw_a", "ROLLBACK");
+            get("cw_a", remove);
+        }
+        let left = get(
+            "cw_a",
+            "SELECT count(*) FROM mentat.subscriptions WHERE name = 'cw_new'",
+        );
+        r.finish();
+        for (setting, sql, error) in errors {
+            let cause = setting.replace('_', " ");
+            assert_eq!(
+                error,
+                format!("canceling statement due to {cause}"),
+                "{sql}"
+            );
+        }
+        assert_eq!(left, "0");
+    }
+
+    /// A listener ends on the current result, whichever session wrote it. Each
+    /// session used to skip a result equal to the last one it sent itself, so
+    /// after 1 (A), 2 (B), 1 (A) the listener was left with 2.
+    #[pg_test]
+    fn a_listener_ends_on_the_current_result() {
+        let Some(r) = Race::new("cw_sub") else {
+            return;
+        };
+        r.t(
+            "cw_a",
+            "[{:db/ident :s/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        );
+        let e = r.t("cw_a", "[{:db/id \"e\" :s/n 0}]")["tempids"]["e"].clone();
+        for (name, token_only) in [("cw_sub_r", false), ("cw_sub_t", true)] {
+            get(
+                "cw_a",
+                &format!(
+                "subscribe('cw_sub', '{name}', '[:find ?n . :where [_ :s/n ?n]]', {token_only})"
+            ),
+            );
+            on("cw_b", &format!("LISTEN mentat_{name}"));
+        }
+        let mut heard: Vec<(String, serde_json::Value)> = Vec::new();
+        // Everything sent before `want` more messages are in, within 10 s.
+        let mut listen = |want: usize| {
+            let until = heard.len() + want;
+            for _ in 0..200 {
+                get("cw_b", "1");
+                let new = Spi::get_one::<pgrx::JsonB>(
+                    "SELECT coalesce(jsonb_agg(jsonb_build_array(notify_name, extra)), '[]') \
+                     FROM dblink_get_notify('cw_b')",
+                )
+                .expect("notify")
+                .expect("notify");
+                for n in new.0.as_array().expect("array") {
+                    let payload = n[1].as_str().expect("payload");
+                    let payload = serde_json::from_str(payload).expect("JSON payload");
+                    heard.push((n[0].as_str().expect("channel").to_string(), payload));
+                }
+                if heard.len() >= until {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let of = |channel: &str, key: &str| -> Vec<serde_json::Value> {
+                let of = heard.iter().filter(|(c, _)| c == channel);
+                of.map(|(_, p)| p[key].clone()).collect()
+            };
+            (
+                of("mentat_cw_sub_r", "result"),
+                of("mentat_cw_sub_t", "hash"),
+            )
+        };
+        let set = |c: &str, n: i64| r.t(c, &format!("[[:db/add {e} :s/n {n}]]"));
+
+        set("cw_a", 1);
+        set("cw_b", 2);
+        set("cw_a", 1);
+        let (results, hashes) = listen(6);
+        assert_eq!(results, [1, 2, 1]);
+        assert!(hashes.len() == 3 && hashes[0] == hashes[2] && hashes[0] != hashes[1]);
+
+        // Within one transaction too, where PostgreSQL drops equal payloads.
+        on("cw_a", "BEGIN");
+        for n in [5, 6, 5] {
+            set("cw_a", n);
+        }
+        on("cw_a", "COMMIT");
+        let (results, hashes) = listen(6);
+        assert_eq!(results, [1, 2, 1, 5, 6, 5]);
+        assert!(hashes.len() == 6 && hashes[3] == hashes[5] && hashes[3] != hashes[4]);
+
+        // A change of the schema notifies, and one of an attribute that the query
+        // doesn't read is silent: transactions that notify commit one at a time.
+        r.t(
+            "cw_a",
+            "[{:db/ident :s/other :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        );
+        r.t("cw_a", &format!("[[:db/add {e} :s/other 1]]"));
+        r.t(
+            "cw_a",
+            &format!("[[:db/add {e} :s/other 2] [:db/add {e} :s/n 7]]"),
+        );
+        assert_eq!(listen(4).0, [1, 2, 1, 5, 6, 5, 5, 7]);
+        // An old snapshot can hide what an attribute is called now, so such a transaction
+        // always notifies.
+        for (level, n) in [("REPEATABLE READ", 4), ("SERIALIZABLE", 5)] {
+            on("cw_a", &format!("BEGIN ISOLATION LEVEL {level}"));
+            r.t("cw_a", &format!("[[:db/add {e} :s/other {n}]]"));
+            on("cw_a", "COMMIT");
+        }
+        assert_eq!(listen(4).0, [1, 2, 1, 5, 6, 5, 5, 7, 7, 7]);
+        // But not if a trigger of the user's writes to the store as well.
+        on(
+            "cw_a",
+            "CREATE FUNCTION mentat_cw_sub.also() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF pg_trigger_depth() = 1 THEN DELETE FROM mentat_cw_sub.datoms WHERE false; END IF; \
+               RETURN NULL; END $$",
+        );
+        on(
+            "cw_a",
+            "CREATE TRIGGER also AFTER INSERT ON mentat_cw_sub.datoms \
+             FOR EACH STATEMENT EXECUTE FUNCTION mentat_cw_sub.also()",
+        );
+        r.t("cw_a", &format!("[[:db/add {e} :s/other 3]]"));
+        assert_eq!(listen(2).0, [1, 2, 1, 5, 6, 5, 5, 7, 7, 7, 7]);
+        r.finish();
     }
 }

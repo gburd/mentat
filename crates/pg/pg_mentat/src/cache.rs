@@ -25,17 +25,9 @@ fn select_one_i64(sql: &str) -> Option<i64> {
 }
 
 thread_local! {
-    /// When `true`, `SchemaCache::ensure_fresh` skips the remote
-    /// `cache_generation` round-trip for the duration of one
-    /// `execute_transaction_inner` call.
-    ///
-    /// Rationale: within a single PostgreSQL transaction the schema cannot
-    /// change from under us (MVCC snapshot). The only cross-backend change
-    /// we need to detect is one that happened *before* this transaction
-    /// started, and we detect that with the single upfront check performed
-    /// by `begin_tx_cache_bypass`. Suppressing the repeated DB query saves
-    /// ~17,870 round-trips per typical `mentat.t()` call.
-    static TX_GEN_BYPASS: Cell<bool> = const { Cell::new(false) };
+    /// The cache whose lookups skip the check for schema changes of other
+    /// sessions, which is a query each. See `set_unchecked`.
+    static UNCHECKED: Cell<*const SchemaCache> = const { Cell::new(std::ptr::null()) };
 
     /// Bumped by every change to a schema, table or role (syscache
     /// callbacks): a cached access check older than this is redone.
@@ -116,6 +108,15 @@ fn register_callbacks() {
     }
 }
 
+/// Something is about to be read into a cache: if this transaction has written,
+/// it may be uncommitted.
+fn note_load() {
+    // SAFETY: reads backend-local transaction state.
+    if unsafe { pg_sys::GetTopTransactionIdIfAny() } != pg_sys::TransactionId::INVALID {
+        LOADED_IN_WRITE_XACT.with(|f| f.set(true));
+    }
+}
+
 /// On (sub)transaction abort: a cache loaded after this transaction wrote may
 /// hold idents the abort just removed (#404).
 fn forget_uncommitted() {
@@ -134,22 +135,11 @@ pub(crate) fn plan_cache_scope() -> (u32, u32) {
     (user, ROLE_GEN.with(Cell::get))
 }
 
-/// Perform **one** generation check for `store_name`, reload the cache if
-/// stale, then arm the per-transaction bypass so subsequent `ensure_fresh`
-/// calls within this transaction skip the DB round-trip.
-///
-/// Must be paired with `end_tx_cache_bypass()`. Use `TxContextGuard` in
-/// `transact.rs` to ensure the pairing via RAII.
-pub fn begin_tx_cache_bypass(store_name: &str) {
-    get_cache_for_store(store_name).refresh_if_stale();
-    TX_GEN_BYPASS.with(|f| f.set(true));
-}
-
-/// Clear the per-transaction generation bypass.
-///
-/// Called automatically by `TxContextGuard::drop` in `transact.rs`.
-pub fn end_tx_cache_bypass() {
-    TX_GEN_BYPASS.with(|f| f.set(false));
+/// Trust `cache` without asking whether another session changed the schema, until
+/// the next call of this: a transaction checks once, and holds locks on what it
+/// uses. Null for none. Returns the one trusted before.
+pub fn set_unchecked(cache: *const SchemaCache) -> *const SchemaCache {
+    UNCHECKED.with(|c| c.replace(cache))
 }
 
 /// Attribute metadata cache entry
@@ -166,10 +156,11 @@ pub struct AttributeInfo {
 
 /// Per-store schema and ident cache.
 ///
-/// On first access the cache bulk-loads every row from `<schema>.schema` and
-/// `<schema>.idents` in two queries, so subsequent attribute / ident lookups are
-/// pure in-memory HashMap reads (O(1)).  After `invalidate()` the next access
-/// triggers a fresh bulk load.
+/// On first access the cache loads every attribute (`<schema>.schema`) in one
+/// query, so subsequent attribute lookups are pure in-memory HashMap reads
+/// (O(1)). The ident of any other entity (an enum value, say) is read from
+/// `<schema>.idents` when first asked for: a store can have any number of them,
+/// and after `invalidate()` the next access loads again.
 pub struct SchemaCache {
     /// The PostgreSQL schema name this cache loads from (e.g. "mentat", "mentat_my_store").
     db_schema: String,
@@ -214,22 +205,32 @@ impl SchemaCache {
         &self.db_schema
     }
 
-    /// Bulk-load all schema attributes and idents from the database.
+    /// Bulk-load all schema attributes, with their idents, from the database.
     ///
-    /// Called automatically on the first cache miss.  Uses two queries to
-    /// populate all three maps so that every subsequent lookup is O(1).
+    /// Called automatically on first access.
     fn warm(&self) {
         if self.warmed.load(Ordering::Acquire) {
             return;
         }
 
+        // A store that doesn't exist, not a missing relation. (Checks USAGE on
+        // the schema, as the load below would.)
+        // SAFETY: the C string outlives the call.
+        if unsafe { pg_sys::LookupExplicitNamespace(self.nsp_name.as_ptr(), true) }
+            == pg_sys::InvalidOid
+        {
+            error!(
+                "{}",
+                crate::error::MentatError::StoreNotFound {
+                    store_name: self.store_name.clone()
+                }
+            );
+        }
+
         let schema = &self.db_schema;
         let access_key = access_key();
         // Before loading: a load that fails halfway leaves what it read.
-        // SAFETY: reads backend-local transaction state.
-        if unsafe { pg_sys::GetTopTransactionIdIfAny() } != pg_sys::TransactionId::INVALID {
-            LOADED_IN_WRITE_XACT.with(|f| f.set(true));
-        }
+        note_load();
 
         // Record the generation first: a schema change committed while this
         // loads then makes the cache look stale (reloaded), never fresh.
@@ -296,36 +297,10 @@ impl SchemaCache {
             Ok::<_, pgrx::spi::SpiError>(())
         });
 
-        // Also load idents that are not in <schema>.schema (e.g., bootstrap
-        // entries that only live in <schema>.idents).
-        let _ = Spi::connect(|client| {
-            let query = format!("SELECT ident, entid FROM {}.idents", schema);
-            let rows = client.select(&query, None, &[])?;
-
-            let mut idents = self.idents_to_entid.write();
-            let mut entids = self.entids_to_ident.write();
-
-            for row in rows {
-                let ident: String = match row.get(1) {
-                    Ok(Some(v)) => v,
-                    _ => continue,
-                };
-                let entid: i64 = match row.get(2) {
-                    Ok(Some(v)) => v,
-                    _ => continue,
-                };
-
-                // Only insert if not already present from the schema load
-                idents.entry(ident.clone()).or_insert(entid);
-                entids.entry(entid).or_insert(ident);
-            }
-
-            Ok::<_, pgrx::spi::SpiError>(())
-        });
-
         self.local_gen.store(gen, Ordering::Release);
 
-        // The two SELECTs above ran as this user: they checked its access.
+        // The SELECT above ran as this user, which checked its access to the
+        // schema table. The idents table is checked by each lookup's SELECT.
         self.access_ok.store(access_key, Ordering::Release);
         self.warmed.store(true, Ordering::Release);
     }
@@ -405,11 +380,7 @@ impl SchemaCache {
             self.warm();
             return;
         }
-        // Inside a transaction the generation was already validated once by
-        // `begin_tx_cache_bypass`. Skip the round-trip for every subsequent
-        // cache access within the same transaction (~17,870 saved per typical
-        // `mentat.t()` call).
-        if TX_GEN_BYPASS.with(|f| f.get()) {
+        if std::ptr::eq(UNCHECKED.with(Cell::get), self) {
             return;
         }
         // Check remote generation (cheap: 1-row table, always in shared_buffers).
@@ -439,31 +410,63 @@ impl SchemaCache {
     }
 
     /// Look up entid by ident string.
-    ///
-    /// On first call, bulk-loads all schema data.  Subsequent calls are pure
-    /// HashMap lookups behind a read lock.
     pub fn resolve_ident(&self, ident: &str) -> Option<i64> {
         self.ensure_fresh();
-
-        let cache = self.idents_to_entid.read();
-        cache.get(ident).copied()
+        if let Some(entid) = self.attribute_entid(ident) {
+            return Some(entid);
+        }
+        let entid: i64 = self.read_ident("entid", "ident", ident.into())?;
+        self.remember(ident.to_string(), entid);
+        Some(entid)
     }
 
     /// Look up ident by entid.
     pub fn get_ident(&self, entid: i64) -> Option<String> {
         self.ensure_fresh();
+        if let Some(ident) = self.entids_to_ident.read().get(&entid) {
+            return Some(ident.clone());
+        }
+        let ident: String = self.read_ident("ident", "entid", entid.into())?;
+        self.remember(ident.clone(), entid);
+        Some(ident)
+    }
 
-        let cache = self.entids_to_ident.read();
-        cache.get(&entid).cloned()
+    /// The entid of `ident` if it is in memory, as every attribute's is.
+    pub fn attribute_entid(&self, ident: &str) -> Option<i64> {
+        self.ensure_fresh();
+        self.idents_to_entid.read().get(ident).copied()
+    }
+
+    /// `SELECT column FROM <schema>.idents WHERE key = value`, read-only.
+    fn read_ident<T: FromDatum + IntoDatum>(
+        &self,
+        column: &str,
+        key: &str,
+        value: pgrx::datum::DatumWithOid<'_>,
+    ) -> Option<T> {
+        let sql = format!(
+            "SELECT {column} FROM {}.idents WHERE {key} = $1",
+            self.db_schema
+        );
+        Spi::connect(|client| {
+            client
+                .select(&sql, Some(1), &[value])?
+                .first()
+                .get_one::<T>()
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn remember(&self, ident: String, entid: i64) {
+        note_load();
+        self.entids_to_ident.write().insert(entid, ident.clone());
+        self.idents_to_entid.write().insert(ident, entid);
     }
 
     /// Look up attribute metadata by ident string.
     pub fn get_attribute_by_ident(&self, ident: &str) -> Option<AttributeInfo> {
-        self.ensure_fresh();
-
-        let ident_map = self.idents_to_entid.read();
-        let entid = ident_map.get(ident).copied()?;
-        drop(ident_map);
+        let entid = self.attribute_entid(ident)?;
 
         let cache = self.attrs_by_id.read();
         cache.get(&entid).cloned()
@@ -588,17 +591,6 @@ fn access_key() -> u64 {
     // SAFETY: reads backend-local state.
     let user = unsafe { pg_sys::GetUserId() }.to_u32();
     (u64::from(ACL_GEN.with(Cell::get)) << 32) | u64::from(user)
-}
-
-/// Lock the store's `cache_generation` row in the mode `bump_store_generation`'s
-/// UPDATE takes, until the transaction ends. A schema-changing `edn_t` call takes
-/// it before it installs an ident or takes a write lock, so two schema-changing
-/// transactions queue here, not in a cycle through each other's idents (#413).
-pub fn lock_store_generation(store_name: &str) -> Result<(), pgrx::spi::SpiError> {
-    Spi::run_with_args(
-        "SELECT 1 FROM mentat.cache_generation WHERE store_name = $1 FOR NO KEY UPDATE",
-        &[pgrx::datum::DatumWithOid::from(store_name)],
-    )
 }
 
 /// Bump the generation counter for a store in the shared `cache_generation` table.

@@ -587,8 +587,8 @@ mod tests {
         setup_tl_schema();
         for i in 0..100 {
             Spi::run(&format!(
-                "SELECT edn_t('[[:db/add \"e{}\" :tl/name \"n{}\" :tl/val {}]]'::TEXT)",
-                i, i, i
+                "SELECT edn_t('[[:db/add \"e{}\" :tl/name \"n{}\"] [:db/add \"e{}\" :tl/val {}]]'::TEXT)",
+                i, i, i, i
             ))
             .expect("tx");
         }
@@ -614,7 +614,7 @@ mod tests {
         let eid = j["tempids"]["e"].as_i64().expect("eid");
         // In one tx: retract old name, add new name, add new entity with ref
         Spi::run(&format!(
-            "SELECT edn_t('[[:db/retract {} :tl/name \"original\"] [:db/add {} :tl/name \"updated\"] [:db/add \"new\" :tl/name \"linked\" :tl/ref {}]]'::TEXT)",
+            "SELECT edn_t('[[:db/retract {} :tl/name \"original\"] [:db/add {} :tl/name \"updated\"] [:db/add \"new\" :tl/name \"linked\"] [:db/add \"new\" :tl/ref {}]]'::TEXT)",
             eid, eid, eid
         )).expect("mixed tx");
         let q = Spi::get_one::<String>(&format!(
