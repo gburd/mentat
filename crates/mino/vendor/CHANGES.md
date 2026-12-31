@@ -45,3 +45,10 @@ and it hardly ever ran.
   passes a limit.
 - After a collection the threshold for the next one follows the live size down
   as well as up.
+
+## `GcCellRefMut` holds a pointer (`gc/src/lib.rs`)
+
+It held a `&mut` to the value, and its `drop` uses the value through the cell
+as well. That is undefined behaviour when the guard is passed to a function, as
+in `drop(guard)`: Miri reports it under Stacked Borrows. The standard library
+changed `RefMut` in the same way for the same reason.

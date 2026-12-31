@@ -667,7 +667,8 @@ impl<T: Trace + ?Sized> GcCell<T> {
 
             Ok(GcCellRefMut {
                 gc_cell: self,
-                value: &mut *self.cell.get(),
+                value: NonNull::new_unchecked(self.cell.get()),
+                marker: PhantomData,
             })
         }
     }
@@ -923,7 +924,11 @@ impl<'a, T: ?Sized + Display> Display for GcCellRef<'a, T> {
 /// A wrapper type for a mutably borrowed value from a `GcCell<T>`.
 pub struct GcCellRefMut<'a, T: Trace + ?Sized + 'static, U: ?Sized = T> {
     gc_cell: &'a GcCell<T>,
-    value: &'a mut U,
+    // mentat: a pointer, not a `&'a mut U`. A reference that is passed to a
+    // function has to stay the only way to the value until the function returns,
+    // and `drop` below goes through `gc_cell`. `std::cell::RefMut` does the same.
+    value: NonNull<U>,
+    marker: PhantomData<&'a mut U>,
 }
 
 impl<'a, T: Trace + ?Sized, U: ?Sized> GcCellRefMut<'a, T, U> {
@@ -958,16 +963,15 @@ impl<'a, T: Trace + ?Sized, U: ?Sized> GcCellRefMut<'a, T, U> {
     {
         let gc_cell = orig.gc_cell;
 
-        // Use MaybeUninit to avoid calling the destructor of
-        // GcCellRefMut (which would update the borrow flags) and to
-        // avoid duplicating the mutable reference orig.value (which
-        // would be UB).
-        let orig = mem::MaybeUninit::new(orig);
-        let value = unsafe { ptr::addr_of!((*orig.as_ptr()).value).read() };
+        // We have to tell the compiler not to call the destructor of
+        // GcCellRefMut, because it would update the borrow flags.
+        let mut orig = ManuallyDrop::new(orig);
+        let value = unsafe { orig.value.as_mut() };
 
         GcCellRefMut {
             gc_cell,
-            value: f(value),
+            value: NonNull::from(f(value)),
+            marker: PhantomData,
         }
     }
 
@@ -1007,16 +1011,18 @@ impl<'a, T: Trace + ?Sized, U: ?Sized> GcCellRefMut<'a, T, U> {
     {
         let gc_cell = orig.gc_cell;
 
-        // Use MaybeUninit to avoid calling the destructor of
-        // GcCellRefMut (which would update the borrow flags) and to
-        // avoid duplicating the mutable reference orig.value (which
-        // would be UB).
-        let orig = mem::MaybeUninit::new(orig);
-        let value = unsafe { ptr::addr_of!((*orig.as_ptr()).value).read() };
+        // We have to tell the compiler not to call the destructor of
+        // GcCellRefMut, because it would update the borrow flags.
+        let mut orig = ManuallyDrop::new(orig);
+        let value = unsafe { orig.value.as_mut() };
 
         match f(value) {
-            None => Err(unsafe { orig.assume_init() }),
-            Some(value) => Ok(GcCellRefMut { gc_cell, value }),
+            None => Err(ManuallyDrop::into_inner(orig)),
+            Some(value) => Ok(GcCellRefMut {
+                gc_cell,
+                value: NonNull::from(value),
+                marker: PhantomData,
+            }),
         }
     }
 }
@@ -1026,14 +1032,16 @@ impl<'a, T: Trace + ?Sized, U: ?Sized> Deref for GcCellRefMut<'a, T, U> {
 
     #[inline]
     fn deref(&self) -> &U {
-        self.value
+        // SAFETY: the cell is borrowed mutably for as long as this lives.
+        unsafe { self.value.as_ref() }
     }
 }
 
 impl<'a, T: Trace + ?Sized, U: ?Sized> DerefMut for GcCellRefMut<'a, T, U> {
     #[inline]
     fn deref_mut(&mut self) -> &mut U {
-        self.value
+        // SAFETY: as in `deref`.
+        unsafe { self.value.as_mut() }
     }
 }
 
