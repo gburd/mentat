@@ -194,3 +194,14 @@ fn the_nil_uuid_can_be_read() {
         Some(TypedValue::Uuid(mentat::Uuid::nil()).into())
     );
 }
+
+/// A pattern that can't match makes the result empty; the clauses after it aren't errors.
+#[test]
+fn clauses_after_an_impossible_pattern() {
+    let s = setup();
+    expect(
+        &s,
+        "[:find ?g ?l :where [_ :v/l ?x] [?g :v/s ?x] [(get-else $ ?g :v/l2 0) ?l] :order ?l]",
+        &[],
+    );
+}

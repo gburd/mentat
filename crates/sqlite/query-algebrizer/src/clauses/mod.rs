@@ -1252,6 +1252,11 @@ impl ConjoiningClauses {
     // This is here, rather than in `lib.rs`, because it's recursive: `or` can contain `or`,
     // and so on.
     pub(crate) fn apply_clause(&mut self, known: Known, where_clause: WhereClause) -> Result<()> {
+        // Nothing can make an empty result fuller, and a variable this clause needs may be
+        // unbound only because the pattern that binds it was cut short.
+        if self.is_known_empty() {
+            return Ok(());
+        }
         match where_clause {
             WhereClause::Pattern(p) => {
                 reject_unsupported_pattern(&p)?;

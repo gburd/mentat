@@ -238,7 +238,10 @@ fn validate_and_simplify_order(
                     continue;
                 }
 
-                // Fail if the var isn't bound by the query.
+                // Fail if the var isn't bound by the query, unless there is nothing to order.
+                if cc.is_known_empty() {
+                    continue;
+                }
                 if !cc.column_bindings.contains_key(&var) {
                     bail!(AlgebrizerError::UnboundVariable(var.name()))
                 }
