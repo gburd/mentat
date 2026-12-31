@@ -526,6 +526,58 @@ pub fn a_lookup_ref_takes_only_a_value(it: &mut Interpreter) {
     assert!(err.contains("?x"), "{err}");
 }
 
+/// A lookup ref names an entity by a unique attribute, as in a transaction.
+/// "The one who is 40" is an entity that the caller of a transaction function
+/// may not be able to name.
+pub fn a_lookup_ref_needs_a_unique_attribute(it: &mut Interpreter) {
+    seed_people(it);
+    it.eval(
+        "(mentat.store/transact c \
+           [{:db/ident :person/older \
+             :db/fn \"(fn [db who] [[:db/add (:db/id (mentat.store/entity db who)) :person/age 99]])\"}])",
+    )
+    .expect("install :person/older");
+    let (db, by_age) = ("(mentat.store/db c)", "'[:person/age 40]");
+    for script in [
+        format!("(mentat.store/entity {db} {by_age})"),
+        format!("(mentat.store/read {db} {by_age} :person/name)"),
+        format!("(mentat.store/pull {db} [{by_age}] [:person/name])"),
+        format!("(mentat.store/entity (mentat.store/as-of {db} (:mentat.store/basis-tx {db})) {by_age})"),
+        "(mentat.store/transact c '[[:person/older [:person/age 40]]])".into(),
+        "(mentat.store/transact c '[[:db/add [:person/age 40] :person/age 99]])".into(),
+        format!("(mentat.store/entity {db} '[:person/nope 40])"),
+    ] {
+        let err = it.eval_to_string(&script).expect_err(&script);
+        assert!(err.contains("unique") || err.contains("nope"), "{script}: {err}");
+    }
+    // As an input of a query. An engine without lookup refs there refuses the vector.
+    for (binding, input) in [
+        ("?e", by_age.to_string()),
+        ("[?e ...]", format!("[{by_age}]")),
+        ("[?e _]", format!("[{by_age} 1]")),
+        ("[[?e _]]", format!("[[{by_age} 1]]")),
+    ] {
+        let script = format!(
+            "(mentat.store/q {db} '[:find ?n :in $ {binding} :where [?e :person/name ?n]] {input})"
+        );
+        assert!(it.eval_to_string(&script).is_err(), "{script}");
+    }
+    // Uniqueness comes from the schema, which can be older than the db.
+    let older_basis = it.eval_to_string(&format!("(:mentat.store/basis-tx {db})"));
+    let older_basis = older_basis.unwrap();
+    it.eval("(mentat.store/transact c [{:person/name \"Carol\"}])")
+        .expect("Carol");
+    let carol = person(it, "Carol");
+    assert_eq!(
+        it.eval_to_string(&format!(
+            "(:db/id (mentat.store/entity (mentat.store/since {db} {older_basis}) \
+               [:person/name \"Carol\"]))"
+        ))
+        .unwrap(),
+        carol
+    );
+}
+
 /// User-defined transaction functions (issues #325, #333): an ident carrying
 /// `:db/fn` (mino source of `(fn [db & args] ...)` returning tx-data) is
 /// invoked as `[:my/fn arg ...]` inside a transaction, on every backend.

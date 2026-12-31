@@ -193,7 +193,13 @@ impl ScriptBackend for DuckBackend {
                 .map(|k| k.0)
                 .ok_or_else(|| format!("unknown ident {kw}")),
             edn::Value::Vector(v) if v.len() == 2 => {
-                let query = lookup_ref_query(v)?;
+                let store = self.store(db.conn)?;
+                let schema = store.current_schema().map_err(|e| e.to_string())?;
+                let query = lookup_ref_query(v, |attr| {
+                    schema
+                        .attribute_for_ident(attr)
+                        .is_some_and(|(attr, _)| attr.unique.is_some())
+                })?;
                 match self.query(db, &query, &[])?.results {
                     QueryResults::Scalar(Some(Binding::Scalar(TypedValue::Ref(e)))) => Ok(e),
                     _ => Err(format!("lookup-ref {arg} resolved to no entity")),

@@ -29,7 +29,7 @@ use pgrx::prelude::*;
 
 use serde_json::Value as J;
 
-use mentat_script::{lookup_ref_query, DbRef, ScriptBackend, TxReport};
+use mentat_script::{lookup_ref_query, lookup_ref_requires_unique, DbRef, ScriptBackend, TxReport};
 
 /// A fresh sandboxed scripting interpreter with the `mentat.store/*` prims
 /// registered over the [`PgBackend`].
@@ -212,6 +212,7 @@ impl ScriptBackend for PgBackend {
     }
 
     fn q_with_inputs(&self, db: &DbRef, query_edn: &str, inputs: &[J]) -> Result<Value, String> {
+        check_input_lookup_refs(self.store(db.conn)?, query_edn, inputs)?;
         // edn_q's own options shape: the temporal bound plus positional inputs.
         let mut opts = temporal_inputs(db);
         if let J::Object(ref mut o) = opts {
@@ -322,8 +323,9 @@ impl ScriptBackend for PgBackend {
                 .resolve_ident(&kw.to_string())
                 .ok_or_else(|| format!("unknown ident {kw}")),
             edn::Value::Vector(v) if v.len() == 2 => {
-                let query = lookup_ref_query(v)?;
-                let out = run_q(self.store(db.conn)?, &query, temporal_inputs(db))?;
+                let store = self.store(db.conn)?;
+                let query = lookup_ref_query(v, |attr| is_unique(store, &attr.to_string()))?;
+                let out = run_q(store, &query, temporal_inputs(db))?;
                 out.get("result")
                     .and_then(J::as_i64)
                     .ok_or_else(|| format!("lookup-ref {arg} resolved to no entity"))
@@ -355,6 +357,42 @@ fn run_q(store: &str, query_edn: &str, inputs: J) -> Result<J, String> {
     super::query::q(store, query_edn, pgrx::JsonB(inputs))
         .map(|out| out.0)
         .map_err(|e| e.to_string())
+}
+
+/// Whether the attribute `ident` (with its colon) of `store` is `:db/unique`.
+fn is_unique(store: &str, ident: &str) -> bool {
+    crate::cache::get_cache_for_store(store)
+        .get_attribute_by_ident(ident)
+        .is_some_and(|attr| attr.unique_constraint.is_some())
+}
+
+/// Refuse the `:in` values of a query that name an entity by an attribute that
+/// isn't unique, for the reason that [`lookup_ref_query`] does. A lookup ref is
+/// an array where the query takes one value.
+fn check_input_lookup_refs(store: &str, query_edn: &str, inputs: &[J]) -> Result<(), String> {
+    use edn::query::Binding;
+    if !inputs.iter().any(J::is_array) {
+        return Ok(());
+    }
+    let parsed = edn::parse::parse_query(query_edn).map_err(|e| e.to_string())?;
+    let check = |value: &J| match value.as_array().map(Vec::as_slice) {
+        Some([J::String(attr), _]) if attr.starts_with(':') && !is_unique(store, attr) => {
+            Err(lookup_ref_requires_unique(attr))
+        }
+        _ => Ok(()),
+    };
+    for (binding, input) in parsed.in_bindings.iter().zip(inputs) {
+        let mut items = input.as_array().into_iter().flatten();
+        match binding {
+            Binding::BindScalar(_) => check(input)?,
+            Binding::BindColl(_) | Binding::BindTuple(_) => items.try_for_each(check)?,
+            Binding::BindRel(_) => items
+                .filter_map(J::as_array)
+                .flatten()
+                .try_for_each(check)?,
+        }
+    }
+    Ok(())
 }
 
 /// The query-inputs JSON carrying a db value's temporal bound (empty for the

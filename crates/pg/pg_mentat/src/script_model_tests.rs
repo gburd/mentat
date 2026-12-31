@@ -83,6 +83,7 @@ mod tests {
     model_pg_test!(history_patterns_see_added);
     model_pg_test!(cas_and_retract_entity);
     model_pg_test!(a_lookup_ref_takes_only_a_value);
+    model_pg_test!(a_lookup_ref_needs_a_unique_attribute);
     model_pg_test!(retracting_an_absent_value_is_a_no_op);
     model_pg_test!(rename_and_retract_logs_one_retraction);
     model_pg_test!(list_form_ref_vector_is_one_lookup_ref);
@@ -117,6 +118,7 @@ mod tests {
         nz_q_mixed_inputs = q_mixed_inputs,
         nz_history_patterns_see_added = history_patterns_see_added,
         nz_cas_and_retract_entity = cas_and_retract_entity,
+        nz_a_lookup_ref_needs_a_unique_attribute = a_lookup_ref_needs_a_unique_attribute,
         nz_retracting_an_absent_value_is_a_no_op = retracting_an_absent_value_is_a_no_op,
         nz_rename_and_retract_logs_one_retraction = rename_and_retract_logs_one_retraction,
         nz_list_form_ref_vector_is_one_lookup_ref = list_form_ref_vector_is_one_lookup_ref,

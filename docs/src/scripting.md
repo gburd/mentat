@@ -29,7 +29,8 @@ Datomic's split between a mutable connection and immutable database values:
   `mentat.store/db` turns a conn into a db value at the current basis;
   `as-of`/`since`/`with` return *new* db values. Reads take a db value (a bare
   conn integer is accepted and treated as the current db). Entity ids may be
-  integers, ident keywords, or `[:attr val]` lookup refs.
+  integers, ident keywords, or `[:attr val]` lookup refs by a `:db/unique`
+  attribute.
 
 ### Primitives
 

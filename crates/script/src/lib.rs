@@ -34,14 +34,26 @@ use mino_rs::Value;
 
 /// The query for the entity that the lookup ref `[attr value]` names.
 ///
-/// Only values go into the query. A symbol would be a variable there, and
-/// `[:user/email ?x]` or `[:user/email _]` would name whichever entity comes
-/// first: a transaction function's arguments can come from anyone.
-pub fn lookup_ref_query(lookup_ref: &[edn::Value]) -> Result<String, String> {
+/// A transaction function's arguments can come from anyone, so a lookup ref
+/// must not reach an entity that its writer can't name:
+///
+/// - Only values go into the query. A symbol would be a variable there, and
+///   `[:user/email ?x]` or `[:user/email _]` would name whichever entity comes
+///   first.
+/// - The attribute has to be `:db/unique`, as in a transaction. `is_unique`
+///   asks the store's schema and not the query, because the schema of a `since`
+///   db can be older than the db.
+pub fn lookup_ref_query(
+    lookup_ref: &[edn::Value],
+    is_unique: impl FnOnce(&edn::Keyword) -> bool,
+) -> Result<String, String> {
     use edn::Value as E;
-    let [attr @ E::Keyword(_), value] = lookup_ref else {
+    let [E::Keyword(attr), value] = lookup_ref else {
         return Err("lookup-ref must be [:attr value]".into());
     };
+    if !is_unique(attr) {
+        return Err(lookup_ref_requires_unique(attr));
+    }
     match value {
         E::Boolean(_)
         | E::Integer(_)
@@ -54,6 +66,14 @@ pub fn lookup_ref_query(lookup_ref: &[edn::Value]) -> Result<String, String> {
         | E::Bytes(_) => Ok(format!("[:find ?e . :where [?e {attr} {value}]]")),
         _ => Err(format!("a lookup-ref can't have the value {value}")),
     }
+}
+
+/// The error for a lookup ref by an attribute that isn't unique.
+pub fn lookup_ref_requires_unique(attr: impl std::fmt::Display) -> String {
+    format!(
+        ":db.error/lookup-ref-requires-unique {attr} is not a :db/unique attribute, so a \
+         lookup-ref by it doesn't name one entity"
+    )
 }
 
 /// The storage seam between the shared `mentat.store/*` surface and a concrete
