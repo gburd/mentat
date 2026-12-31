@@ -466,6 +466,35 @@ fn or_join_keeps_longs_and_doubles_apart() {
     }
 }
 
+/// An arm that finds values of any type for a variable that is a number reports the type of each.
+/// It took them all for numbers: `true` and an instant were found as 1.
+#[test]
+fn or_arm_for_a_number_finds_only_numbers() {
+    let s = setup();
+    for or in [
+        "(or [?e _ ?v] [?e :v/d ?v])",
+        "(or-join [?e ?v] [?e _ ?v] (and [?e :v/id _] [?e :v/l ?v]))",
+    ] {
+        let query = |before: &str| {
+            format!(
+                "[:find [?v ...] :where {before} [(<= ?v 1)] {or}
+                  [?e :v/id \"one\"] [?e ?a ?v] [?a :db/ident ?i]]"
+            )
+        };
+        expect(&s, &query("[_ _ ?v]"), &["1", "1.0"]);
+        expect(&s, &query("(or [_ :v/l ?v] [_ :v/d ?v])"), &["1", "1.0"]);
+        let entities =
+            format!("[:find [?i ...] :where [_ _ ?v] [(<= ?v 1)] {or} [?e :db/ident ?i]]");
+        let direct = "[:find [?i ...] :where [_ _ ?v] [(<= ?v 1)] [?e _ ?v] [?e :db/ident ?i]]";
+        let direct = rows(s.q_once(direct, None).expect("direct").results);
+        assert_eq!(
+            rows(s.q_once(&entities, None).expect(or).results),
+            direct,
+            "{or}"
+        );
+    }
+}
+
 /// Panicked.
 #[test]
 fn or_without_variables() {
