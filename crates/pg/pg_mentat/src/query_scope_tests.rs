@@ -322,6 +322,24 @@ mod tests {
         assert_eq!(answer(&rule), Ok(json!(3)));
     }
 
+    /// A wide or beside a pattern on a table without statistics, as after a
+    /// large import: its branches are run once, not for each row beside them.
+    #[pg_test]
+    fn a_wide_or_without_statistics() {
+        setup();
+        let ages: Vec<String> = (1000..1400).map(|i| format!("{{:q/age {i}}}")).collect();
+        tx(&format!("[{}]", ages.join(" ")));
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 5000").expect("guc");
+        let or = ors(1, 1000, 1001);
+        for (clauses, want) in [
+            (format!("[?e :q/age _] {or}"), 399),
+            (format!("[?e :q/age _] (not {or})"), 5),
+        ] {
+            let query = format!("[:find (count ?e) . :where {clauses}]");
+            assert_eq!(answer(&query), Ok(json!(want)), "{}", &query[..60]);
+        }
+    }
+
     /// The SQL grows with the query, not with the number of ways through its
     /// ors and nots, or a query of 1 kB takes gigabytes to plan. What can only
     /// be written out has a limit.

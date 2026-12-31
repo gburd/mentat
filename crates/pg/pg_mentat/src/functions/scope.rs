@@ -392,34 +392,25 @@ impl Compiler<'_> {
             .map(|i| Term::at(&format!("{alias}.c{i}_"), types[i]))
             .collect();
         let table = format!("({table}) AS {alias}{names}");
-        // Its rows repeat where several branches match. If the clauses beside
-        // it bind its variables, it only has to have a row. (PostgreSQL can't
-        // turn such a condition on a variable from outside of a not into a
-        // join, so that is one from the start.)
-        let bound: Option<Vec<&Term>> = vars
-            .iter()
-            .map(|v| b.env.get(*v).filter(|_| !b.foreign.contains(*v)))
-            .collect();
-        if let Some(bound) = bound {
-            let same: Vec<String> = bound.iter().zip(&columns).map(|(x, c)| x.same(c)).collect();
-            let on = if same.is_empty() {
-                String::new()
-            } else {
-                format!(" WHERE {}", same.join(" AND "))
-            };
-            b.conds.push(format!("EXISTS (SELECT 1 FROM {table}{on})"));
+        if vars.is_empty() {
+            b.conds.push(format!("EXISTS (SELECT 1 FROM {table})"));
             return Ok(());
         }
+        // Joined, not tested with an EXISTS. Where statistics are missing or
+        // old, PostgreSQL expects one row of the clauses beside it, and would
+        // run every branch again for each of the rows there really are.
         b.from.push(table);
-        b.multiplies = true;
+        let here = |v: &&str| b.env.contains_key(*v) && !b.foreign.contains(*v);
+        b.multiplies |= !vars.iter().all(here);
         for (v, column) in vars.into_iter().zip(columns) {
             self.unify(b, v, column)?;
         }
         Ok(())
     }
 
-    /// The branches of an `or` as a UNION ALL, the names of its columns and the
-    /// types of `vars` in it.
+    /// The branches of an `or` as a UNION, so that a row that several of them
+    /// have is there once; the names of its columns, and the types of `vars` in
+    /// it.
     fn or_table(
         &mut self,
         b: &mut Body,
@@ -469,7 +460,7 @@ impl Compiler<'_> {
         } else {
             format!("({})", names.join(", "))
         };
-        Ok((selects.join(" UNION ALL "), names, types))
+        Ok((selects.join(" UNION "), names, types))
     }
 
     /// An `or` of predicates as an SQL condition.
