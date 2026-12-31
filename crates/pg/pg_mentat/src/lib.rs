@@ -257,8 +257,7 @@ extension_sql_file!(
 
 // Datom helper functions: convenience PL/pgSQL wrappers for common query patterns.
 // The current-state ones read the default store's current_<type> projections:
-// the log keeps a replaced or retracted value's added = true row (#395). Kept
-// in sync with sql/08_datom_helpers.sql and the 1.18.0 -> 1.19.0 upgrade.
+// the log keeps a replaced or retracted value's added = true row (#395).
 extension_sql!(
     r"
     -- datom_text_like: Find entities whose text attribute matches a LIKE pattern.
@@ -912,6 +911,8 @@ mod script_tests;
 mod security_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod speculative_transaction_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod sql_helper_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod stress_scale_tests;
 #[cfg(any(test, feature = "pg_test"))]

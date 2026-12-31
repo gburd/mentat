@@ -76,11 +76,14 @@ BEGIN
         RAISE EXCEPTION ':db.error/manual-step mentat.transactions is not a partitioned table. Convert it manually first by recreating it as PARTITION BY RANGE (tx_instant) and migrating rows; then re-run partman_attach_transactions. See docs/src/pg_partman.md.';
     END IF;
 
-    -- Register with pg_partman as a native-partitioned parent.
+    -- pg_partman 5 partitions natively only and names the kind ('range');
+    -- pg_partman 4 calls the same thing 'native'.
     PERFORM partman.create_parent(
         p_parent_table := 'mentat.transactions',
         p_control      := 'tx_instant',
-        p_type         := 'native',
+        p_type         := CASE WHEN (SELECT extversion FROM pg_catalog.pg_extension
+                                     WHERE extname = 'pg_partman') LIKE '4.%'
+                               THEN 'native' ELSE 'range' END,
         p_interval     := interval_str,
         p_premake      := premake
     );

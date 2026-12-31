@@ -109,7 +109,7 @@ SELECT mentat.drop_rum_fulltext_index(':issue/body', 'spanish');
 
 The index DDL is partial:
 
-```sql
+```text
 CREATE INDEX datoms_text_rum_<entid>_<lang>
     ON mentat.datoms_text_new
     USING rum (to_tsvector('<lang>', v) rum_tsvector_ops)

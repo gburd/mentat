@@ -11,14 +11,16 @@
 #      script passes (catches install-time SQL errors such as ROUND(float,int)
 #      or schema/bootstrap drift).
 #
-# The heavier `ci.yml` (clippy with -D warnings, cargo pgrx test, etc.) runs
-# on pull-requests only.
+# The heavier `ci.yml` has clippy, cargo pgrx test, and the rest.
 
 name: installcheck
 
 on:
   push:
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: installcheck-${{ github.ref }}
@@ -27,7 +29,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUSTFLAGS: "-D warnings=off"
   PGRX_VERSION: "0.19.4"
 
 jobs:
@@ -80,7 +81,7 @@ jobs:
           sudo systemctl restart postgresql
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12
         with:
           toolchain: "1.96.0"
 

@@ -38,7 +38,6 @@ tempfile = "~3.27"
 termion = "~4.0"
 time = "~0.3"
 bytes = { version = "1.8.0", features = ["serde"] }
-hex = "0.4.3"
 serde_json = "1"
 
 [dependencies.rusqlite]

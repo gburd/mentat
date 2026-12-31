@@ -156,7 +156,7 @@ SELECT edn_t('[
 
 No two entities can have the same value for this attribute. Attempting to assert a duplicate value raises an error.
 
-```sql
+```edn
 {:db/ident :person/ssn
  :db/valueType :db.type/string
  :db/cardinality :db.cardinality/one
@@ -167,7 +167,7 @@ No two entities can have the same value for this attribute. Attempting to assert
 
 Same uniqueness guarantee as `:db.unique/value`, but additionally enables **upsert** semantics: if a transaction asserts a value that already exists, the existing entity is reused instead of creating a new one.
 
-```sql
+```edn
 {:db/ident :person/email
  :db/valueType :db.type/string
  :db/cardinality :db.cardinality/one
@@ -190,7 +190,7 @@ When `:db/isComponent` is true on a ref attribute:
 2. **Pull auto-expansion** -- `[*]` pull patterns automatically expand component references
 3. **Ownership semantics** -- the referenced entity is logically "owned" by the referencing entity
 
-```sql
+```edn
 {:db/ident :order/line-items
  :db/valueType :db.type/ref
  :db/cardinality :db.cardinality/many
@@ -201,7 +201,7 @@ When `:db/isComponent` is true on a ref attribute:
 
 Attributes with `:db/fulltext true` support full-text search with BM25 relevance scoring:
 
-```sql
+```edn
 {:db/ident :article/body
  :db/valueType :db.type/string
  :db/cardinality :db.cardinality/one
@@ -212,7 +212,7 @@ Attributes with `:db/fulltext true` support full-text search with BM25 relevance
 
 Attributes with `:db/noHistory true` do not retain historical values. Only the current assertion is kept; past values are not available via time-travel queries. Use this for high-churn data where history is not valuable (e.g., session tokens, ephemeral state).
 
-```sql
+```edn
 {:db/ident :user/last-seen
  :db/valueType :db.type/instant
  :db/cardinality :db.cardinality/one

@@ -195,6 +195,12 @@ function. Its value is mino (a Clojure dialect) source for
 transaction (and may itself invoke tx-functions, built-ins, or lookup refs):
 
 ```sql
+SELECT edn_t('[{:db/ident :acct/id :db/valueType :db.type/string
+                :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
+               {:db/ident :acct/balance :db/valueType :db.type/long
+                :db/cardinality :db.cardinality/one}]');
+SELECT edn_t('[{:acct/id "A-1" :acct/balance 100}]');
+
 SELECT edn_t($$[{:db/ident :acct/deposit
                  :db/fn "(fn [db id amt]
                            (let [bal (ffirst (mentat.store/q db

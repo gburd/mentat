@@ -209,7 +209,7 @@ through `postgres_fdw`. (In the working example we point both ends at the
 same cluster for reproducibility; substitute a real warehouse host in
 production.)
 
-```sql
+```sql,ignore
 CREATE EXTENSION postgres_fdw;
 CREATE SERVER warehouse_server
   FOREIGN DATA WRAPPER postgres_fdw
@@ -225,7 +225,7 @@ IMPORT FOREIGN SCHEMA warehouse_local
 Then the report — "for every issue I have closed in the EAV store, fetch the
 post-resolution metrics from the warehouse":
 
-```sql
+```sql,ignore
 WITH closed_issues AS (
   SELECT (r->>0)::bigint AS issue_eid,
          (r->>1)         AS title,

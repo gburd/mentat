@@ -81,7 +81,7 @@ SELECT * FROM gaps.validate('cancer');
 
 ## mentat.create_gaps_view
 
-```sql
+```text
 mentat.create_gaps_view(view_name text, attrs text[],
                         store text DEFAULT 'default', entities text DEFAULT NULL)
   RETURNS text   -- the view's schema-qualified name
@@ -132,7 +132,7 @@ in it. A model should not mix views of different stores: entids are per store.
 
 ## mentat.gaps_declare
 
-```sql
+```text
 mentat.gaps_declare(model text, view regclass, attr_ident text,
                     domain text[] DEFAULT NULL, stripe text DEFAULT NULL)
   RETURNS text[]   -- the domain declared

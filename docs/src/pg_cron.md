@@ -38,7 +38,7 @@ and refuse to install jobs if pg_cron is missing.
 
 ## Quick start
 
-```sql
+```sql,ignore
 -- After enabling pg_cron in postgresql.conf and restarting:
 CREATE EXTENSION pg_cron;
 CREATE EXTENSION pg_mentat;

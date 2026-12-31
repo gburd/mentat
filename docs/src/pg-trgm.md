@@ -77,7 +77,7 @@ SELECT mentat.create_trgm_index(':issue/title');
 
 Creates a partial GIN trigram index keyed by the attribute's entid:
 
-```sql
+```text
 CREATE INDEX datoms_text_trgm_<entid>
     ON mentat.datoms_text_new USING GIN (v gin_trgm_ops)
     WHERE a = <entid> AND added = true;

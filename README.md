@@ -87,7 +87,7 @@ Add it to a Rust project:
 ```toml
 [dependencies]
 # From crates.io (the package is `mentatdb`; the crate is still `mentat`):
-mentatdb = "1.12"
+mentatdb = "1.23"
 # or track the repo:
 # mentat = { package = "mentatdb", git = "https://codeberg.org/gregburd/mentat" }
 ```
@@ -170,7 +170,7 @@ Or with Nix (no pgrx toolchain to set up by hand):
 
 ```bash
 nix build --option sandbox relaxed .#pg_mentat-pg16   # or .#pg_mentat-pg15 … .#pg_mentat-pg19
-# from another flake: github:gburd/mentat/v1.21.1#pg_mentat-pg19
+# from another flake: github:gburd/mentat/v1.23.0#pg_mentat-pg19
 ```
 
 The build fetches crates and `cargo-pgrx` from the network, so the derivation
@@ -284,7 +284,7 @@ From the registry, `INSTALL mentat FROM community; LOAD mentat;`. A local build
 is unsigned, so start DuckDB with `-unsigned` (or open it with
 `allow_unsigned_extensions=true`). With a DuckDB v1.5.6 CLI:
 
-```sql
+```sql,ignore
 -- duckdb -unsigned my.duckdb
 LOAD './build/debug/mentat.duckdb_extension';
 
@@ -364,7 +364,7 @@ the host. For that reason `db_path` must not be the host's own database file.
 cargo build --release -p mentat_sqlite_ext   # -> target/release/libmentat_sqlite.so
 ```
 
-```sql
+```text
 -- sqlite3
 .load ./target/release/libmentat_sqlite
 SELECT edn_t('/tmp/demo.mentat', '[{:db/ident :person/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}]');

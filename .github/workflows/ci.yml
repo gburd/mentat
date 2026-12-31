@@ -1,12 +1,14 @@
 # .github/workflows/ci.yml
 #
 # GitHub CI for the mentat mirror. Codeberg's .forgejo/workflows/ci.yml is the
-# canonical gate; this mirrors it (Codeberg push-mirrors to GitHub, so both run
-# on every push) and adds the DuckDB backend. It exercises all THREE ways to
+# canonical gate; from "on:" down the two files are the same, which the fmt job
+# checks (Codeberg push-mirrors to GitHub, so both run on every push). They exercise all THREE ways to
 # deploy mentat:
 #   a) SQLite   — test-sqlite, test-mino, test-ffi, test-sqlite-ext
 #                 (the embedded library + CLI + C ABI + the loadable extension)
-#   b) Postgres — test-pg (the pg_mentat pgrx extension, pg13..pg19)
+#   b) Postgres — test-pg (the pg_mentat pgrx extension, pg13..pg19) and
+#                 test-pg-live (upgrades from released versions, concurrent
+#                 writers, and mentatd, on a real server)
 #   c) DuckDB   — test-duckdb (the mentat_duckdb loadable extension)
 # plus fmt / clippy / cargo-deny / nix-build.
 #
@@ -18,6 +20,9 @@ name: ci
 on:
   push:
   pull_request:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -48,6 +53,10 @@ jobs:
       # no call made while it runs may resolve through the search path.
       - name: pg_mentat script-time calls are pg_catalog-qualified
         run: python3 scripts/pg/check-script-search-path.py
+      - name: The GitHub and Forgejo workflows are the same
+        run: |
+          jobs() { sed -n '/^on:/,$p' "$1"; }
+          diff <(jobs .github/workflows/ci.yml) <(jobs .forgejo/workflows/ci.yml)
 
   clippy:
     name: clippy (-D warnings)
@@ -74,9 +83,8 @@ jobs:
             target
           key: ci-clippy-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ci-clippy-${{ runner.os }}-
-      # SQLite side + shared front-end + mino. pg_mentat's clippy runs in
-      # test-pg (needs pg_config); mentat_duckdb's in test-duckdb (needs the
-      # DuckDB extension cfg).
+      # pg_mentat's clippy runs in test-pg (it needs pg_config), the SQLite and
+      # DuckDB extensions' in test-sqlite-ext and test-duckdb.
       - name: cargo clippy
         run: cargo clippy --workspace --exclude pg_mentat --exclude mentat_duckdb --exclude mentat_sqlite_ext -- -D warnings
 
@@ -243,7 +251,7 @@ jobs:
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }}
+            | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }} --component clippy
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
         uses: actions/cache@v4
@@ -261,15 +269,96 @@ jobs:
       - name: pgrx init (download PG${{ matrix.pg }})
         run: |
           if [ "${{ matrix.pg }}" = 19 ]; then
-            curl -sSfL https://ftp.postgresql.org/pub/source/v19.0/postgresql-19.0.tar.bz2 | tar xj -C "$RUNNER_TEMP"
-            (cd "$RUNNER_TEMP/postgresql-19.0" && ./configure --prefix="$HOME/pg19" --without-icu >/dev/null && make -s -j"$(nproc)" >/dev/null && make -s install >/dev/null)
+            curl -sSfL -o /tmp/pg19.tar.bz2 https://ftp.postgresql.org/pub/source/v19.0/postgresql-19.0.tar.bz2
+            echo "a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d  /tmp/pg19.tar.bz2" | sha256sum -c
+            tar xjf /tmp/pg19.tar.bz2 -C /tmp
+            (cd /tmp/postgresql-19.0 && ./configure --prefix="$HOME/pg19" --without-icu >/dev/null && make -s -j"$(nproc)" >/dev/null && make -s install >/dev/null)
             cargo pgrx init --pg19 "$HOME/pg19/bin/pg_config"
           else
             cargo pgrx init --pg${{ matrix.pg }} download
           fi
+      - name: clippy
+        working-directory: crates/pg/pg_mentat
+        run: cargo clippy --lib --no-default-features --features "pg${{ matrix.pg }} script" -- -D warnings
       - name: cargo pgrx test (+ script feature)
         working-directory: crates/pg/pg_mentat
         run: cargo pgrx test --no-default-features --features "pg${{ matrix.pg }} script" pg${{ matrix.pg }}
+
+  # On a real server: an upgrade from released versions gives what a fresh
+  # install gives and keeps the data; writers in several sessions don't break
+  # each other's data; mentatd answers every operation.
+  test-pg-live:
+    name: test-pg-live (upgrade, concurrency, mentatd; pg${{ matrix.pg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [15, 19]
+    env:
+      PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL ${{ matrix.pg }} (PGDG) and build deps
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -sSf -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main ${{ matrix.pg }}" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+              postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} \
+              build-essential pkg-config libclang-dev clang libssl-dev
+          # cargo pgrx install and check-upgrade.sh write here.
+          sudo chown -R "$(id -u)" "$("$PG_CONFIG" --pkglibdir)" "$("$PG_CONFIG" --sharedir)/extension"
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }}
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ci-pg-live${{ matrix.pg }}-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ci-pg-live${{ matrix.pg }}-${{ runner.os }}-
+      - name: Install the extension
+        run: |
+          cargo install --locked cargo-pgrx --version "${PGRX_VERSION}"
+          cargo pgrx init --pg${{ matrix.pg }} "$PG_CONFIG"
+          cd crates/pg/pg_mentat
+          cargo pgrx install --release --no-default-features --features pg${{ matrix.pg }} --pg-config "$PG_CONFIG"
+      # PostgreSQL refuses to run as root, which a Forgejo runner may be.
+      - name: Upgrade from released versions
+        run: |
+          if [ "$(id -u)" = 0 ]; then
+            chown -R postgres "$("$PG_CONFIG" --pkglibdir)" "$("$PG_CONFIG" --sharedir)/extension"
+            runuser -u postgres -- env PG_CONFIG="$PG_CONFIG" bash scripts/pg/check-upgrade.sh
+          else
+            bash scripts/pg/check-upgrade.sh
+          fi
+      - name: Start a server
+        run: |
+          bin=$("$PG_CONFIG" --bindir)
+          as=(); [ "$(id -u)" = 0 ] && as=(runuser -u postgres --)
+          "${as[@]}" "$bin/initdb" -D /tmp/pgdata -U postgres --auth=trust >/dev/null
+          "${as[@]}" "$bin/pg_ctl" -D /tmp/pgdata -l /tmp/pg.log -w \
+            -o "-p 5499 -c unix_socket_directories=/tmp" start
+          echo "$bin" >> $GITHUB_PATH
+          { echo PGHOST=/tmp; echo PGPORT=5499; echo PGUSER=postgres; } >> $GITHUB_ENV
+      - name: Concurrent writers
+        run: bash crates/pg/pg_mentat/test/concurrent_writes.sh
+      - name: mentatd
+        run: |
+          createdb mentatd
+          psql -d mentatd -c 'CREATE EXTENSION pg_mentat'
+          DATABASE_URL="host=/tmp port=5499 user=postgres dbname=mentatd" \
+            cargo test -p mentatd --test live -- --ignored
 
   # --- c) DuckDB: the mentat_duckdb loadable extension ------------------
   test-duckdb:
@@ -289,7 +378,7 @@ jobs:
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }}
+            | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }} --component clippy
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
         uses: actions/cache@v4
@@ -305,6 +394,8 @@ jobs:
         run: |
           make configure
           make debug
+      - name: clippy
+        run: cargo clippy -p mentat_duckdb -p mentat_duckdb_store -- -D warnings
       # One binary, two DuckDB versions: v1.5.6 (the stable C API floor) and
       # v2.0.0 at d54cbbe3 (what the Community Extensions registry builds
       # against). That commit has no CLI download: scripts/duckdb-clis.sh
@@ -350,7 +441,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@v27
+      - uses: cachix/install-nix-action@ba0dd844c9180cbf77aa72a116d6fbc515d0e87b # v27
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes

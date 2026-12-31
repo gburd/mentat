@@ -31,7 +31,7 @@ per-attribute auxiliary tables keyed by entid.
 
 Each `attach_geometry_attribute(:attr, srid, geom_type)` creates:
 
-```sql
+```text
 CREATE TABLE mentat.attr_<entid>_geom(
     e BIGINT PRIMARY KEY,
     geom geometry(<geom_type>, <srid>) NOT NULL

@@ -328,7 +328,7 @@ in the current `META.json` (`~/ws/mentat/META.json`):
   `"crates/pg/pg_mentat/pg_mentat.control"` (and `docfile` — `README.md` at root
   is fine).
 - **Stale `version`.** META is `1.7.0` (both top‑level and `provides.*.version`);
-  releasing v1.8.0 requires bumping both. `Trunk.toml` is likewise `1.7.0`.
+  releasing v1.8.0 requires bumping both.
   `pgxn validate-meta` won't catch a version *mismatch with the tag* — you must
   keep them in sync yourself (or derive META version from the tag in CI).
 
@@ -348,22 +348,14 @@ the `file` path is a *correctness* bug, not a validation failure.
   - But it is **not `make`‑installable from source** by a classic PGXN user, and
     PGXN's build‑farm won't build a pgrx tree. In practice PGXN becomes a
     *discovery/metadata* channel for `pg_mentat`, while real installation happens
-    via the GitHub Release tarballs (already built by `release.yml`) or Trunk‑like
+    via the GitHub Release tarballs (already built by `release.yml`) or other
     binary registries. Decide whether a "listed but not source‑installable" PGXN
     entry is worth it. (Several pgrx extensions do exactly this — publish to PGXN
     for discoverability and ship binaries elsewhere.)
 
-### 2.3 Trunk (`pgt.dev` / `Trunk.toml`) — skip it, the registry is defunct
+### 2.3 Trunk
 
-`Trunk.toml` targets the Tembo "Trunk" PG binary registry (`pgt.dev`,
-`trunk publish`). Verified 2025‑12:
-- `pgt.dev` **no longer resolves in DNS** (dead host).
-- The `tembo-io` GitHub org / `tembo-io/trunk` repo returns **Not Found** (gone).
-- The `pg-trunk` crate on crates.io hasn't been updated since **April 2025**.
-
-Tembo wound down the hosted Trunk registry. **Do not automate Trunk.** Leave
-`Trunk.toml` in place as harmless metadata (or delete it); there's nothing live
-to publish to. Revisit only if a successor registry appears.
+The Trunk registry (`pgt.dev`) shut down in 2025.  There is nothing to publish to.
 
 ### 2.4 Automation recipe (PGXN)
 
@@ -449,7 +441,7 @@ One‑time maintainer steps:
 - PGXN tooling: `github.com/pgxn/docker-pgxn-tools`
   (`README.md`, `bin/pgxn-bundle`, `bin/pgxn-release`); image `pgxn/pgxn-tools`;
   upload endpoint `https://manager.pgxn.org/upload`.
-- Local: `~/ws/mentat/META.json`, `~/ws/mentat/Trunk.toml`,
+- Local: `~/ws/mentat/META.json`, 
   `~/ws/mentat/crates/duckdb/Makefile`, `~/ws/mentat/crates/duckdb/Cargo.toml`,
   `~/ws/mentat/.github/workflows/release.yml`,
   `~/ws/mentat/crates/pg/pg_mentat/pg_mentat.control`.
