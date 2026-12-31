@@ -353,7 +353,8 @@ pub(crate) fn finish_excisions(
     .iter()
     .map(|ty| {
         format!(
-            "SELECT x.e, x.excised_at IS NOT NULL AS sure, c.e IS NULL AS hidden, pg_catalog.bool_or(d.added) AS asserted, \
+            "SELECT x.e, x.excised_at IS NOT NULL AS sure, c.e IS NULL AS hidden, \
+                    pg_catalog.bool_or(d.added) AS asserted, \
                     (pg_catalog.array_agg(d.added ORDER BY d.tx DESC))[1] AS latest, \
                     pg_catalog.bool_and(COALESCE(t.at < x.excised_at, false)) AS old \
                FROM excised x \

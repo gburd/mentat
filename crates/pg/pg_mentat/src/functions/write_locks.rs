@@ -46,11 +46,13 @@
 //!   all of them, if the call invokes a transaction function, which may read
 //!   anything, or retracts a `:db/ident`, which any other call may be resolving;
 //!   then it needs no other key. `mentat_excise`, `drop_store`, `rename_store`,
-//!   `mentat.repair_moved_idents` and the projection's repair functions take it
-//!   EXCLUSIVE too (the SQL ones compute the same key in plpgsql). The library
+//!   `mentat.repair_moved_idents`, the projection's repair functions, and all that
+//!   make or drop the triggers on a store's `datoms` view take it EXCLUSIVE too
+//!   (`mentat.repair_moved_idents` computes the same key in plpgsql). The library
 //!   of 1.22.0 and before takes it SHARE, which conflicts with all three: a
-//!   session that has it loaded still, after an upgrade, takes other keys for
-//!   what it writes, so it and the sessions of this version write in turns.
+//!   session that has it loaded still, and can write until the extension is
+//!   updated (see write_symbols.rs), takes other keys for what it writes, so it
+//!   and the sessions of this version write in turns.
 //! * [`NS_ATTR`] (store_id, a): ROW EXCLUSIVE for every attribute it writes,
 //!   ROW SHARE for one it only reads through a lookup ref: these never
 //!   conflict. EXCLUSIVE for an attribute it alters from many to one or makes
