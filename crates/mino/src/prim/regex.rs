@@ -137,7 +137,7 @@ pub struct Compiled {
     /// The program with increasing limits on backtracking, each made when the
     /// one before isn't enough: a match can't be interrupted, so how long a
     /// larger limit would take has to be learned from a smaller one.
-    stages: RefCell<Vec<(usize, Regex)>>,
+    stages: RefCell<Vec<(usize, Rc<Regex>)>>,
 }
 
 impl Compiled {
@@ -150,13 +150,16 @@ impl Compiled {
             .build()
     }
 
-    /// The program that backtracks at most `backtracks` times.
-    fn stage(&self, backtracks: usize) -> Result<Regex, fancy_regex::Error> {
+    /// The program that backtracks at most `backtracks` times. Shared, because
+    /// a clone of a `Regex` starts without the matching tables built so far.
+    fn stage(&self, backtracks: usize) -> Result<Rc<Regex>, fancy_regex::Error> {
         let mut stages = self.stages.borrow_mut();
         if let Some((_, re)) = stages.iter().find(|(limit, _)| *limit == backtracks) {
             return Ok(re.clone());
         }
-        let re = timed(|| Compiled::build(&self.source, self.size, backtracks))?;
+        let re = Rc::new(timed(|| {
+            Compiled::build(&self.source, self.size, backtracks)
+        })?);
         stages.push((backtracks, re.clone()));
         Ok(re)
     }
@@ -196,7 +199,7 @@ fn compile_source(it: &mut Interp, source: String, ctx: &str) -> Result<Rc<Compi
             let compiled = Rc::new(Compiled {
                 source,
                 size,
-                stages: RefCell::new(vec![(FIRST_STAGE, re)]),
+                stages: RefCell::new(vec![(FIRST_STAGE, Rc::new(re))]),
             });
             // Only one that isn't of the ordinary size at a time.
             cache.retain(|c| std::ptr::eq(c.size, &SIZES[0]) || std::ptr::eq(size, &SIZES[0]));

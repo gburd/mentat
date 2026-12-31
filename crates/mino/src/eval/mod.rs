@@ -661,6 +661,15 @@ impl Interp {
         Ok(())
     }
 
+    /// [`Interp::settle`] between the parts of a long native operation, so that
+    /// each part has a budget of its own and the hook can run.
+    pub(crate) fn settle_pending(&mut self) -> Result<(), Throw> {
+        if work::pending() {
+            self.settle()?;
+        }
+        Ok(())
+    }
+
     /// Run the host check hook; an `Err` becomes an uncatchable limit trip
     /// carrying the hook's message.
     fn run_hook(&mut self) -> Result<(), Throw> {

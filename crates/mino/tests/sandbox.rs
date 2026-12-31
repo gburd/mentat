@@ -269,6 +269,58 @@ fn native_work_is_limited() {
     assert!(e.contains("too large to print"), "{e}");
 }
 
+/// The host can stop a replacement between two matches.
+#[test]
+fn a_long_replacement_can_be_cancelled() {
+    let mut it = Interpreter::sandboxed();
+    let text = "ab ".repeat(2_000_000);
+    it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text)));
+    let start = Instant::now();
+    it.set_check_hook(Box::new(move || match start.elapsed() {
+        t if t > Duration::from_millis(20) => Err(mino_rs::error::throw_str("cancelled")),
+        _ => Ok(()),
+    }));
+    let e = err_of(
+        &mut it,
+        "(count (clojure.string/replace text #\"\\w+\" \"x\"))",
+    );
+    assert!(e.contains("cancelled"), "{e}");
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// Splitting or replacing in a text of ordinary size is a small part of the
+/// budget, however many matches there are.
+#[test]
+fn many_matches_are_cheap() {
+    let text = "(loop [i 0 s \"ab, cd; \"] (if (< i 15) (recur (inc i) (str s s)) s))";
+    for (src, result) in [
+        (
+            "(count (clojure.string/replace s #\"\\w+\" \"x\"))",
+            "196608",
+        ),
+        ("(count (clojure.string/split s #\"[,;] \"))", "65536"),
+        (
+            "(count (clojure.string/replace s #\"(\\w)(\\w)\" \"$2$1\"))",
+            "262144",
+        ),
+        (
+            "(count (clojure.string/replace s #\"\\w(?=[a-z])\" \"\"))",
+            "196608",
+        ),
+    ] {
+        let (mut it, _) = limited();
+        let r = it.eval_to_string(&format!("(let [s {text}] {src})"));
+        assert_eq!(r.as_deref(), Ok(result), "{src}");
+        // A debug build takes several times longer than a release build.
+        let steps = it.interp().steps;
+        assert!(steps < 8_000_000, "{src}: {steps}");
+    }
+}
+
 /// Garbage from big-number arithmetic is collected as the script runs.
 #[test]
 fn big_number_garbage_is_collected() {

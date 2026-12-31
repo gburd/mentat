@@ -361,6 +361,7 @@ fn regex_split(it: &mut Interp, s: &str, pat: &Value, limit: i64) -> Result<Valu
             break;
         }
         it.charge(1, PIECE)?;
+        it.settle_pending()?;
         let Some((ms, me)) = find(it, &re, s, search, "split")? else {
             break;
         };
@@ -416,6 +417,7 @@ fn regex_replace(
     let mut search = 0usize;
     loop {
         it.charge(1, 0)?;
+        it.settle_pending()?;
         let Some(m) = captures(it, &re, s, search, "replace")? else {
             break;
         };
