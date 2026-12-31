@@ -211,11 +211,13 @@ fn erase(
 ) -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
     let schema_prefix = format!("{schema_name}.");
     // The excised entities' text on :db/fulltext attributes, for the
-    // fulltext copy table below (read before the log rows go).
+    // fulltext copy table below (read before the rows go). What an excision
+    // before 1.19.0 left has no log row, only a current one.
     let fulltext_texts: Vec<String> = Spi::connect(|client| {
         let rows = client.select(
             &format!(
-                "SELECT DISTINCT d.v FROM {schema_prefix}datoms_text_new d \
+                "SELECT d.v FROM (SELECT store_id, e, a, v FROM {schema_prefix}datoms_text_new \
+                                  UNION SELECT store_id, e, a, v FROM {schema_prefix}current_text) d \
                  JOIN {schema_prefix}schema s ON s.entid = d.a AND s.fulltext \
                  WHERE d.store_id = {store_id} AND d.e = ANY(ARRAY[{eid_list}]::BIGINT[])"
             ),

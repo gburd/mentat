@@ -74,6 +74,54 @@ fn the_1_19_1_edge_is_the_1_19_0_script() {
     assert_eq!(head.lines().filter(|l| l.starts_with("-- === ")).count(), 1);
 }
 
+/// 1.18.0 -> 1.22.0 is the released scripts of the steps it replaces, one after the other,
+/// except for how it locks and for what it does about excised entities.
+#[test]
+fn the_1_22_0_edge_from_1_18_0_is_the_released_scripts() {
+    // From the first section on. A script without one has only comments.
+    let sections = |script: &'static str| -> &'static str {
+        match script.find("\n-- === ") {
+            Some(at) => &script[at + 1..],
+            None => {
+                assert!(script.lines().all(|l| l.is_empty() || l.starts_with("--")));
+                ""
+            }
+        }
+    };
+    let cut = |script: &str, from: &str, to: &str| -> String {
+        assert_eq!(script.matches(from).count(), 1, "{from}");
+        let start = script.find(from).unwrap();
+        let end = start + script[start..].find(to).expect(to);
+        format!("{}{}", &script[..start], &script[end..])
+    };
+    let rest = |script: &str| {
+        let script = cut(
+            script,
+            "-- === upgrade-locks (#428) ===\n",
+            "-- === pg-subs ===\n",
+        );
+        cut(
+            &script,
+            "-- Entities excised before 1.19.0 (#396).",
+            "$excised$;\n",
+        )
+    };
+    let released = [
+        include_str!("../sql/pg_mentat--1.18.0--1.19.1.sql"),
+        include_str!("../sql/pg_mentat--1.19.1--1.20.0.sql"),
+        include_str!("../sql/pg_mentat--1.20.0--1.21.0.sql"),
+        include_str!("../sql/pg_mentat--1.21.0--1.21.1.sql"),
+        include_str!("../sql/pg_mentat--1.21.1--1.22.0.sql"),
+    ]
+    .map(sections)
+    .into_iter()
+    .filter(|s| !s.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n");
+    let edge = sections(include_str!("../sql/pg_mentat--1.18.0--1.22.0.sql"));
+    assert_eq!(rest(edge), rest(&released));
+}
+
 /// The 1.21.1 -> 1.22.0 upgrade creates the pg_gaps helpers with the same
 /// definitions a fresh install gets from sql/33_pg_gaps_helpers.sql.
 #[test]

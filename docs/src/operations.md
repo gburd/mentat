@@ -789,6 +789,12 @@ is now the transaction id ([The transaction tempid](datomic-compat.md#the-transa
 The 1.19 library runs a 1.18.0 catalog, so a deploy can restart first and
 run the update later.
 
+This section describes the scripts of the packages up to 1.22.0. With the 1.23.0
+package, an update from 1.18.0 or earlier takes another script, 1.18.0 to 1.22.0, that
+does the same with two differences: it gets its locks beside steady writers
+([section 10](#10-upgrading-to-1230)), and it
+[deletes nothing of excised entities](#entities-excised-before-1190).
+
 Update from 1.18.0 to 1.19.1 or later, not to 1.19.0:
 `ALTER EXTENSION pg_mentat UPDATE` with no version (or `TO '1.19.1'`). The
 1.18.0 to 1.19.0 script takes its locks one at a time, as each step needs
@@ -836,20 +842,42 @@ read every live string value: measured on an assert-enabled build, a pg_fts
 index over 100,000 values took 26 s to rebuild, the trigram move on 383,000
 values 0.9 s. On a big store, plan a maintenance window.
 
-The upgrade also deletes what `mentat_excise` left in the current-state
-tables on 1.5.0 to 1.18.0, for the entities `mentat.excision_log` lists.
-It runs as the role that runs `ALTER EXTENSION`, usually a superuser, in
-tables a store's owner owns, so each of its statements runs as the tables'
-owner, in a security-restricted operation with a pinned search_path, the
-way VACUUM and `REFRESH MATERIALIZED VIEW` run as a table's owner: a
-trigger or index function the owner put on those tables runs with the
-owner's privileges. As a second check, a store is skipped, with a WARNING,
-if its schema and tables have more than one owner, or if any of its tables
-is a partition or in an inheritance tree, has a DELETE trigger, a rule, a
-foreign key pointing at it, a column type of its own, or an index, CHECK
-constraint or statistics object that uses a non-superuser's function,
-operator or type. For a skipped store, run `mentat_excise` again on the
-ids `mentat.excision_log` lists after the upgrade.
+### Entities excised before 1.19.0
+
+From 1.5.0 to 1.18.0, `mentat_excise` left the current values of an entity, its
+`:db/ident`, its vectors and geometries, and its text in the fulltext table.
+
+With the 1.23.0 package, the update from 1.18.0 names in a `WARNING` the entities in
+`mentat.excision_log` that still have such rows, with the `mentat_excise` call that deletes
+them, and deletes nothing itself. A value that somebody asserted again after the excision
+looks just the same, since 1.18.0 logged nothing for it. And the table has only the name
+that the store had, which can be another store's now. Look at the entities, then excise
+them again, and see [Excised texts](#excised-texts).
+
+The packages 1.19.0 to 1.22.0 deleted these rows in the update from 1.18.0. If a named
+store had taken the name of one with excisions, by a rename or after a `drop_store`, that
+deleted rows of the wrong store: those of `idents` which
+[1.18.0 had moved](#idents-moved-by-1180-and-earlier-415). A transaction that uses such an
+ident then fails with `:db.error/ident-not-found`. Queries still find it, so this lists the
+idents that have no row, for a store `acme`:
+
+```sql
+SELECT ':' || k.v AS ident, k.e AS entity
+  FROM mentat_acme.current_keyword k
+ WHERE k.a = 10    -- :db/ident
+   AND NOT EXISTS (SELECT 1 FROM mentat_acme.idents i WHERE i.ident = ':' || k.v);
+```
+
+Asserting an ident again brings its row back, and changes no fact:
+
+```sql
+SELECT t('acme', '[{:db/ident :color/red}]');
+```
+
+The ident then names the entity that has it by its `:db/ident` datom. What was written to
+the entity to which 1.18.0 had moved the ident is still there. To merge the two, insert the
+rows from a backup of `mentat_acme.idents` made before the update instead, and run
+`mentat.repair_moved_idents('acme')`.
 
 ## 10. Upgrading to 1.23.0
 
@@ -908,8 +936,9 @@ transaction that wrote to a store stays open for the 30 s, the update fails with
 writers, and run it again. It can also fail so if a transaction that has only read stays
 open, and others write to several stores each: end the one that reads.
 
-From 1.18.0, stop the writers for the update. The update runs the 1.18.0 to 1.19.1 step first
-([section 9](#9-upgrading-to-1190)), which needs a moment without any reader or writer
-of a store and gives up after 30 s (`could not lock the stores' tables`): four clients
-that write without a pause are enough to keep it out. If a transaction is open that
-wrote to a store and was rolled back to a savepoint, the update fails as well, at once.
+From 1.18.0 it first waits in the same way for the locks of
+[section 9](#9-upgrading-to-1190), for up to 30 s, and fails with `could not lock the
+stores' tables` if a transaction that read or wrote a store stays open. Writers can go on:
+with 2 to 24 of them that never paused, it took 0.2 to 0.7 s, and the longest write 0.2 s.
+Reads and writes then wait until it ends, and it builds indexes: on a big store, plan a
+maintenance window.
