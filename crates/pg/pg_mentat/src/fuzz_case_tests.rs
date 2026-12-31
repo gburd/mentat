@@ -40,14 +40,22 @@ mod tests {
                 }
             }
             options["tagged"] = json!(true);
-            let got = crate::functions::query::mentat_query(query, pgrx::JsonB(options))
-                .unwrap_or_else(|e| panic!("{query} {}: {e}", case[1]));
-            assert_eq!(
-                sorted(&got.0["results"]),
-                sorted(&case[2]),
-                "{query} {}",
-                case[1]
-            );
+            // With many alternatives, an or is compiled another way.
+            let many = "(or [(= 1 1)] [(= 2 2)]) ".repeat(5);
+            for query in [
+                query.to_string(),
+                query.replace(":where ", &format!(":where {many}")),
+            ] {
+                let options = pgrx::JsonB(options.clone());
+                let got = crate::functions::query::mentat_query(&query, options)
+                    .unwrap_or_else(|e| panic!("{query} {}: {e}", case[1]));
+                assert_eq!(
+                    sorted(&got.0["results"]),
+                    sorted(&case[2]),
+                    "{query} {}",
+                    case[1]
+                );
+            }
         }
     }
 }

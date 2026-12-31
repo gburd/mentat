@@ -4,18 +4,19 @@
 //! the query's own, a `not`'s and a rule clause's.  A [`Body`] maps each
 //! variable to the [`Term`] it is bound to, and all bodies share one
 //! parameter list and one alias counter, so SQL text is only ever put
-//! together, never edited.  An `or` is gone before that ([`disjuncts`]).
+//! together, never edited.  [`Compiler::alternatives`] takes most `or`s out
+//! before that.
 
 use crate::cache::{AttributeInfo, SchemaCache};
 use crate::functions::query::TemporalOption;
-use crate::functions::scope::{disjuncts, shown};
+use crate::functions::scope::{shown, Joins};
 use crate::functions::term::{ColTy, Term, FALSE, TAG};
 use crate::functions::value::{Error, Lit, Scalar, Ty};
 use crate::types::instant::sql_micros_from_instant;
 use edn::query::{
-    Binding, FnArg, NonIntegerConstant, NotJoin, ParsedQuery, Pattern, PatternNonValuePlace,
-    PatternValuePlace, Predicate, Rule, RuleClause, RuleInvocation, SrcVar, TypeAnnotation,
-    UnifyVars, Variable, VariableOrPlaceholder, WhereClause, WhereFn,
+    Binding, FnArg, NonIntegerConstant, NotJoin, OrJoin, ParsedQuery, Pattern,
+    PatternNonValuePlace, PatternValuePlace, Predicate, Rule, RuleClause, RuleInvocation, SrcVar,
+    TypeAnnotation, UnifyVars, Variable, VariableOrPlaceholder, WhereClause, WhereFn,
 };
 use pgrx::datum::{DatumWithOid, TimestampWithTimeZone};
 use serde_json::Value as Json;
@@ -23,6 +24,14 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Microseconds from 1970 to PostgreSQL's epoch, 2000-01-01.
 pub(crate) const PG_EPOCH: i64 = 946_684_800_000_000;
+
+/// A rule's SQL is put in the place of its calls, until these copies have added
+/// this many parts to the statement ([`Compiler::grow`]).
+const MAX_INLINED: usize = 128;
+
+/// A function's value is computed once if it would else be an expression of
+/// more columns than this.
+const MAX_EXPRESSION: usize = 64;
 
 /// The statement's parameters.
 #[derive(Default)]
@@ -117,6 +126,9 @@ pub(crate) struct Body {
     pub(crate) conds: Vec<String>,
     /// The SQL value of each bound variable.
     pub(crate) env: HashMap<String, Term>,
+    /// The variables of `env` that only the query around this `not` has bound
+    /// so far.
+    pub(crate) foreign: HashSet<String>,
     /// Variables with one given value.  Each place such a variable is used in
     /// takes the value in its own type, so a variable may be here and in
     /// `env`.
@@ -136,6 +148,14 @@ pub(crate) struct Body {
 }
 
 impl Body {
+    /// A conjunction that knows the given values of this one, and nothing else.
+    pub(crate) fn given_only(&self) -> Body {
+        Body {
+            lits: self.lits.clone(),
+            ..Body::default()
+        }
+    }
+
     /// Whether `var` has one given value.
     pub(crate) fn is_given(&self, var: &str) -> bool {
         self.lits.contains_key(var)
@@ -169,7 +189,7 @@ impl Body {
 /// each has one.  In one of several a variable may have a type that a function
 /// does not take, as when an `or` binds it to a string or a long: there is no
 /// match in that one.
-fn all_mistyped<'b>(bodies: impl IntoIterator<Item = &'b Body>) -> Option<String> {
+pub(crate) fn all_mistyped<'b>(bodies: impl IntoIterator<Item = &'b Body>) -> Option<String> {
     let errors: Option<Vec<&String>> = bodies.into_iter().map(|b| b.mistyped.as_ref()).collect();
     errors?.first().map(|e| (*e).clone())
 }
@@ -185,6 +205,9 @@ pub(crate) enum Operand {
 struct RuleTable {
     cte: String,
     types: Vec<ColTy>,
+    /// What one call adds to the statement ([`Compiler::grow`]).
+    parts: usize,
+    joins: Joins,
 }
 
 /// The rule whose clause is being compiled, for its call of itself.
@@ -201,7 +224,7 @@ pub(crate) struct Attr {
 }
 
 /// Where a compilation can be taken back to.
-struct Mark(usize, usize, usize, usize);
+struct Mark(usize, usize, usize, usize, usize, Joins);
 
 pub(crate) struct Compiler<'q> {
     pub(crate) params: Params,
@@ -218,7 +241,7 @@ pub(crate) struct Compiler<'q> {
     rules: &'q [Rule],
     /// The database sources that the query's `:in` declares.
     sources: BTreeSet<SrcVar>,
-    /// The query's `:where`, once its rules are compiled.
+    /// The query's `:where`.
     clauses: &'q [WhereClause],
     tables: HashMap<String, RuleTable>,
     /// Rules being compiled, outermost first.
@@ -227,7 +250,20 @@ pub(crate) struct Compiler<'q> {
     ctes: Vec<String>,
     recursive: bool,
     aliases: usize,
-    fresh: usize,
+    /// Numbers the names that `or-join` and `not-join` give to variables of
+    /// their own.
+    pub(crate) fresh: usize,
+    /// Keep an `or` as one clause where possible.
+    pub(crate) compact: bool,
+    /// The size of the statement so far, and its limit ([`Compiler::grow`]).
+    pub(crate) parts: usize,
+    pub(crate) max_parts: usize,
+    pub(crate) joins: Joins,
+    /// The parts that copies of rules have added.
+    inlined: usize,
+    /// How many columns PostgreSQL reads for the value of a function, by its
+    /// alias, once the expressions it is made of are put in.
+    sizes: HashMap<String, usize>,
     range_uses: Vec<(i64, &'static str)>,
     typed_scans: usize,
     union_scans: usize,
@@ -265,6 +301,12 @@ impl<'q> Compiler<'q> {
             recursive: false,
             aliases: 0,
             fresh: 0,
+            compact: false,
+            parts: 0,
+            max_parts: usize::MAX,
+            joins: Joins::default(),
+            inlined: 0,
+            sizes: HashMap::new(),
             range_uses: Vec::new(),
             typed_scans: 0,
             union_scans: 0,
@@ -279,17 +321,18 @@ impl<'q> Compiler<'q> {
         inputs: Inputs,
     ) -> Result<Vec<(Vec<WhereClause>, Body)>, Error> {
         let clauses = &parsed.where_clauses;
+        self.clauses = clauses;
         self.sources.clone_from(&parsed.in_sources);
+        self.plan_size(parsed)?;
         for call in rule_calls(clauses) {
             self.rule(call)?;
         }
-        self.clauses = clauses;
         let start = Body {
             lits: inputs.lits,
             ..Body::default()
         };
         let mut out = Vec::new();
-        for clauses in disjuncts(clauses, &mut self.fresh)? {
+        for clauses in self.alternatives(clauses, &start.lits)? {
             let body = self.body(&clauses, &start, &inputs.rows)?;
             out.push((clauses, body));
         }
@@ -306,6 +349,27 @@ impl<'q> Compiler<'q> {
             (false, true) => format!("WITH RECURSIVE {} ", self.ctes.join(", ")),
             (false, false) => format!("WITH {} ", self.ctes.join(", ")),
         }
+    }
+
+    /// Whether `clauses` call a rule that is being compiled.
+    pub(crate) fn calls_rule_in_progress(&self, clauses: &[WhereClause]) -> bool {
+        rule_calls(clauses)
+            .iter()
+            .any(|r| self.stack.contains(&r.name.0))
+    }
+
+    /// The query's `:where`, which a rule does not see.
+    fn clauses_in_scope(&self) -> &'q [WhereClause] {
+        if self.stack.is_empty() {
+            self.clauses
+        } else {
+            &[]
+        }
+    }
+
+    /// The types of the columns of a rule that is compiled already.
+    pub(crate) fn rule_types(&self, name: &str) -> Option<&[ColTy]> {
+        self.tables.get(name).map(|t| t.types.as_slice())
     }
 
     pub(crate) fn cache(&self) -> &'static SchemaCache {
@@ -338,6 +402,8 @@ impl<'q> Compiler<'q> {
             self.range_uses.len(),
             self.typed_scans,
             self.union_scans,
+            self.parts,
+            self.joins,
         )
     }
 
@@ -346,6 +412,8 @@ impl<'q> Compiler<'q> {
         self.range_uses.truncate(mark.1);
         self.typed_scans = mark.2;
         self.union_scans = mark.3;
+        self.parts = mark.4;
+        self.joins = mark.5;
     }
 
     // ------------------------------------------------------------------
@@ -512,7 +580,7 @@ impl<'q> Compiler<'q> {
     // A conjunction
     // ------------------------------------------------------------------
 
-    /// Compile `clauses`, which contain no `or`, given the bindings of
+    /// Compile one of the alternatives of a clause list, given the bindings of
     /// `outer` (a `not` sees those of the query around it).  The order of the
     /// clauses does not matter: what binds variables goes first.
     pub(crate) fn body(
@@ -521,8 +589,10 @@ impl<'q> Compiler<'q> {
         outer: &Body,
         inputs: &[Rows],
     ) -> Result<Body, Error> {
+        self.grow(1)?;
         let mut b = Body {
             env: outer.env.clone(),
+            foreign: outer.env.keys().cloned().collect(),
             lits: outer.lits.clone(),
             log_vars: outer.log_vars.clone(),
             ..Body::default()
@@ -534,6 +604,7 @@ impl<'q> Compiler<'q> {
         let mut annotations = Vec::new();
         let mut predicates = Vec::new();
         let mut nots = Vec::new();
+        let mut ors = Vec::new();
         for clause in clauses {
             if let WhereClause::Pred(Predicate { args, .. })
             | WhereClause::WhereFn(WhereFn { args, .. }) = clause
@@ -554,9 +625,7 @@ impl<'q> Compiler<'q> {
                 WhereClause::TypeAnnotation(t) => annotations.push(t),
                 WhereClause::Pred(p) => predicates.push(p),
                 WhereClause::NotJoin(n) => nots.push(n),
-                WhereClause::OrJoin(_) => {
-                    return Err(":db.error/internal an or clause was not expanded".into())
-                }
+                WhereClause::OrJoin(o) => ors.push(o),
             }
         }
         // A value read through a variable attribute can have any type, so
@@ -573,6 +642,13 @@ impl<'q> Compiler<'q> {
         for call in calls {
             self.call(&mut b, call)?;
         }
+        // One without variables is a condition on those bound below.
+        let (tables, conditions): (Vec<&OrJoin>, Vec<&OrJoin>) = ors
+            .into_iter()
+            .partition(|o| matches!(&o.unify_vars, UnifyVars::Explicit(vars) if !vars.is_empty()));
+        for or in tables {
+            self.or(&mut b, or)?;
+        }
         for p in untyped {
             self.pattern(&mut b, p)?;
         }
@@ -587,9 +663,28 @@ impl<'q> Compiler<'q> {
             let cond = self.predicate(&b, p)?;
             b.conds.push(cond);
         }
-        for n in nots {
-            self.not(&mut b, n)?;
+        for or in conditions {
+            self.or(&mut b, or)?;
         }
+        if !nots.is_empty() {
+            // A not in a not looks up the values of the query around both. With
+            // those of the one around it, PostgreSQL may join the two in full,
+            // and again on each level.
+            let mut around = b.clone();
+            for (v, term) in &outer.env {
+                if b.env.get(v).map(Term::ty) == Some(term.ty()) {
+                    around.env.insert(v.clone(), term.clone());
+                }
+            }
+            for n in nots {
+                self.not(&mut b, &around, n)?;
+            }
+        }
+        // PostgreSQL makes a join of an EXISTS too, and orders those together
+        // with the others up to its join_collapse_limit, 8.
+        let tables = b.from.len();
+        let subqueries = b.conds.iter().filter(|c| c.contains("EXISTS (")).count();
+        self.joins.add(tables.max((tables + subqueries).min(8)));
         Ok(b)
     }
 
@@ -655,7 +750,12 @@ impl<'q> Compiler<'q> {
             }
             Some(bound) => {
                 b.conds.push(bound.same(&place));
-                if matches!((bound, &place), (Term::Mixed { .. }, Term::One(..))) {
+                // What follows in a not joins with the place in it. Joined with
+                // the query around it only, its clauses would be a cross product.
+                let first_here = b.foreign.contains(var) && bound.ty() == place.ty();
+                let narrower = matches!((bound, &place), (Term::Mixed { .. }, Term::One(..)));
+                if first_here || narrower {
+                    b.foreign.remove(var);
                     b.env.insert(var.to_string(), place);
                 }
             }
@@ -715,6 +815,7 @@ impl<'q> Compiler<'q> {
             }
             (None, _) => constant.as_ref().and_then(Lit::natural_type),
         };
+        self.grow(if ty.is_some() { 1 } else { Ty::ALL.len() })?;
         let history = self.temporal.history || p.added != PatternNonValuePlace::Placeholder;
         let d = self.alias('d');
         let value = match ty {
@@ -808,7 +909,7 @@ impl<'q> Compiler<'q> {
                 None
             } else {
                 self.used_type(var, clauses)
-                    .or_else(|| self.used_type(var, self.clauses))
+                    .or_else(|| self.used_type(var, self.clauses_in_scope()))
             };
             let mut cells = Vec::new();
             for row in &r.rows {
@@ -897,7 +998,7 @@ impl<'q> Compiler<'q> {
         })
     }
 
-    fn place_type(&self, var: &str, clauses: &[WhereClause]) -> Option<Ty> {
+    pub(crate) fn place_type(&self, var: &str, clauses: &[WhereClause]) -> Option<Ty> {
         let is = |p: &PatternNonValuePlace| matches!(p, PatternNonValuePlace::Variable(v) if v.as_str() == var);
         // A variable that a join doesn't list is another one in it.
         let in_scope = |vars: &UnifyVars| match vars {
@@ -935,10 +1036,11 @@ impl<'q> Compiler<'q> {
         })
     }
 
-    fn not(&mut self, b: &mut Body, n: &NotJoin) -> Result<(), Error> {
+    /// Add the not `n` to `b`.  `around`: the bindings it sees.
+    fn not(&mut self, b: &mut Body, around: &Body, n: &NotJoin) -> Result<(), Error> {
         if let UnifyVars::Explicit(vars) = &n.unify_vars {
             for v in vars {
-                if !b.env.contains_key(v.as_str()) && !b.lits.contains_key(v.as_str()) {
+                if !around.env.contains_key(v.as_str()) && !around.lits.contains_key(v.as_str()) {
                     return Err(format!(
                         ":db.error/unbound-variable-in-not Variable {} of (not-join ...) is not \
                          bound outside it.",
@@ -949,8 +1051,8 @@ impl<'q> Compiler<'q> {
             }
         }
         let mut inner = Vec::new();
-        for clauses in disjuncts(&n.clauses, &mut self.fresh)? {
-            inner.push(self.body(&clauses, b, &[])?);
+        for clauses in self.alternatives(&n.clauses, &around.lits)? {
+            inner.push(self.body(&clauses, around, &[])?);
         }
         for body in &inner {
             b.conds
@@ -1013,7 +1115,7 @@ impl<'q> Compiler<'q> {
                     self.rule(inner)?;
                 }
             }
-            for body in disjuncts(&clause.body, &mut self.fresh)? {
+            for body in self.alternatives(&clause.body, &HashMap::new())? {
                 bodies.push((&clause.head.args, body));
             }
         }
@@ -1133,19 +1235,38 @@ impl<'q> Compiler<'q> {
             .flat_map(|(i, ty)| ty.columns().into_iter().map(move |c| format!("col{i}_{c}")))
             .collect();
         // Inlined, so that the query's own conditions reach its datoms.  A
-        // recursive CTE can't be.
-        let how = if recursive.is_empty() {
-            "NOT MATERIALIZED "
-        } else {
-            self.recursive = true;
-            ""
-        };
+        // recursive CTE can't be, and rules that each call the next one twice
+        // would double with every one.
+        let size = self.parts - mark.4;
+        let clauses = self.rules.iter().flat_map(|r| &r.clauses);
+        let calls = clauses
+            .flat_map(|c| rule_calls(&c.body))
+            .chain(rule_calls(self.clauses))
+            .filter(|call| call.name.0 == name)
+            .count();
+        let copies = size.saturating_mul(calls.saturating_sub(1));
+        let inlined = recursive.is_empty() && self.inlined.saturating_add(copies) <= MAX_INLINED;
+        if inlined {
+            self.inlined += copies;
+        }
+        self.recursive |= !recursive.is_empty();
+        let how = if inlined { "NOT MATERIALIZED " } else { "" };
         self.ctes.push(format!(
             "{cte}({}) AS {how}({})",
             columns.join(", "),
             parts.join(" UNION ")
         ));
-        Ok(RuleTable { cte, types })
+        let (parts, joins) = if inlined {
+            (size, self.joins.since(&mark.5))
+        } else {
+            (1, Joins::default())
+        };
+        Ok(RuleTable {
+            cte,
+            types,
+            parts,
+            joins,
+        })
     }
 
     fn head_terms(&mut self, name: &str, head: &[FnArg], b: &Body) -> Result<Vec<Term>, Error> {
@@ -1173,6 +1294,8 @@ impl<'q> Compiler<'q> {
                     .get(name)
                     .cloned()
                     .ok_or(":db.error/internal a rule was not compiled")?;
+                self.grow(table.parts)?;
+                self.joins.add_all(&table.joins);
                 let alias = self.alias('r');
                 b.from.push(format!("{} AS {alias}", table.cte));
                 (alias, table.types)
@@ -1289,7 +1412,7 @@ impl<'q> Compiler<'q> {
         self.lit_term(lit)
     }
 
-    fn predicate(&mut self, b: &Body, p: &Predicate) -> Result<String, Error> {
+    pub(crate) fn predicate(&mut self, b: &Body, p: &Predicate) -> Result<String, Error> {
         let op = p.operator.0.as_str();
         if op == "missing?" {
             return self.missing(b, &p.args);
@@ -1461,12 +1584,28 @@ impl<'q> Compiler<'q> {
     /// Name `columns` so an expression used twice is written once.
     pub(crate) fn lateral(&mut self, b: &mut Body, columns: &[(String, &str)]) -> String {
         let alias = self.alias('f');
+        // PostgreSQL puts the expression in the place of each use, so a chain
+        // of `[(+ ?x ?x) ?y] [(+ ?y ?y) ?z]` would double with each link.
+        let size = |x: &str| -> usize {
+            let uses = self
+                .sizes
+                .iter()
+                .map(|(f, n)| x.matches(&format!("{f}.")).count() * n);
+            uses.sum::<usize>().max(1)
+        };
+        let size = columns.iter().map(|(x, _)| size(x)).max().unwrap_or(1);
+        let (size, fence) = if size > MAX_EXPRESSION {
+            (1, " OFFSET 0")
+        } else {
+            (size, "")
+        };
+        self.sizes.insert(alias.clone(), size);
         let columns: Vec<String> = columns
             .iter()
             .map(|(x, name)| format!("{x} AS {name}"))
             .collect();
         b.from.push(format!(
-            "LATERAL (SELECT {}) AS {alias}",
+            "LATERAL (SELECT {}{fence}) AS {alias}",
             columns.join(", ")
         ));
         alias

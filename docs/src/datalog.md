@@ -172,7 +172,20 @@ Match any of several alternatives:
      [?e :person/role "superuser"])]
 ```
 
-A branch of several clauses is an `(and ...)`.  An `or` can hold a `not` or another `or`, and a query can have several.  They are expanded into one query for each combination of their branches, at most 256: with many combinations, a rule is faster.
+A branch of several clauses is an `(and ...)`.  An `or` can hold a `not` or another `or`, and a query can have several.  An `or` can have any number of branches.
+
+With a few branches, each combination of them becomes a query of its own, which gives PostgreSQL the most freedom.  With more than 16 combinations, an `or` becomes one table instead, if each of its branches binds all of the variables that the `or` shares with the rest of the query, with patterns or rules, and to values of the same type.  An `or` of predicates only becomes a condition.  Any other `or` stays written out: a query with several of those is refused with `:db.error/query-too-large` when they combine to more than 256 alternatives, or to more than PostgreSQL can plan in about 200 MB of memory.  To avoid that, repeat the pattern that binds the variable in each branch, or move the `or` into a rule:
+
+```clojure
+;; ?n comes from outside of the or
+[?e :person/name ?n]
+(or-join [?e ?n] (and [?e :person/age 30] [(!= ?n "Bob")]) ...)
+
+;; each branch binds ?n by itself
+(or-join [?e ?n] (and [?e :person/name ?n] [?e :person/age 30] [(!= ?n "Bob")]) ...)
+```
+
+`not`s can be up to 50 deep inside each other.
 
 ### OR-JOIN
 

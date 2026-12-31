@@ -194,13 +194,22 @@ pub(crate) struct Settings {
 
 impl Settings {
     /// `complex`: the query has joins, aggregates or rules that a larger
-    /// work_mem helps.
-    pub(crate) fn apply(complex: bool) -> Settings {
+    /// work_mem helps.  `geqo_threshold`: see [`Joins::threshold`].
+    ///
+    /// [`Joins::threshold`]: crate::functions::scope::Joins::threshold
+    pub(crate) fn apply(complex: bool, geqo_threshold: Option<usize>) -> Settings {
         // SAFETY: opens a level that drop() or the transaction's abort closes.
         let nest_level = unsafe { pg_sys::NewGUCNestLevel() };
         let settings = Settings { nest_level };
         // Against disk exhaustion from large sorts and hash joins.
         set("temp_file_limit", &crate::planner::temp_file_limit());
+        // SAFETY: the server's setting, an int that only this backend changes.
+        let own = unsafe { pg_sys::geqo_threshold };
+        if let Some(threshold) = geqo_threshold {
+            let threshold = threshold.min(usize::try_from(own).unwrap_or(threshold));
+            set("geqo_threshold", &threshold.to_string());
+            set("geqo_effort", "1");
+        }
         if crate::planner::optimizer_hints_enabled() {
             // Prefer the covering indexes (EAVT, AEVT, AVET, VAET).
             set("enable_seqscan", "off");

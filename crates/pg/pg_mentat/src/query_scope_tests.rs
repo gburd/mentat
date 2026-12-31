@@ -132,6 +132,20 @@ mod tests {
         ]);
     }
 
+    /// A variable that a branch does not bind is not bound in a not-join in
+    /// it, also if one outside has its name.
+    #[pg_test]
+    fn a_listed_variable_has_to_be_bound() {
+        setup();
+        let query = "[:find ?e :where [?e :q/friend ?x]
+                      (or-join [?e] (and [?e :q/age 5] (not-join [?e ?x] [?e :q/ok false])))]";
+        let err = answer(query).expect_err(query);
+        assert!(
+            err.contains("Variable ?x of (not-join ...) is not bound"),
+            "{err}"
+        );
+    }
+
     /// A variable that an or-join or not-join doesn't list is its own.
     #[pg_test]
     fn joins_have_their_own_variables() {
@@ -271,6 +285,101 @@ mod tests {
             let query = format!("[:find [?v ...] :where {clauses}]");
             assert_eq!(answer(&query), Ok(want), "{query}");
         }
+    }
+
+    /// `n` ors of `m` branches each, on ages from `from` up.
+    fn ors(n: usize, m: usize, from: usize) -> String {
+        let or = |i: usize| {
+            let arms = (0..m).map(|j| format!("[?e :q/age {}]", from + i * m + j));
+            format!("(or {})", arms.collect::<Vec<_>>().join(" "))
+        };
+        (0..n).map(or).collect::<Vec<_>>().join(" ")
+    }
+
+    /// An or can have any number of branches, and a query any number of ors.
+    #[pg_test]
+    fn wide_and_many_ors() {
+        let wide = ors(1, 600, 6);
+        names(&[
+            (&wide, &["bob", "cid", "dee"]),
+            (&format!("(not {wide})"), &["ann", "eve"]),
+            (
+                &format!("[?e :q/boss ?b] {wide} (not [?b :q/age 7])"),
+                &["bob", "cid"],
+            ),
+            // 7 is in every one of these.
+            (
+                &"(or [?e :q/age 7] [?e :q/kw :k/y]) ".repeat(12),
+                &["bob", "cid"],
+            ),
+            (
+                &"(or [?e :q/age 7] [(= ?n \"ann\")]) ".repeat(7),
+                &["ann", "cid"],
+            ),
+            (&ors(12, 20, 1), &[]),
+        ]);
+        let rule = format!("[:find (count ?e) . :rules [[(r ?e) {wide}]] :where (r ?e)]");
+        assert_eq!(answer(&rule), Ok(json!(3)));
+    }
+
+    /// The SQL grows with the query, not with the number of ways through its
+    /// ors and nots, or a query of 1 kB takes gigabytes to plan. What can only
+    /// be written out has a limit.
+    #[pg_test]
+    fn nested_ors_do_not_multiply() {
+        setup();
+        let nested = |depth: usize| {
+            (0..depth).fold("[?e :q/age 7]".to_string(), |inner, i| {
+                format!(
+                    "(not [?e :q/age _] (or [?e :q/age 7] [?e :q/age {}]) {inner})",
+                    100 + i
+                )
+            })
+        };
+        let query = |clauses: &str| format!("[:find [?n ...] :where [?e :q/name ?n] {clauses}]");
+        let sql = |clauses: &str| {
+            let r =
+                crate::functions::query::mentat_query_sql(&query(clauses), pgrx::JsonB(json!({})));
+            r.map(|r| r.0["sql"].as_str().map_or(0, str::len))
+                .map_err(|e| e.to_string())
+        };
+        assert!(
+            sql(&nested(14)).expect("sql") < 60_000,
+            "{:?}",
+            sql(&nested(14))
+        );
+        assert_eq!(
+            answer(&query(&nested(14))),
+            Ok(json!(["ann", "bob", "cid", "dee", "eve"]))
+        );
+        assert_eq!(
+            answer(&query(&nested(15))),
+            Ok(json!(["ann", "bob", "dee", "eve"]))
+        );
+        // Each branch compares with a variable from outside of the or.
+        let open =
+            "(or (and [?e :q/age 7] [(!= ?n \"x\")]) (and [?e :q/kw :k/x] [(!= ?n \"y\")])) ";
+        assert_eq!(answer(&query(&open.repeat(5))), Ok(json!(["ann", "cid"])));
+        for clauses in [
+            open.repeat(9),
+            format!("(not {}) ", open.repeat(6)).repeat(9),
+        ] {
+            let err = answer(&query(&clauses)).expect_err(&clauses);
+            assert!(err.contains(":db.error/query-too-large"), "{err}");
+        }
+        // A function of a function, and a rule that calls a rule, twice each.
+        let sums: String = (0..40)
+            .map(|i| format!("[(- ?x{i} ?x{i}) ?x{}] ", i + 1))
+            .collect();
+        let query = format!("[:find ?x40 . :where [?e :q/name \"ann\"] [?e :q/age ?x0] {sums}]");
+        assert_eq!(answer(&query), Ok(json!(0)));
+        let rules: String = (0..20)
+            .map(|i| format!("[(r{i} ?e) (r{0} ?e) (r{0} ?e)] ", i + 1))
+            .collect();
+        let query = format!(
+            "[:find (count ?e) . :rules [{rules} [(r20 ?e) [?e :q/kw :k/x]]] :where (r0 ?e)]"
+        );
+        assert_eq!(answer(&query), Ok(json!(2)));
     }
 
     /// A function that can't take a variable's type is an error, unless the
@@ -420,6 +529,9 @@ mod tests {
         for (query, want) in cases {
             assert_eq!(answer(&query), Ok(want), "{query}");
         }
+        // The second value, not the second time the first one is found.
+        let second = "[:find ?k . :where [_ :q/kw ?k] :order ?k :offset 1]";
+        assert_eq!(answer(second), Ok(json!(":k/y")));
         let sample = |n: usize| {
             let r = answer(&format!("[:find (sample {n} ?a) . :where [_ :q/age ?a]]"));
             r.expect("sample").as_array().expect("array").len()
@@ -463,6 +575,10 @@ mod tests {
             let query = format!("[:find [?n ...] :rules [{rules}] :where [?e :q/name ?n] {calls}]");
             assert_eq!(answer(&query), Ok(want), "{query}");
         }
+        // A long to start with, and doubles from the recursive clause.
+        let query = "[:find [?v ...] :rules [[(r ?v) [_ :q/age ?v] [(< ?v 6)]]
+                      [(r ?v) (r ?w) [(+ ?w 0.5) ?v] [(< ?v 7)]]] :where (r ?v) :order ?v]";
+        assert_eq!(answer(query), Ok(json!([5, 5.5, 6.0, 6.5])));
         for (rules, want) in [
             (
                 "[(r ?x ?y) [?x :q/boss ?y]] [(r ?x ?y) (r ?x ?z) (r ?z ?y)]",
