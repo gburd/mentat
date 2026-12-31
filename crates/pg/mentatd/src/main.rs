@@ -1,19 +1,7 @@
-pub mod cache;
-pub mod config;
-pub mod db_cache;
-pub mod metrics;
-pub mod pool;
-pub mod protocol;
-pub mod server;
-pub mod session;
-pub mod stream;
-pub mod websocket;
-
-use crate::config::Config;
-use crate::pool::create_pool;
-use crate::server::{create_router, AppState};
-use crate::session::default_session_store;
-use crate::websocket::WsState;
+use mentatd::config::Config;
+use mentatd::metrics;
+use mentatd::pool::create_pool;
+use mentatd::server::{create_router, AppState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing::{error, info};
@@ -36,16 +24,6 @@ async fn main() -> anyhow::Result<()> {
     );
     info!("  Pool size: {}", config.database.pool_size);
     info!(
-        "  Query cache: {} (capacity: {}, TTL: {}s)",
-        if config.cache.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        config.cache.capacity,
-        config.cache.ttl_secs
-    );
-    info!(
         "  API key auth: {}",
         if config.server.api_key.is_some() {
             "enabled"
@@ -54,11 +32,8 @@ async fn main() -> anyhow::Result<()> {
         }
     );
 
-    let pool = create_pool(
-        &config.database.connection_string,
-        config.database.pool_size,
-    )
-    .map_err(|e| {
+    let timeout = std::time::Duration::from_secs(config.server.timeout);
+    let pool = create_pool(&config.database, timeout).map_err(|e| {
         error!("Failed to create connection pool: {}", e);
         anyhow::anyhow!("Database connection failed: {}", e)
     })?;
@@ -83,60 +58,25 @@ async fn main() -> anyhow::Result<()> {
         version.lines().next().unwrap_or("unknown")
     );
 
-    let state = AppState::new(pool.clone(), config.clone());
-    let session_store = default_session_store();
-
-    // Spawn background task to clean up expired db snapshots
-    let cleanup_state = state.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60)); // every 60s
-        loop {
-            interval.tick().await;
-            cleanup_state.db_cache().cleanup_expired();
-            tracing::debug!("Cleaned up expired db snapshots");
-        }
-    });
-
-    // Spawn background task to clean up expired WebSocket sessions
-    let session_cleanup = session_store.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-        loop {
-            interval.tick().await;
-            let removed = session_cleanup.cleanup_expired().await;
-            if removed > 0 {
-                tracing::debug!("Cleaned up {} expired WebSocket sessions", removed);
-            }
-        }
-    });
-
-    // Spawn background task to update connection pool metrics (Phase 0 optimization)
-    let pool_clone = pool.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5)); // Update every 5 seconds
-        loop {
-            interval.tick().await;
-            crate::pool::update_pool_metrics(&pool_clone);
-        }
-    });
-
-    // Create WebSocket state
-    let ws_state = WsState {
-        app_state: state.clone(),
-        session_store,
-    };
-
-    let app = create_router(state).merge(crate::websocket::create_ws_router(ws_state));
+    let state = AppState::new(pool, config.clone());
+    let app = create_router(state);
 
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
         .parse()
         .map_err(|e| anyhow::anyhow!("Invalid server address: {}", e))?;
 
+    if config.server.api_key.is_none() && !addr.ip().is_loopback() {
+        tracing::warn!(
+            "No API key is set and {} is reachable from other hosts: anyone who can \
+             connect can read and change the data. Set MENTATD_API_KEY.",
+            addr
+        );
+    }
+
     info!("Server listening on http://{}", addr);
     info!("WebSocket endpoint: ws://{}/ws", addr);
     info!("Health check: http://{}/health", addr);
     info!("Metrics: http://{}/metrics", addr);
-    info!("Ready to accept Datomic client connections");
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
@@ -144,19 +84,17 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The file `MENTATD_CONFIG` names (an error if it can't be read), else
+/// `mentatd.toml` in the current directory if there is one, else the
+/// environment.
 fn load_config() -> anyhow::Result<Config> {
-    let config_path = std::env::var("MENTATD_CONFIG")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("mentatd.toml"));
-
-    if config_path.exists() {
-        info!("Loading config from {:?}", config_path);
-        Config::from_file(&config_path).map_err(|e| anyhow::anyhow!("Config error: {}", e))
-    } else {
-        info!("No config file found, using environment variables and defaults");
-        Ok(Config::from_env())
-    }
+    let default = PathBuf::from("mentatd.toml");
+    let path = match std::env::var_os("MENTATD_CONFIG") {
+        Some(p) => PathBuf::from(p),
+        None if default.exists() => default,
+        None => return Ok(Config::from_env()),
+    };
+    Config::from_file(&path).map_err(|e| anyhow::anyhow!("Config file {}: {}", path.display(), e))
 }
 
 fn init_logging(level: &str, format: &str) {

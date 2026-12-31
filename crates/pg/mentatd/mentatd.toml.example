@@ -1,26 +1,22 @@
-# mentatd Configuration Example
-# Copy to mentatd.toml and edit for your environment
+# Copy to mentatd.toml.  docs/src/mentatd.md describes every setting.
 
 [server]
-# HTTP server bind address
 host = "127.0.0.1"
 port = 8080
-
-# Request timeout in seconds
+# Seconds a request may wait for a connection, and may run in the database.
 timeout = 30
+# Set MENTATD_API_KEY instead to keep the key out of this file.
+# api_key = "..."
+# Web pages that may call this server; none by default.
+# allowed_origins = ["https://app.example.com"]
 
 [database]
-# PostgreSQL connection string
-# Format: postgresql://[user[:password]@][host][:port][/dbname][?param1=value1&...]
 connection_string = "postgresql://postgres:postgres@localhost:5432/mentat"
-
-# Connection pool settings
 pool_size = 10
 max_lifetime_secs = 1800
 
 [logging]
-# Log level: trace, debug, info, warn, error
+# trace, debug (logs request errors, which can quote data), info, warn, error
 level = "info"
-
-# Log format: compact, pretty, json
+# compact, pretty, json
 format = "compact"

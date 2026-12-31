@@ -43,44 +43,6 @@ lazy_static! {
     )
     .expect("metric can be created");
 
-    // -- Cache metrics ----------------------------------------------------------
-    pub static ref CACHE_HITS: IntCounter =
-        IntCounter::new("mentatd_cache_hits_total", "Total number of query cache hits")
-            .expect("metric can be created");
-    pub static ref CACHE_MISSES: IntCounter =
-        IntCounter::new("mentatd_cache_misses_total", "Total number of query cache misses")
-            .expect("metric can be created");
-    pub static ref CACHE_SIZE: IntGauge =
-        IntGauge::new("mentatd_cache_entries", "Current number of entries in the query cache")
-            .expect("metric can be created");
-    pub static ref CACHE_TARGETED_INVALIDATIONS: IntCounter =
-        IntCounter::new(
-            "mentatd_cache_targeted_invalidations_total",
-            "Total entity-level cache invalidations"
-        )
-        .expect("metric can be created");
-    pub static ref CACHE_FULL_INVALIDATIONS: IntCounter =
-        IntCounter::new(
-            "mentatd_cache_full_invalidations_total",
-            "Total full cache invalidations"
-        )
-        .expect("metric can be created");
-    pub static ref CACHE_TRACKED_ENTRIES: IntGauge =
-        IntGauge::new(
-            "mentatd_cache_tracked_entries",
-            "Number of cache entries with entity dependency tracking"
-        )
-        .expect("metric can be created");
-    pub static ref CACHE_HIT_RATE: Gauge =
-        Gauge::new("mentatd_cache_hit_rate", "Query cache hit rate")
-            .expect("metric can be created");
-    pub static ref CACHE_AVG_DEPS: Gauge =
-        Gauge::new(
-            "mentatd_cache_avg_dependency_count",
-            "Average number of entity dependencies per tracked cache entry"
-        )
-        .expect("metric can be created");
-
     // -- Transaction metrics ----------------------------------------------------
     pub static ref TRANSACTION_COUNT: IntCounter =
         IntCounter::new("mentatd_transactions_total", "Total number of transactions executed")
@@ -160,14 +122,6 @@ pub fn register_metrics() {
         Box::new(QUERY_DURATION.clone()),
         Box::new(OPERATION_DURATION.clone()),
         Box::new(OPERATION_COUNT.clone()),
-        Box::new(CACHE_HITS.clone()),
-        Box::new(CACHE_MISSES.clone()),
-        Box::new(CACHE_SIZE.clone()),
-        Box::new(CACHE_TARGETED_INVALIDATIONS.clone()),
-        Box::new(CACHE_FULL_INVALIDATIONS.clone()),
-        Box::new(CACHE_TRACKED_ENTRIES.clone()),
-        Box::new(CACHE_HIT_RATE.clone()),
-        Box::new(CACHE_AVG_DEPS.clone()),
         Box::new(TRANSACTION_COUNT.clone()),
         Box::new(TRANSACTION_DURATION.clone()),
         Box::new(TRANSACTION_CONFLICTS.clone()),

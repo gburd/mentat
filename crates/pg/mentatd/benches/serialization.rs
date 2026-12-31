@@ -5,12 +5,13 @@
 //!
 //! Run with: cargo bench -p mentatd
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use mentatd::protocol::{
     serializer::serialize_response, transit_serializer::serialize_transit_json,
     transit_serializer::serialize_transit_msgpack, Anomaly, AnomalyCategory, Response,
     ResponseValue,
 };
+use std::hint::black_box;
 
 // ---------------------------------------------------------------------------
 // Test data generators
@@ -182,27 +183,27 @@ fn bench_edn_simple_types(c: &mut Criterion) {
 
     group.bench_function("string", |b| {
         let resp = make_simple_string();
-        b.iter(|| serialize_response(black_box(&resp)))
+        b.iter(|| serialize_response(black_box(&resp), None))
     });
 
     group.bench_function("integer", |b| {
         let resp = make_integer();
-        b.iter(|| serialize_response(black_box(&resp)))
+        b.iter(|| serialize_response(black_box(&resp), None))
     });
 
     group.bench_function("keyword", |b| {
         let resp = make_keyword();
-        b.iter(|| serialize_response(black_box(&resp)))
+        b.iter(|| serialize_response(black_box(&resp), None))
     });
 
     group.bench_function("small_vector", |b| {
         let resp = make_small_vector();
-        b.iter(|| serialize_response(black_box(&resp)))
+        b.iter(|| serialize_response(black_box(&resp), None))
     });
 
     group.bench_function("error", |b| {
         let resp = make_error_response();
-        b.iter(|| serialize_response(black_box(&resp)))
+        b.iter(|| serialize_response(black_box(&resp), None))
     });
 
     group.finish();
@@ -214,7 +215,7 @@ fn bench_edn_query_results(c: &mut Criterion) {
     for size in [1, 10, 100, 1000] {
         group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, &size| {
             let resp = make_query_result(size);
-            b.iter(|| serialize_response(black_box(&resp)))
+            b.iter(|| serialize_response(black_box(&resp), None))
         });
     }
 
@@ -226,17 +227,17 @@ fn bench_edn_complex(c: &mut Criterion) {
 
     group.bench_function("tx_report", |b| {
         let resp = make_tx_report();
-        b.iter(|| serialize_response(black_box(&resp)))
+        b.iter(|| serialize_response(black_box(&resp), None))
     });
 
     group.bench_function("connect_response", |b| {
         let resp = make_connect_response();
-        b.iter(|| serialize_response(black_box(&resp)))
+        b.iter(|| serialize_response(black_box(&resp), None))
     });
 
     group.bench_function("nested_map", |b| {
         let resp = make_nested_map();
-        b.iter(|| serialize_response(black_box(&resp)))
+        b.iter(|| serialize_response(black_box(&resp), None))
     });
 
     group.finish();
@@ -251,27 +252,27 @@ fn bench_transit_json_simple_types(c: &mut Criterion) {
 
     group.bench_function("string", |b| {
         let resp = make_simple_string();
-        b.iter(|| serialize_transit_json(black_box(&resp)))
+        b.iter(|| serialize_transit_json(black_box(&resp), None))
     });
 
     group.bench_function("integer", |b| {
         let resp = make_integer();
-        b.iter(|| serialize_transit_json(black_box(&resp)))
+        b.iter(|| serialize_transit_json(black_box(&resp), None))
     });
 
     group.bench_function("keyword", |b| {
         let resp = make_keyword();
-        b.iter(|| serialize_transit_json(black_box(&resp)))
+        b.iter(|| serialize_transit_json(black_box(&resp), None))
     });
 
     group.bench_function("small_vector", |b| {
         let resp = make_small_vector();
-        b.iter(|| serialize_transit_json(black_box(&resp)))
+        b.iter(|| serialize_transit_json(black_box(&resp), None))
     });
 
     group.bench_function("error", |b| {
         let resp = make_error_response();
-        b.iter(|| serialize_transit_json(black_box(&resp)))
+        b.iter(|| serialize_transit_json(black_box(&resp), None))
     });
 
     group.finish();
@@ -283,7 +284,7 @@ fn bench_transit_json_query_results(c: &mut Criterion) {
     for size in [1, 10, 100, 1000] {
         group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, &size| {
             let resp = make_query_result(size);
-            b.iter(|| serialize_transit_json(black_box(&resp)))
+            b.iter(|| serialize_transit_json(black_box(&resp), None))
         });
     }
 
@@ -295,17 +296,17 @@ fn bench_transit_json_complex(c: &mut Criterion) {
 
     group.bench_function("tx_report", |b| {
         let resp = make_tx_report();
-        b.iter(|| serialize_transit_json(black_box(&resp)))
+        b.iter(|| serialize_transit_json(black_box(&resp), None))
     });
 
     group.bench_function("connect_response", |b| {
         let resp = make_connect_response();
-        b.iter(|| serialize_transit_json(black_box(&resp)))
+        b.iter(|| serialize_transit_json(black_box(&resp), None))
     });
 
     group.bench_function("nested_map", |b| {
         let resp = make_nested_map();
-        b.iter(|| serialize_transit_json(black_box(&resp)))
+        b.iter(|| serialize_transit_json(black_box(&resp), None))
     });
 
     group.finish();
@@ -320,27 +321,27 @@ fn bench_transit_msgpack_simple_types(c: &mut Criterion) {
 
     group.bench_function("string", |b| {
         let resp = make_simple_string();
-        b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+        b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
     });
 
     group.bench_function("integer", |b| {
         let resp = make_integer();
-        b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+        b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
     });
 
     group.bench_function("keyword", |b| {
         let resp = make_keyword();
-        b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+        b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
     });
 
     group.bench_function("small_vector", |b| {
         let resp = make_small_vector();
-        b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+        b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
     });
 
     group.bench_function("error", |b| {
         let resp = make_error_response();
-        b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+        b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
     });
 
     group.finish();
@@ -352,7 +353,7 @@ fn bench_transit_msgpack_query_results(c: &mut Criterion) {
     for size in [1, 10, 100, 1000] {
         group.bench_with_input(BenchmarkId::from_parameter(size), &size, |b, &size| {
             let resp = make_query_result(size);
-            b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+            b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
         });
     }
 
@@ -364,17 +365,17 @@ fn bench_transit_msgpack_complex(c: &mut Criterion) {
 
     group.bench_function("tx_report", |b| {
         let resp = make_tx_report();
-        b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+        b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
     });
 
     group.bench_function("connect_response", |b| {
         let resp = make_connect_response();
-        b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+        b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
     });
 
     group.bench_function("nested_map", |b| {
         let resp = make_nested_map();
-        b.iter(|| serialize_transit_msgpack(black_box(&resp)))
+        b.iter(|| serialize_transit_msgpack(black_box(&resp), None))
     });
 
     group.finish();
@@ -398,17 +399,17 @@ fn bench_format_comparison(c: &mut Criterion) {
 
     for (name, resp) in &responses {
         group.bench_with_input(BenchmarkId::new("edn", name), resp, |b, resp| {
-            b.iter(|| serialize_response(black_box(resp)))
+            b.iter(|| serialize_response(black_box(resp), None))
         });
 
         group.bench_with_input(BenchmarkId::new("transit_json", name), resp, |b, resp| {
-            b.iter(|| serialize_transit_json(black_box(resp)))
+            b.iter(|| serialize_transit_json(black_box(resp), None))
         });
 
         group.bench_with_input(
             BenchmarkId::new("transit_msgpack", name),
             resp,
-            |b, resp| b.iter(|| serialize_transit_msgpack(black_box(resp))),
+            |b, resp| b.iter(|| serialize_transit_msgpack(black_box(resp), None)),
         );
     }
 
@@ -427,26 +428,26 @@ fn bench_output_sizes(c: &mut Criterion) {
     for size in [1, 10, 100, 1000] {
         let resp = make_query_result(size);
 
-        let edn_size = serialize_response(&resp).len();
-        let json_size = serialize_transit_json(&resp).len();
-        let msgpack_size = serialize_transit_msgpack(&resp).len();
+        let edn_size = serialize_response(&resp, None).len();
+        let json_size = serialize_transit_json(&resp, None).len();
+        let msgpack_size = serialize_transit_msgpack(&resp, None).len();
 
         group.bench_with_input(
             BenchmarkId::new(format!("edn_{}b", edn_size), size),
             &resp,
-            |b, resp| b.iter(|| serialize_response(black_box(resp))),
+            |b, resp| b.iter(|| serialize_response(black_box(resp), None)),
         );
 
         group.bench_with_input(
             BenchmarkId::new(format!("transit_json_{}b", json_size), size),
             &resp,
-            |b, resp| b.iter(|| serialize_transit_json(black_box(resp))),
+            |b, resp| b.iter(|| serialize_transit_json(black_box(resp), None)),
         );
 
         group.bench_with_input(
             BenchmarkId::new(format!("transit_msgpack_{}b", msgpack_size), size),
             &resp,
-            |b, resp| b.iter(|| serialize_transit_msgpack(black_box(resp))),
+            |b, resp| b.iter(|| serialize_transit_msgpack(black_box(resp), None)),
         );
     }
 

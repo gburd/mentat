@@ -1,160 +1,180 @@
-use deadpool_postgres::{Config as PoolConfig, Pool, Runtime};
+use crate::config::DatabaseConfig;
+use deadpool_postgres::{Hook, HookError, Manager, Pool, Runtime};
+use native_tls::{Certificate, TlsConnector};
+use postgres_native_tls::MakeTlsConnector;
 use std::time::Duration;
 use thiserror::Error;
-use tokio_postgres::NoTls;
 
 #[derive(Debug, Error)]
 pub enum PoolError {
-    #[error("Failed to create connection pool: {0}")]
+    #[error("Invalid database configuration: {0}")]
     Config(String),
-    #[error("Failed to get connection from pool: {0}")]
-    Connection(#[from] deadpool_postgres::PoolError),
-    #[error("Database query error: {0}")]
-    Query(#[from] tokio_postgres::Error),
 }
 
 pub type DbPool = Pool;
 
-/// Connection pool configuration optimized for high concurrency.
-///
-/// Phase 0 Optimization: Connection pool was the #1 bottleneck identified
-/// in load testing. Changes:
-/// - Increased max size from 10 to 100+ connections
-/// - Added connection timeouts (30s wait, 30min lifetime)
-/// - Enabled connection recycling for better reuse
-/// - Added wait timeout to prevent indefinite blocking
-pub fn create_pool(connection_string: &str, max_size: usize) -> Result<DbPool, PoolError> {
-    let config = connection_string
-        .parse::<tokio_postgres::Config>()
-        .map_err(|e| PoolError::Config(e.to_string()))?;
+/// Create the connection pool. `statement_timeout` bounds every statement its
+/// connections run, and the wait for a free connection.
+pub fn create_pool(
+    database: &DatabaseConfig,
+    statement_timeout: Duration,
+) -> Result<DbPool, PoolError> {
+    let invalid = |e: &dyn std::fmt::Display| PoolError::Config(e.to_string());
+    let (connection, tls) = split_tls_options(&database.connection_string);
+    let config: tokio_postgres::Config = connection.parse().map_err(|e| invalid(&e))?;
 
-    let mut pool_config = PoolConfig::new();
-    pool_config.dbname = config.get_dbname().map(String::from);
-    pool_config.host = config.get_hosts().first().and_then(|h| match h {
-        tokio_postgres::config::Host::Tcp(hostname) => Some(hostname.clone()),
-        #[cfg(unix)]
-        tokio_postgres::config::Host::Unix(_) => None,
-    });
-    pool_config.port = config.get_ports().first().copied();
-    pool_config.user = config.get_user().map(String::from);
-    pool_config.password = config
-        .get_password()
-        .map(|p| String::from_utf8(p.to_vec()).unwrap_or_default());
-
-    let mut manager_config = tokio_postgres::Config::new();
-    if let Some(dbname) = &pool_config.dbname {
-        manager_config.dbname(dbname);
-    }
-    if let Some(host) = &pool_config.host {
-        manager_config.host(host);
-    }
-    if let Some(port) = pool_config.port {
-        manager_config.port(port);
-    }
-    if let Some(user) = &pool_config.user {
-        manager_config.user(user);
-    }
-    if let Some(password) = &pool_config.password {
-        manager_config.password(password);
-    }
-
-    // Configure TCP keep-alive for connection health
-    manager_config.keepalives(true);
-    manager_config.keepalives_idle(Duration::from_secs(60)); // Check every 60s
-
-    let manager = deadpool_postgres::Manager::new(manager_config, NoTls);
-
-    let pool = Pool::builder(manager)
-        .max_size(max_size)
-        // Wait up to 30 seconds for an available connection before timing out
-        .wait_timeout(Some(Duration::from_secs(30)))
-        // Use tokio runtime for async operations
+    let manager = Manager::new(config, tls_connector(&tls)?);
+    let max_lifetime = Duration::from_secs(database.max_lifetime_secs);
+    let set_timeout = format!("SET statement_timeout = {}", statement_timeout.as_millis());
+    Pool::builder(manager)
+        .max_size(database.pool_size)
+        .wait_timeout(Some(statement_timeout))
         .runtime(Runtime::Tokio1)
+        .post_create(Hook::async_fn(move |client, _| {
+            let set_timeout = set_timeout.clone();
+            Box::pin(async move {
+                client
+                    .batch_execute(&set_timeout)
+                    .await
+                    .map_err(HookError::Backend)
+            })
+        }))
+        // An error here makes the pool drop the connection and open another.
+        .pre_recycle(Hook::sync_fn(move |_, metrics| {
+            if metrics.age() > max_lifetime {
+                return Err(HookError::message(
+                    "the connection reached max_lifetime_secs",
+                ));
+            }
+            Ok(())
+        }))
         .build()
-        .map_err(|e| PoolError::Config(e.to_string()))?;
-
-    Ok(pool)
+        .map_err(|e| invalid(&e))
 }
 
-/// Update Prometheus metrics with current connection pool statistics.
-///
-/// Call this periodically (e.g., every 5 seconds) or after acquiring/releasing
-/// connections to keep metrics accurate.
-pub fn update_pool_metrics(pool: &DbPool) {
-    let status = pool.status();
+/// libpq's certificate options, which tokio-postgres doesn't parse.
+#[derive(Debug, Default, PartialEq)]
+struct TlsOptions {
+    verify_certificate: bool,
+    verify_hostname: bool,
+    root_certificate: Option<String>,
+}
 
-    // Update Prometheus metrics (defined in metrics.rs)
-    // These metrics are scraped by Prometheus for monitoring
-    crate::metrics::CONNECTION_POOL_SIZE.set(status.size as f64);
-    crate::metrics::CONNECTION_POOL_AVAILABLE.set(status.available as i64);
-
-    // Calculate waiting count (max - size gives headroom, size - available gives in-use)
-    // Waiting is estimated as: if pool is full and someone's trying to get a connection
-    let in_use = status.size - status.available;
-    let waiting = if status.size >= status.max_size && in_use >= status.size {
-        // Pool is exhausted, likely have waiting requests
-        // This is an estimate; deadpool doesn't directly expose wait queue size
-        1
+/// Take `sslrootcert` and the verifying `sslmode`s out of a connection string
+/// (either form); a verifying mode leaves `sslmode=require` in its place.
+fn split_tls_options(connection: &str) -> (String, TlsOptions) {
+    let mut tls = TlsOptions::default();
+    let (head, params, separator) = if connection.starts_with("postgres") {
+        match connection.split_once('?') {
+            Some((head, params)) => (format!("{head}?"), params, "&"),
+            None => return (connection.to_string(), tls),
+        }
     } else {
-        0
+        (String::new(), connection, " ")
     };
-    crate::metrics::CONNECTION_POOL_WAITING.set(waiting);
+    let kept: Vec<&str> = params
+        .split(separator)
+        .filter_map(|param| match param.split_once('=') {
+            Some(("sslrootcert", path)) => {
+                tls.root_certificate = Some(path.trim_matches('\'').to_string());
+                None
+            }
+            Some(("sslmode", mode @ ("verify-ca" | "verify-full"))) => {
+                tls.verify_certificate = true;
+                tls.verify_hostname = mode == "verify-full";
+                Some("sslmode=require")
+            }
+            _ => Some(param),
+        })
+        .collect();
+    (head + &kept.join(separator), tls)
+}
+
+/// TLS as libpq does it: `sslmode=require` encrypts without checking who the
+/// server is, unless a root certificate is given; `verify-ca` and
+/// `verify-full` check.
+fn tls_connector(options: &TlsOptions) -> Result<MakeTlsConnector, PoolError> {
+    let mut builder = TlsConnector::builder();
+    if let Some(path) = &options.root_certificate {
+        let pem = std::fs::read(path)
+            .map_err(|e| PoolError::Config(format!("can't read sslrootcert {path}: {e}")))?;
+        let certificates = Certificate::stack_from_pem(&pem)
+            .map_err(|e| PoolError::Config(format!("sslrootcert {path}: {e}")))?;
+        for certificate in certificates {
+            builder.add_root_certificate(certificate);
+        }
+        builder.disable_built_in_roots(true);
+    }
+    let verify = options.verify_certificate || options.root_certificate.is_some();
+    builder.danger_accept_invalid_certs(!verify);
+    builder.danger_accept_invalid_hostnames(!options.verify_hostname);
+    let connector = builder
+        .build()
+        .map_err(|e| PoolError::Config(format!("can't set up TLS: {e}")))?;
+    Ok(MakeTlsConnector::new(connector))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_pool_config_parsing() {
-        let result = create_pool("postgresql://localhost/mentat", 5);
-        assert!(result.is_ok());
+    fn pool(connection_string: &str) -> Result<DbPool, PoolError> {
+        let database = DatabaseConfig {
+            connection_string: connection_string.to_string(),
+            pool_size: 5,
+            max_lifetime_secs: 60,
+        };
+        create_pool(&database, Duration::from_secs(1))
     }
 
     #[test]
-    fn test_pool_with_host_and_port() {
-        let result = create_pool("postgresql://localhost:5432/mentat", 5);
-        assert!(result.is_ok());
+    fn connection_strings() {
+        assert!(pool("postgresql://user:pass@localhost:5432/mentat").is_ok());
+        assert!(pool("host=/var/run/postgresql dbname=mentat").is_ok());
+        assert!(pool("not-a-valid-connection-string").is_err());
+        assert!(pool("host=localhost sslmode=nonsense").is_err());
+        assert!(pool("host=localhost sslrootcert=/nonexistent.pem").is_err());
     }
 
     #[test]
-    fn test_pool_with_user_and_password() {
-        let result = create_pool("postgresql://user:pass@localhost/mentat", 5);
-        assert!(result.is_ok());
-    }
+    fn verifying_sslmodes_are_split_off() {
+        let (url, tls) = split_tls_options("postgresql://h/db?sslmode=verify-full&sslrootcert=/ca");
+        assert_eq!(url, "postgresql://h/db?sslmode=require");
+        assert!(tls.verify_certificate && tls.verify_hostname);
+        assert_eq!(tls.root_certificate.as_deref(), Some("/ca"));
 
-    #[test]
-    fn test_pool_invalid_connection_string() {
-        let result = create_pool("not-a-valid-connection-string", 5);
-        assert!(result.is_err());
-    }
+        let (keywords, tls) = split_tls_options("host=h sslmode=verify-ca user=u");
+        assert_eq!(keywords, "host=h sslmode=require user=u");
+        assert!(tls.verify_certificate && !tls.verify_hostname);
 
-    #[test]
-    fn test_pool_max_size_one() {
-        let result = create_pool("postgresql://localhost/mentat", 1);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_pool_large_max_size() {
-        let result = create_pool("postgresql://localhost/mentat", 100);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_pool_status_fields() {
-        let pool = create_pool("postgresql://localhost/mentat", 5).unwrap();
-        let status = pool.status();
-        assert_eq!(status.max_size, 5);
-        assert_eq!(status.size, 0); // no connections yet
-    }
-
-    #[test]
-    fn test_pool_error_display() {
-        let err = PoolError::Config("test error".to_string());
+        let plain = "postgresql://h/db?sslmode=require";
         assert_eq!(
-            err.to_string(),
-            "Failed to create connection pool: test error"
+            split_tls_options(plain),
+            (plain.to_string(), TlsOptions::default())
+        );
+    }
+
+    /// The server isn't there, but the pool must ask for what the string says.
+    #[tokio::test]
+    async fn require_never_falls_back_to_clear_text() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // A server without TLS: answers the SSL request with `N`.
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut ssl_request = [0; 8];
+                socket.read_exact(&mut ssl_request).await.ok();
+                socket.write_all(b"N").await.ok();
+            }
+        });
+        let url = format!("postgresql://u@127.0.0.1:{port}/db?sslmode=require");
+        let Err(error) = pool(&url).unwrap().get().await else {
+            panic!("connected without TLS");
+        };
+        assert!(
+            format!("{error:?}").contains("does not support TLS"),
+            "{error:?}"
         );
     }
 }

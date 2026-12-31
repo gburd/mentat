@@ -75,34 +75,6 @@ groups:
             {{ $value }} tasks waiting for a connection.
             Increase pool_size or terminate stuck queries.
 
-      # Low cache hit ratio -- queries are not being served from cache
-      - alert: MentatdLowCacheHitRatio
-        expr: |
-          (rate(mentatd_cache_hits_total[15m]) /
-           (rate(mentatd_cache_hits_total[15m]) + rate(mentatd_cache_misses_total[15m])))
-          < 0.3
-        for: 15m
-        labels:
-          severity: info
-        annotations:
-          summary: "mentatd cache hit ratio below 30%"
-          description: >
-            Cache hit ratio is {{ $value | humanizePercentage }}.
-            Consider increasing cache capacity or reviewing query patterns.
-
-      # Cache thrashing from high write rate
-      - alert: MentatdCacheThrashing
-        expr: |
-          rate(mentatd_cache_full_invalidations_total[5m]) > 10
-        for: 10m
-        labels:
-          severity: info
-        annotations:
-          summary: "mentatd cache being fully invalidated frequently"
-          description: >
-            Full cache invalidations at {{ $value }}/s.
-            High write rate is reducing cache effectiveness.
-
       # No requests -- possible outage or routing issue
       - alert: MentatdNoRequests
         expr: |

@@ -10,7 +10,7 @@
 - **Time travel** -- query the database as-of any past transaction, or view full history
 - **Immutable audit trail** -- every fact ever asserted or retracted is retained
 - **Multi-store isolation** -- run multiple independent databases within a single PostgreSQL instance
-- **mentatd HTTP server** -- Datomic client protocol-compatible HTTP interface
+- **mentatd HTTP server** -- HTTP and WebSocket API modelled on the Datomic client API
 
 ## Key Facts
 

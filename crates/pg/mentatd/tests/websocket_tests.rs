@@ -3,7 +3,6 @@
 // Tests the WebSocket connection lifecycle, session management, and
 // multiplexed request/response protocol as defined by the Datomic Client API.
 //
-// Reference: tests/datomic_compatibility/README.md Section 2 (Session Protocol)
 //
 // ## Session Protocol
 //
@@ -296,7 +295,7 @@ async fn test_ws_sequential_operations() {
     let server = TestServer::start().await;
     let (mut write, mut read) = ws_connect(&server).await;
 
-    let ops = vec![
+    let ops = [
         r#"["^ ","~:op","~:health"]"#,
         r#"["^ ","~:op","~:list-dbs"]"#,
         r#"["^ ","~:op","~:basis-t"]"#,
@@ -502,137 +501,43 @@ async fn test_ws_request_id_on_error() {
 }
 
 // ============================================================================
-// 7. Session Management (Unit Tests)
+// 7. Access control
 // ============================================================================
 
-mod session_unit_tests {
-    use mentatd::session::{Session, SessionStore};
-    use std::time::Duration;
-
-    /// Session.new() creates a non-nil UUID and empty snapshots.
-    #[test]
-    fn test_session_initial_state() {
-        let session = Session::new("my-db".to_string());
-        assert!(!session.id.is_nil());
-        assert_eq!(session.db_name, "my-db");
-        assert!(session.db_snapshots.is_empty());
-        assert!(!session.is_expired(Duration::from_secs(60)));
+/// The status a WebSocket upgrade with these extra headers gets.
+async fn ws_upgrade_status(server: &TestServer, headers: &[(&'static str, &str)]) -> u16 {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error};
+    let mut request = server.client.ws_url("/ws").into_client_request().unwrap();
+    for (k, v) in headers {
+        request.headers_mut().insert(*k, v.parse().unwrap());
     }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((_, response)) => response.status().as_u16(),
+        Err(Error::Http(response)) => response.status().as_u16(),
+        Err(e) => panic!("unexpected WebSocket error: {e}"),
+    }
+}
 
-    /// SessionStore: create, get, touch, add_snapshot, remove.
-    #[tokio::test]
-    async fn test_session_store_full_lifecycle() {
-        let store = SessionStore::new(Duration::from_secs(300));
+#[tokio::test]
+async fn test_ws_requires_the_api_key() {
+    let server = TestServer::start_with(|c| c.server.api_key = Some("sekrit".into())).await;
+    assert_eq!(ws_upgrade_status(&server, &[]).await, 401);
+    let wrong = [("authorization", "Bearer nope")];
+    assert_eq!(ws_upgrade_status(&server, &wrong).await, 401);
+    let right = [("authorization", "Bearer sekrit")];
+    assert_eq!(ws_upgrade_status(&server, &right).await, 101);
+}
 
-        // Create
-        let session = store.create("test-db".to_string()).await;
-        assert_eq!(session.db_name, "test-db");
+#[tokio::test]
+async fn test_ws_refuses_origins_that_are_not_configured() {
+    let evil = [("origin", "https://evil.example")];
+    let server = TestServer::start().await;
+    assert_eq!(ws_upgrade_status(&server, &evil).await, 403);
 
-        // Get
-        let got = store.get(&session.id).await;
-        assert!(got.is_some());
-        assert_eq!(got.as_ref().unwrap().db_name, "test-db");
-
-        // Touch
-        assert!(store.touch(&session.id).await);
-
-        // Add snapshot
-        store
-            .add_snapshot(&session.id, "snap-1".to_string(), 1000)
+    let app = [("origin", "https://app.example")];
+    let server =
+        TestServer::start_with(|c| c.server.allowed_origins = vec!["https://app.example".into()])
             .await;
-        let with_snap = store.get(&session.id).await.unwrap();
-        assert_eq!(with_snap.get_snapshot("snap-1"), Some(1000));
-
-        // Remove
-        let removed = store.remove(&session.id).await;
-        assert!(removed.is_some());
-        assert!(store.get(&session.id).await.is_none());
-    }
-
-    /// Expired sessions should not be returned by get().
-    #[tokio::test]
-    async fn test_session_expiration() {
-        let store = SessionStore::new(Duration::from_millis(1));
-        let session = store.create("db".to_string()).await;
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        assert!(store.get(&session.id).await.is_none());
-    }
-
-    /// touch() on an expired session returns false and cleans it up.
-    #[tokio::test]
-    async fn test_touch_expired_session() {
-        let store = SessionStore::new(Duration::from_millis(1));
-        let session = store.create("db".to_string()).await;
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        assert!(!store.touch(&session.id).await);
-    }
-
-    /// cleanup_expired() removes all expired sessions and returns the count.
-    #[tokio::test]
-    async fn test_cleanup_expired_sessions() {
-        let store = SessionStore::new(Duration::from_millis(1));
-        store.create("db1".to_string()).await;
-        store.create("db2".to_string()).await;
-        store.create("db3".to_string()).await;
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let removed = store.cleanup_expired().await;
-        assert_eq!(removed, 3);
-        assert_eq!(store.active_count().await, 0);
-    }
-
-    /// touch() resets expiry, keeping the session alive.
-    #[tokio::test]
-    async fn test_touch_resets_expiry() {
-        // A generous TTL (500ms) with 150ms steps: touch() lands well inside
-        // the first window and the final get() well inside the reset window,
-        // so scheduler jitter (tens of ms, e.g. under a loaded CI/EC2 host)
-        // can't expire the session mid-test. SessionStore uses std Instant,
-        // which tokio's time-pause can't drive, so the margin is the fix.
-        let store = SessionStore::new(Duration::from_millis(500));
-        let session = store.create("db".to_string()).await;
-
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(store.touch(&session.id).await);
-
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        // Should still be alive because we touched it (300ms elapsed, but the
-        // touch reset the 500ms TTL at the 150ms mark).
-        assert!(store.get(&session.id).await.is_some());
-    }
-
-    /// Multiple snapshots can be stored per session.
-    #[tokio::test]
-    async fn test_multiple_snapshots() {
-        let store = SessionStore::new(Duration::from_secs(300));
-        let session = store.create("db".to_string()).await;
-
-        store.add_snapshot(&session.id, "s1".to_string(), 100).await;
-        store.add_snapshot(&session.id, "s2".to_string(), 200).await;
-        store.add_snapshot(&session.id, "s3".to_string(), 300).await;
-
-        let s = store.get(&session.id).await.unwrap();
-        assert_eq!(s.get_snapshot("s1"), Some(100));
-        assert_eq!(s.get_snapshot("s2"), Some(200));
-        assert_eq!(s.get_snapshot("s3"), Some(300));
-        assert_eq!(s.get_snapshot("s4"), None);
-    }
-
-    /// get() on a non-existent session returns None.
-    #[tokio::test]
-    async fn test_get_nonexistent_session() {
-        let store = SessionStore::new(Duration::from_secs(300));
-        assert!(store.get(&uuid::Uuid::new_v4()).await.is_none());
-    }
-
-    /// default_session_store() constructs without panicking.
-    #[test]
-    fn test_default_session_store() {
-        let _store = mentatd::session::default_session_store();
-    }
+    assert_eq!(ws_upgrade_status(&server, &app).await, 101);
+    assert_eq!(ws_upgrade_status(&server, &evil).await, 403);
 }
