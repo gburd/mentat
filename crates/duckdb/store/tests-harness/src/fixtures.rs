@@ -213,6 +213,10 @@ pub const QUERIES: &[&str] = &[
     // History (5-place) and tx.
     "[:find ?a ?added :where [?e :p/name \"Alice\"] [?e :p/age ?a ?tx ?added]]",
     "[:find ?h ?added :where [?e :p/name \"Dan\"] [?e :p/height ?h ?tx ?added]]",
+    // One variable that is both `added` (a BOOLEAN on DuckDB) and a value.
+    "[:find ?n ?b :where [?e :p/alive ?b _ ?b] [?e :p/name ?n]]",
+    "[:find ?n ?b :where [?e :p/name ?n] (or [?e :p/alive ?b] [?e :p/age _ _ ?b])]",
+    "[:find (max ?added) :where [_ :p/age _ _ ?added]]",
     "[:find (pull ?e [:p/name :p/age {:p/boss [:p/name]}]) . :where [?e :p/name \"Bob\"]]",
     "[:find (pull ?e [*]) . :where [?e :p/name \"Carol\"]]",
     "[:find (pull ?e [:p/name :p/_boss]) . :where [?e :p/name \"Alice\"]]",

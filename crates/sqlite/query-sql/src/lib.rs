@@ -789,7 +789,8 @@ fn is_fulltext_rowid(c: &ColumnOrExpression) -> bool {
     )
 }
 
-/// True if `c` is one of the BIGINT columns: entity, attribute or tx.
+/// True if `c` is one of the BIGINT columns: entity, attribute, tx or `added` (which
+/// `qualified_alias_push_sql` casts).
 fn is_integer_column(c: &ColumnOrExpression) -> bool {
     match c {
         ColumnOrExpression::Column(QualifiedAlias(_, col)) => matches!(
@@ -799,6 +800,7 @@ fn is_integer_column(c: &ColumnOrExpression) -> bool {
                     TransactionsColumn::Entity
                         | TransactionsColumn::Attribute
                         | TransactionsColumn::Tx
+                        | TransactionsColumn::Added
                 )
         ),
         _ => false,
@@ -867,7 +869,15 @@ impl QueryFragment for JoinOp {
 fn qualified_alias_push_sql(out: &mut dyn QueryBuilder, qa: &QualifiedAlias) -> BuildQueryResult {
     out.push_identifier(qa.0.as_str())?;
     out.push_sql(".");
-    push_column(out, &qa.1)
+    push_column(out, &qa.1)?;
+    // `added` is a BOOLEAN in the DuckDB store, which can't become a member of the UNION that
+    // holds values, as when one variable is both. Values hold a boolean as an integer.
+    if out.dialect() == Dialect::DuckDb
+        && matches!(qa.1, Column::Transactions(TransactionsColumn::Added))
+    {
+        out.push_sql("::BIGINT");
+    }
+    Ok(())
 }
 
 // We don't own SourceAlias or QueryFragment, so we can't implement the trait.
