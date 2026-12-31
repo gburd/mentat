@@ -622,7 +622,13 @@ impl ConjoiningClauses {
                 receptacle.expand_column_bindings();
                 receptacle.prune_extracted_types();
                 receptacle.process_required_types()?;
-                acc.push(receptacle);
+                // An arm that a required type rules out turns out to be empty only now.  In the
+                // UNION it would be a SELECT with LIMIT 0, which SQL applies to the whole UNION.
+                if receptacle.is_known_empty() {
+                    empty_because = receptacle.empty_because;
+                } else {
+                    acc.push(receptacle);
+                }
             }
         }
 

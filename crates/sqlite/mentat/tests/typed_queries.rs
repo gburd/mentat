@@ -289,6 +289,41 @@ fn or_over_attributes_of_different_types() {
     expect(&s, ordered, &["1", "1.0", "5"]);
 }
 
+/// An arm that a function rules out by the type of its argument emptied the whole `or-join`, or
+/// wasn't valid SQL, depending on its place.
+#[test]
+fn or_join_with_an_arm_of_the_wrong_type() {
+    let s = setup();
+    let (good, bad) = ("[?e :v/l ?v]", "(and [?f :v/r ?v] [(like ?v \"a%\")])");
+    for arms in [format!("{good} {bad}"), format!("{bad} {good}")] {
+        for before in ["", "[?g _ ?v]"] {
+            expect(
+                &s,
+                &format!("[:find [?v ...] :where {before} (or-join [?v] {arms})]"),
+                &["1", "5"],
+            );
+        }
+        expect(
+            &s,
+            &format!(
+                "[:find [?i ...] :where [?g :v/id ?i] [?g :v/l ?v] (not (or-join [?v] {arms}))]"
+            ),
+            &[],
+        );
+        // Every arm of the inner one is empty.
+        expect(
+            &s,
+            &format!("[:find [?v ...] :where (or-join [?v] {arms} (or-join [?v] {bad} {bad}))]"),
+            &["1", "5"],
+        );
+    }
+    expect(
+        &s,
+        &format!("[:find [?v ...] :where (or-join [?v] {bad} {bad})]"),
+        &[],
+    );
+}
+
 /// A constant in :find is still something to group by.
 #[test]
 fn aggregates_over_a_constant() {

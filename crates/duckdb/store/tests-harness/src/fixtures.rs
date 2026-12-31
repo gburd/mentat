@@ -104,6 +104,9 @@ pub const QUERIES: &[&str] = &[
     "[:find ?n :where [?a :p/name \"Alice\"] [?e :p/likes ?a] [?e :p/name ?n]]",
     "[:find ?n :where [?e :p/name ?n] (not [?e :p/boss _])]",
     "[:find ?n :where [?e :p/name ?n] (or [?e :p/age 25] [?e :p/alive false])]",
+    // An arm that can't match, by the type of its variable.
+    "[:find ?v :where (or-join [?v] [?e :p/age ?v] (and [?e :p/boss ?v] [(like ?v \"a%\")]))]",
+    "[:find ?v :where [_ _ ?v] (or-join [?v] (and [?e :p/boss ?v] [(like ?v \"a%\")]) [?e :p/age ?v])]",
     "[:find ?n :where [?e :p/name ?n] (not-join [?e] [?e :p/role :r/dev])]",
     // Aggregates.
     "[:find (count ?e) . :where [?e :p/name _]]",

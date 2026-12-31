@@ -321,18 +321,6 @@ fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> Result<Tabl
     })
 }
 
-fn empty_query() -> SelectQuery {
-    SelectQuery {
-        distinct: false,
-        projection: Projection::One,
-        from: FromClause::Nothing,
-        group_by: vec![],
-        constraints: vec![],
-        order: vec![],
-        limit: Limit::Unlimited,
-    }
-}
-
 /// Returns a `SelectQuery` that queries for the provided `cc`. Note that this _always_ returns a
 /// query that runs SQL. The next level up the call stack can check for known-empty queries if
 /// needed.
@@ -390,12 +378,7 @@ fn cc_to_select_query(
 /// Return a query that projects `1` if the `cc` matches the store, and returns no results
 /// if it doesn't.
 pub fn cc_to_exists(cc: ConjoiningClauses) -> Result<SelectQuery> {
-    if cc.is_known_empty() {
-        // In this case we can produce a very simple query that returns no results.
-        Ok(empty_query())
-    } else {
-        cc_to_select_query(Projection::One, cc, false, vec![], None, Limit::Unlimited)
-    }
+    cc_to_select_query(Projection::One, cc, false, vec![], None, Limit::Unlimited)
 }
 
 /// Take a query and wrap it as a subquery of a new query with the provided projection list.
