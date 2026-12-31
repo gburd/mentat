@@ -847,7 +847,7 @@ fn execute_transaction_body(schema: &str, edn_tx: &str) -> Result<String, BoxErr
         store_cache().invalidate();
         crate::cache::bump_store_generation(store_name);
     }
-    let report = report(&written, schema_changed);
+    let report = report(&written, schema_changed)?;
     crate::auto_index::after_transact();
     Ok(report)
 }
@@ -1224,38 +1224,42 @@ fn check_nested_map(a: i64, nested: &BTreeMap<edn::Value, edn::Value>) -> Result
 /// The transaction report, as in Datomic: the database before and after it, the
 /// datoms it changed (with the retraction a cardinality-one replacement implies,
 /// without no-op re-assertions), and its tempids' entids.
-fn report(written: &Written, schema_changed: bool) -> String {
-    let tempids: Vec<String> = written
-        .tempids
-        .iter()
-        .map(|(name, e)| format!("\"{name}\":{e}"))
-        .collect();
-    let tx_data: Vec<String> = written
-        .changes
-        .iter()
-        .map(|c| {
-            format!(
-                "[{},{},{},{},{}]",
-                c.e,
-                c.a,
-                format_typed_value_for_json(&c.v),
-                written.tx,
-                c.added
-            )
-        })
-        .collect();
-    // Not counting the :db/txInstant datom.
-    let asserted = written.changes.iter().filter(|c| c.added).count() - 1;
-    let retracted = written.changes.iter().filter(|c| !c.added).count();
-    format!(
-        "{{\"db-before\":{{\"basis-t\":{}}},\"db-after\":{{\"basis-t\":{}}},\"tx-data\":[{}],\
-         \"tempids\":{{{}}},\"schema_changed\":{schema_changed},\
-         \"datoms_asserted\":{asserted},\"datoms_retracted\":{retracted}}}",
-        written.basis,
-        written.tx,
-        tx_data.join(","),
-        tempids.join(",")
-    )
+fn report(written: &Written, schema_changed: bool) -> Result<String, serde_json::Error> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct Basis {
+        basis_t: i64,
+    }
+    #[derive(serde::Serialize)]
+    struct Report<'w> {
+        #[serde(rename = "db-before")]
+        db_before: Basis,
+        #[serde(rename = "db-after")]
+        db_after: Basis,
+        #[serde(rename = "tx-data")]
+        tx_data: Vec<(i64, i64, serde_json::Value, i64, bool)>,
+        tempids: &'w BTreeMap<String, i64>,
+        schema_changed: bool,
+        datoms_asserted: usize,
+        datoms_retracted: usize,
+    }
+    let datoms = written.changes.iter();
+    serde_json::to_string(&Report {
+        db_before: Basis {
+            basis_t: written.basis,
+        },
+        db_after: Basis {
+            basis_t: written.tx,
+        },
+        tx_data: datoms
+            .map(|c| (c.e, c.a, json_value(&c.v), written.tx, c.added))
+            .collect(),
+        tempids: &written.tempids,
+        schema_changed,
+        // Not counting the :db/txInstant datom.
+        datoms_asserted: written.changes.iter().filter(|c| c.added).count() - 1,
+        datoms_retracted: written.changes.iter().filter(|c| !c.added).count(),
+    })
 }
 
 /// What a transaction did.
@@ -2137,45 +2141,34 @@ fn typed_value_key_bytes(v: &TypedValue) -> Vec<u8> {
     }
 }
 
-/// Format a TypedValue into a JSON-compatible representation for tx-data.
-///
-/// Uses type-tagged objects for types that JSON cannot natively distinguish:
-/// - Instants:  `{"_t":"inst","v":<micros>}` (microseconds since Unix epoch)
-/// - UUIDs:     `{"_t":"uuid","v":"<uuid-string>"}`
-/// - Doubles:   `{"_t":"double","v":<number>}`
-/// - Keywords:  Encoded as `":keyword"` (prefix `:` allows detection)
-/// - Refs, Booleans, Longs, Text: Plain JSON values (natively distinguishable)
-fn format_typed_value_for_json(v: &TypedValue) -> String {
+/// A value in the report's tx-data. Whatever JSON has no type for is an object
+/// `{"_t": type, "v": value}`; docs/src/sql-functions.md lists them. A keyword is a
+/// string that starts with ":", so a string that does is tagged.
+fn json_value(v: &TypedValue) -> serde_json::Value {
+    use serde_json::json;
     match v {
-        TypedValue::Ref(id) => format!("{}", id),
-        TypedValue::Boolean(b) => format!("{}", b),
-        TypedValue::Long(n) => format!("{}", n),
+        TypedValue::Ref(n) | TypedValue::Long(n) => json!(n),
+        TypedValue::Boolean(b) => json!(b),
         TypedValue::Double(f) => {
-            // Type-tagged to distinguish from integers
-            format!("{{\"_t\":\"double\",\"v\":{}}}", f)
+            // JSON has no number for these.
+            let special = if f.is_nan() {
+                Some("NaN")
+            } else if f.is_infinite() {
+                Some(if *f > 0.0 { "Infinity" } else { "-Infinity" })
+            } else {
+                None
+            };
+            special.map_or_else(
+                || json!({"_t": "double", "v": f}),
+                |name| json!({"_t": "double", "v": name}),
+            )
         }
-        TypedValue::Instant(micros) => {
-            // Type-tagged instant with microseconds since epoch
-            format!("{{\"_t\":\"inst\",\"v\":{}}}", micros)
-        }
-        TypedValue::Text(s) => {
-            let escaped = s
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            format!("\"{}\"", escaped)
-        }
-        TypedValue::Keyword(s) => format!("\":{}\"", s),
-        TypedValue::Uuid(u) => {
-            // Type-tagged UUID
-            format!("{{\"_t\":\"uuid\",\"v\":\"{}\"}}", u)
-        }
-        TypedValue::Bytes(b) => {
-            let hex: String = b.iter().map(|byte| format!("{:02x}", byte)).collect();
-            format!("\"{}\"", hex)
-        }
+        TypedValue::Instant(micros) => json!({"_t": "inst", "v": micros}),
+        TypedValue::Text(s) if s.starts_with(':') => json!({"_t": "string", "v": s}),
+        TypedValue::Text(s) => json!(s),
+        TypedValue::Keyword(s) => json!(format!(":{s}")),
+        TypedValue::Uuid(u) => json!({"_t": "uuid", "v": u.to_string()}),
+        TypedValue::Bytes(b) => json!({"_t": "bytes", "v": hex::encode(b)}),
     }
 }
 

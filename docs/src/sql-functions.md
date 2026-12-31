@@ -60,6 +60,22 @@ Execute a transaction. Returns a JSON transaction report:
  "schema_changed": false, "datoms_asserted": 2, "datoms_retracted": 0}
 ```
 
+Each `v` in `tx-data` says its type:
+
+| Type | Example |
+|------|---------|
+| ref, long | `42` |
+| boolean | `true` |
+| keyword | `":status/open"` |
+| string | `"plain"`, or `{"_t": "string", "v": ":looks/like-a-keyword"}` if it starts with `:` (since 1.23.0) |
+| double | `{"_t": "double", "v": 2.5}`; NaN and the infinities have a string: `{"_t": "double", "v": "NaN"}`, `"Infinity"`, `"-Infinity"` (since 1.23.0) |
+| instant | `{"_t": "inst", "v": 1714000000000000}`, in microseconds since 1970 |
+| uuid | `{"_t": "uuid", "v": "550e8400-e29b-41d4-a716-446655440000"}` |
+| bytes | `{"_t": "bytes", "v": "00ff"}`, in hex (a plain string before 1.23.0) |
+
+`mentat_with` returns the same report. It is always valid JSON (before 1.23.0 a
+NaN, a control character, or a tempid with a quote broke it).
+
 `datoms_asserted` / `datoms_retracted` count the datoms the transaction wrote,
 leaving out its `:db/txInstant`; both are 0 when the transaction changed
 nothing (e.g. it re-asserted values already there). The embedded engine's

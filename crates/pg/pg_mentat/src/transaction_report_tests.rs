@@ -541,4 +541,57 @@ mod tests {
         assert!(j.is_object());
         assert!(j["tempids"].is_object());
     }
+    /// The report is valid JSON for every value and tempid, and tells every type
+    /// apart: a string that looks like a keyword is tagged, and so are NaN and the
+    /// infinities, for which JSON has no number.
+    #[pg_test]
+    fn every_value_type_is_told_apart_in_tx_data() {
+        crate::ensure_extension_loaded();
+        Spi::run(
+            "SELECT edn_t('[{:db/ident :tv/s :db/valueType :db.type/string :db/cardinality :db.cardinality/many} \
+                {:db/ident :tv/k :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one} \
+                {:db/ident :tv/d :db/valueType :db.type/double :db/cardinality :db.cardinality/many} \
+                {:db/ident :tv/b :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one} \
+                {:db/ident :tv/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]')",
+        )
+        .expect("schema");
+        let tx =
+            "[{:db/id \"a\\\"b\\\\c\" :tv/s [\"plain\" \":kw/like\" \"q\\\"\\\\\"] :tv/k :kw/real \
+                    :tv/d [1.0 2.5 #f NaN #f +Infinity #f -Infinity] :tv/b #bytes 00ff :tv/n 7} \
+                   {:tv/s \"bell \u{7}\"}]";
+        for call in ["edn_t($1)", "mentat_with($1)"] {
+            let report = Spi::get_one_with_args::<pgrx::JsonB>(
+                &format!("SELECT ({call})::jsonb"),
+                &[tx.into()],
+            )
+            .expect(call)
+            .expect(call)
+            .0;
+            assert!(report["tempids"]["a\"b\\c"].is_i64(), "{report}");
+            let mut values: Vec<String> = report["tx-data"]
+                .as_array()
+                .expect("tx-data")
+                .iter()
+                .skip(1)
+                .map(|d| d[2].to_string())
+                .collect();
+            values.sort();
+            let mut want = vec![
+                r#""plain""#,
+                r#"{"_t":"string","v":":kw/like"}"#,
+                r#""q\"\\""#,
+                r#"":kw/real""#,
+                r#"{"_t":"double","v":1.0}"#,
+                r#"{"_t":"double","v":2.5}"#,
+                r#"{"_t":"double","v":"NaN"}"#,
+                r#"{"_t":"double","v":"Infinity"}"#,
+                r#"{"_t":"double","v":"-Infinity"}"#,
+                r#"{"_t":"bytes","v":"00ff"}"#,
+                "7",
+                r#""bell \u0007""#,
+            ];
+            want.sort_unstable();
+            assert_eq!(values, want, "{call}");
+        }
+    }
 }
