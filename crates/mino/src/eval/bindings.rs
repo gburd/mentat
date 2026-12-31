@@ -331,7 +331,7 @@ fn bind_map_destructure(
             let Value::Sym(s) = ksym else {
                 return Err(throw_str(":keys elements must be symbols"));
             };
-            let key = Value::Keyword(Symbol::plain(&s.name));
+            let key = Value::Keyword(s.in_ns(None));
             let mut found = val_get(&key);
             if found.is_none() {
                 found = or_get(it, ksym)?;
@@ -361,7 +361,7 @@ fn bind_map_destructure(
             let Value::Sym(s) = ssym else {
                 return Err(throw_str(":syms elements must be symbols"));
             };
-            let key = Value::Sym(Symbol::plain(&s.name));
+            let key = Value::Sym(s.in_ns(None));
             let mut found = val_get(&key);
             if found.is_none() {
                 found = or_get(it, ssym)?;

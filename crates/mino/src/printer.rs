@@ -64,6 +64,8 @@ impl Printer {
         // exponentially long. Stop when the budget is gone.
         let text_cost = match v {
             Value::Str(text) => 4 * text.len() as u64,
+            Value::Regex(r) => r.source.len() as u64,
+            Value::Sym(name) | Value::Keyword(name) | Value::Var(name) => 4 * name.len() as u64,
             Value::BigInt(n) if !spend_text(&n.0) => return,
             Value::Ratio(r) if !(spend_text(r.0.numer()) && spend_text(r.0.denom())) => return,
             _ => 0,

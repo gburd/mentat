@@ -67,8 +67,12 @@ pub fn read_one(src: &str) -> Result<(Value, usize), ReadError> {
         depth: 0,
     };
     r.skip_ws();
-    let v = r.read_form()?;
-    Ok((v, r.i))
+    let v = r.read_form();
+    // Forms are paid for one by one; this is for the bytes in them and between.
+    if !crate::work::spend(4 * r.i as u64, 0) {
+        return Err(ReadError::Limit);
+    }
+    Ok((v?, r.i))
 }
 
 /// Read every form in `src`.

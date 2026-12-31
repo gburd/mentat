@@ -79,7 +79,7 @@ const DEEP_SENTINEL: u8 = 0xDE;
 fn size(v: &Value) -> u64 {
     match v {
         Value::Str(s) => s.len() as u64,
-        Value::Sym(s) | Value::Keyword(s) => s.name.len() as u64,
+        Value::Sym(s) | Value::Keyword(s) | Value::Var(s) => s.len() as u64,
         Value::BigInt(n) => n.0.bits() / 8,
         Value::Ratio(r) => (r.0.numer().bits() + r.0.denom().bits()) / 8,
         _ => 0,

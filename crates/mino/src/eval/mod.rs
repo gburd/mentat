@@ -1253,7 +1253,7 @@ impl Interp {
             return Value::Sym(sym.clone());
         }
         if is_public_macro_form(name) {
-            return Value::Sym(Symbol::namespaced("clojure.core", name));
+            return Value::Sym(sym.in_ns(Some("clojure.core")));
         }
         // Bound at the root: a built-in prim lives in clojure.core, a user
         // `def`/`defn`/`defmacro` lives in user. mino qualifies each to its
@@ -1261,8 +1261,8 @@ impl Interp {
         // them apart by value type (prims are the built-ins). Both spellings
         // resolve by bare-name fallback in Env::get.
         match self.root.get(sym) {
-            Some(Value::Prim(_)) => Value::Sym(Symbol::namespaced("clojure.core", name)),
-            Some(_) => Value::Sym(Symbol::namespaced("user", name)),
+            Some(Value::Prim(_)) => Value::Sym(sym.in_ns(Some("clojure.core"))),
+            Some(_) => Value::Sym(sym.in_ns(Some("user"))),
             None => Value::Sym(sym.clone()),
         }
     }

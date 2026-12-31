@@ -811,7 +811,10 @@ pub fn match_result(found: &Found) -> Value {
 pub fn re_pattern(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     match args {
         [v @ Value::Regex(_)] => Ok(v.clone()),
-        [Value::Str(s)] => Ok(Value::Regex(Gc::new(RegexVal::new((**s).clone())))),
+        [Value::Str(s)] => {
+            work::afford(s.len() as u64, 0)?;
+            Ok(Value::Regex(Gc::new(RegexVal::new((**s).clone()))))
+        }
         [_] => Err(throw_classified(
             "eval/type",
             "MTY001",

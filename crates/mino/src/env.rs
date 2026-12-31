@@ -6,6 +6,7 @@ use crate::symbol::Symbol;
 use crate::value::Value;
 use gc::{Finalize, Gc, GcCell, Trace};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Trace, Finalize)]
 pub struct EnvInner {
@@ -16,7 +17,7 @@ pub struct EnvInner {
     /// them; namespaced-symbol lookup retargets an aliased ns before the
     /// bare-name fallback. Ports the per-ns alias table (`ns_env.c`) as a
     /// single flat map, enough for the flat-env resolution the port uses.
-    aliases: GcCell<HashMap<String, String>>,
+    aliases: GcCell<HashMap<String, Rc<str>>>,
 }
 
 // HashMap<Symbol, Value>: Symbol is empty-trace, Value derives Trace, so gc's
@@ -57,7 +58,7 @@ impl Env {
         }
         if let Some(ns) = &sym.ns {
             if let Some(target) = self.alias_target(ns) {
-                if let Some(v) = self.get_exact(&Symbol::namespaced(&target, &sym.name)) {
+                if let Some(v) = self.get_exact(&sym.in_ns(Some(&target))) {
                     return Some(v);
                 }
             }
@@ -67,7 +68,7 @@ impl Env {
             // when a local `let [schema ...]` shadows the bare name. A local
             // binding is unqualified by construction, so a qualified read can
             // never mean it.
-            return self.root_get_exact(&Symbol::plain(&sym.name));
+            return self.root_get_exact(&sym.in_ns(None));
         }
         None
     }
@@ -78,13 +79,14 @@ impl Env {
         while let Some(p) = &cur.parent {
             cur = p;
         }
+        crate::work::spend(0, (alias.len() + target.len()) as u64);
         cur.aliases
             .borrow_mut()
-            .insert(alias.to_string(), target.to_string());
+            .insert(alias.to_string(), target.into());
     }
 
     /// Resolve an alias to its target ns (root frame), if any.
-    fn alias_target(&self, alias: &str) -> Option<String> {
+    fn alias_target(&self, alias: &str) -> Option<Rc<str>> {
         let mut cur = &self.0;
         loop {
             if let Some(t) = cur.aliases.borrow().get(alias) {
@@ -100,6 +102,7 @@ impl Env {
     fn get_exact(&self, sym: &Symbol) -> Option<Value> {
         let mut cur = &self.0;
         loop {
+            sym.spend_lookup();
             if let Some(v) = cur.bindings.borrow().get(sym) {
                 return Some(v.clone());
             }
@@ -118,6 +121,7 @@ impl Env {
         while let Some(p) = &cur.parent {
             cur = p;
         }
+        sym.spend_lookup();
         cur.bindings.borrow().get(sym).cloned()
     }
 
@@ -141,6 +145,7 @@ impl Env {
 
     /// Bind `sym` in THIS frame (does not touch parents).
     pub fn set(&self, sym: Symbol, val: Value) {
+        sym.spend_lookup();
         let mut bindings = self.0.bindings.borrow_mut();
         let before = bindings.heap_size();
         bindings.insert(sym, val);
@@ -167,7 +172,7 @@ impl Env {
 
 pub(crate) struct Snapshot {
     bindings: HashMap<Symbol, Value>,
-    aliases: HashMap<String, String>,
+    aliases: HashMap<String, Rc<str>>,
 }
 
 #[cfg(test)]

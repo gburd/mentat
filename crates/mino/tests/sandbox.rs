@@ -365,6 +365,91 @@ fn many_matches_are_cheap() {
     }
 }
 
+/// The most memory this process ever used, in bytes. Linux only.
+fn peak_rss() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find(|l| l.starts_with("VmHWM:")).unwrap();
+    line.split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        * 1024
+}
+
+/// Run one test of this file in a process of its own with `src` to evaluate, and
+/// return the most memory that process used.
+#[cfg(target_os = "linux")]
+fn peak_of(src: &str) -> u64 {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "in_a_process_of_its_own", "--nocapture"])
+        .env("MINO_TEST_SRC", src)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{src}: {text}");
+    let peak = text.lines().find_map(|l| l.split_once("peak=")).unwrap();
+    peak.1.parse().unwrap()
+}
+
+/// The child of [`peak_of`]; does nothing on its own.
+#[test]
+fn in_a_process_of_its_own() {
+    let Ok(src) = std::env::var("MINO_TEST_SRC") else {
+        return;
+    };
+    let (mut it, _) = limited();
+    // Don't take the machine down when the limit doesn't hold.
+    it.set_check_hook(Box::new(|| match peak_rss() {
+        peak if peak > 1024 * MB => Err(mino_rs::error::throw_str("too much memory")),
+        _ => Ok(()),
+    }));
+    let _ = it.eval_to_string(&src);
+    println!("\npeak={}", peak_rss());
+}
+
+/// The memory limit holds for the process, whatever the collector counts: names
+/// of a megabyte, numbers of a megabyte, and a list of the characters of a
+/// string. The first used 11 GB.
+#[test]
+#[cfg(target_os = "linux")]
+fn limited_scripts_use_limited_memory() {
+    let mb = "(loop [i 0 s \"k\"] (if (< i 20) (recur (inc i) (str s s)) s))";
+    let keep = |x: &str| format!("(loop [i 0 kept nil] (recur (inc i) (cons {x} kept)))");
+    for src in [
+        format!("(let [k (symbol {mb})] {})", keep("(gensym k)")),
+        format!("(let [s (str \":\" {mb})] {})", keep("(read-string s)")),
+        format!("(let [s {mb}] {})", keep("(keyword s \"a\")")),
+        format!(
+            "(let [k (symbol {mb})] (loop [i 0] (eval (list 'def (gensym k) i)) (recur (inc i))))"
+        ),
+        format!("(let [s (str {mb} {mb} {mb} {mb})] {})", keep("(seq s)")),
+        format!("(let [s (str {mb} {mb} {mb} {mb})] (count (rest s)))"),
+        format!(
+            "(let [n (reduce (fn [a _] (*' a a)) 3N (range 22))] {})",
+            keep("(+' n i)")
+        ),
+    ] {
+        let peak = peak_of(&src);
+        assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);
+    }
+}
+
+/// A long loop doesn't pay for the names the interpreter makes for itself, nor
+/// for the ordinary ones it reads.
+#[test]
+fn ordinary_names_are_free() {
+    let (mut it, _) = limited();
+    let src = "(loop [i 0] (if (< i 20000) \
+                 (do (clojure.string/identity i) (keyword \"some.name.space\" \"a-name\") \
+                     (let [{:keys [an-ordinary-name]} {:an-ordinary-name i}] an-ordinary-name) \
+                     (recur (inc i))) \
+                 i))";
+    let r = it.eval_to_string(src);
+    assert_eq!(r.as_deref(), Ok("20000"));
+    assert!(it.interp().heap < MB / 4, "{}", it.interp().heap);
+}
+
 /// Garbage from big-number arithmetic is collected as the script runs.
 #[test]
 fn big_number_garbage_is_collected() {

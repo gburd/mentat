@@ -168,7 +168,9 @@ fn as_list(v: &Value) -> Result<Value, Throw> {
         Value::Nil => Ok(Value::EmptyList),
         Value::EmptyList | Value::Cons(_) => Ok(v.clone()),
         _ => {
-            work::afford(100 * seq_count(v) as u64, 0)?;
+            let n = seq_count(v) as u64;
+            work::fits(n * std::mem::size_of::<Value>() as u64)?;
+            work::afford(200 * n, 0)?;
             Ok(list_of(&to_vec(v)?))
         }
     }
@@ -734,6 +736,9 @@ fn cmp_at(a: &Value, b: &Value, depth: usize) -> Result<std::cmp::Ordering, Thro
     }
     let text = match (a, b) {
         (Value::Str(x), Value::Str(y)) => x.len().min(y.len()),
+        (Value::Keyword(x), Value::Keyword(y)) | (Value::Sym(x), Value::Sym(y)) => {
+            x.len() + y.len()
+        }
         _ => 0,
     };
     work::afford(30 + text as u64, 0)?;

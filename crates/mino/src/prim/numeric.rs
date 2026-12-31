@@ -16,6 +16,7 @@ use crate::error::{throw_classified, Throw};
 use crate::eval::Interp;
 use crate::prim::big;
 use crate::value::{BigIntVal, RatioVal, Value};
+use crate::work;
 use gc::Gc;
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -90,7 +91,7 @@ fn as_num(v: &Value, op: &str) -> Result<Num, Throw> {
         Value::Ratio(r) if big::touch(r.0.numer()) && big::touch(r.0.denom()) => {
             Ok(Num::Ratio(r.0.clone()))
         }
-        Value::BigInt(_) | Value::Ratio(_) => Err(crate::work::exhausted()),
+        Value::BigInt(_) | Value::Ratio(_) => Err(work::exhausted()),
         Value::Float(x) => Ok(Num::Float(*x)),
         Value::Float32(x) => Ok(Num::Float(*x as f64)),
         other => Err(throw_type(&format!(
@@ -989,6 +990,7 @@ pub fn rationalize(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 pub fn parse_long(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     match one_arg(args, "parse-long")? {
         Value::Str(s) => {
+            work::afford(s.len() as u64, 0)?;
             if s.is_empty() || s.starts_with(|c: char| c.is_whitespace()) {
                 return Ok(Value::Nil);
             }
@@ -1000,6 +1002,7 @@ pub fn parse_long(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 pub fn parse_double(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     match one_arg(args, "parse-double")? {
         Value::Str(s) => {
+            work::afford(2 * s.len() as u64, 0)?;
             if s.is_empty() || s.starts_with(|c: char| c.is_whitespace()) {
                 return Ok(Value::Nil);
             }

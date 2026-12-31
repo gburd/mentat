@@ -230,8 +230,8 @@ pub fn vary_meta(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 pub fn name(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let v = one_arg(args, "name")?;
     let n = match v {
-        Value::Str(s) => (**s).clone(),
-        Value::Sym(s) | Value::Keyword(s) => (*s.name).to_string(),
+        Value::Str(_) => return Ok(v.clone()),
+        Value::Sym(s) | Value::Keyword(s) => copy(&s.name)?,
         _ => {
             return Err(throw_classified(
                 "type",
@@ -243,14 +243,14 @@ pub fn name(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     Ok(Value::Str(Gc::new(n)))
 }
 
-/// Charge for a name built from strings, which the garbage collector doesn't
-/// count, and refuse an empty namespace.
-fn afford_name(args: &[Value]) -> Result<(), Throw> {
-    for a in args {
-        if let Value::Str(s) = a {
-            crate::work::afford(s.len() as u64, s.len() as u64)?;
-        }
-    }
+/// A copy of `s`, charged for.
+fn copy(s: &str) -> Result<String, Throw> {
+    crate::work::afford(s.len() as u64, 0)?;
+    Ok(s.to_string())
+}
+
+/// Refuse a name with an empty namespace.
+fn check_ns(args: &[Value]) -> Result<(), Throw> {
     match args {
         [Value::Str(ns), _] if ns.is_empty() => Err(throw_classified(
             "type",
@@ -263,7 +263,7 @@ fn afford_name(args: &[Value]) -> Result<(), Throw> {
 
 /// `(keyword x)` / `(keyword ns name)` — build a keyword. Ports `prim_keyword`.
 pub fn keyword(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    afford_name(args)?;
+    check_ns(args)?;
     match args {
         [Value::Str(s)] => Ok(Value::Keyword(parse_name(s))),
         [Value::Sym(s)] | [Value::Keyword(s)] => Ok(Value::Keyword(s.clone())),
@@ -285,7 +285,7 @@ pub fn keyword(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// non-string input, matching upstream's strings-only contract. Ports
 /// `prim_find_keyword`.
 pub fn find_keyword(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    afford_name(args)?;
+    check_ns(args)?;
     match args {
         [Value::Str(s)] => Ok(Value::Keyword(parse_name(s))),
         [Value::Str(ns), Value::Str(nm)] => Ok(Value::Keyword(Symbol::namespaced(ns, nm))),
@@ -440,7 +440,7 @@ fn is_inst_reader_call(v: &Value) -> bool {
 
 /// `(symbol x)` / `(symbol ns name)` — build a symbol. Ports `prim_symbol`.
 pub fn symbol(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    afford_name(args)?;
+    check_ns(args)?;
     match args {
         [Value::Str(s)] => Ok(Value::Sym(parse_name(s))),
         [Value::Sym(s)] | [Value::Keyword(s)] => Ok(Value::Sym(s.clone())),
@@ -532,7 +532,6 @@ static GENSYM_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// `(gensym)` / `(gensym prefix)` — a fresh unqualified symbol. Ports
 /// `prim_gensym`: default prefix "G__", suffix a monotonic counter.
 pub fn gensym(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    afford_name(args)?;
     let prefix = match args {
         [] => "G__".to_string(),
         [Value::Str(s)] => (**s).clone(),
@@ -562,7 +561,7 @@ pub fn namespace(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let v = one_arg(args, "namespace")?;
     Ok(match v {
         Value::Sym(s) | Value::Keyword(s) => match &s.ns {
-            Some(ns) => Value::Str(Gc::new(ns.to_string())),
+            Some(ns) => Value::Str(Gc::new(copy(ns)?)),
             None => Value::Nil,
         },
         _ => {

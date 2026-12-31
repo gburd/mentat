@@ -206,12 +206,14 @@ pub fn trim(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// `(clojure.string/starts-with? s prefix)`: both must be strings (mino MTY001).
 pub fn starts_with_p(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let (s, p) = two_strings(args, "starts-with?")?;
+    work::afford(s.len().min(p.len()) as u64 / 8, 0)?;
     Ok(Value::Bool(s.starts_with(p)))
 }
 
 /// `(clojure.string/ends-with? s suffix)`.
 pub fn ends_with_p(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let (s, p) = two_strings(args, "ends-with?")?;
+    work::afford(s.len().min(p.len()) as u64 / 8, 0)?;
     Ok(Value::Bool(s.ends_with(p)))
 }
 
