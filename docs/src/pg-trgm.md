@@ -44,7 +44,7 @@ SELECT mentat.create_trgm_index(':issue/title');
 SELECT mentat.q('[
   :find ?title ?score
   :where [(similar-to $ :issue/title "databse" 0.3) [[?e ?title ?score]]]
-  :order [?score :desc]
+  :order (desc ?score)
 ]');
 ```
 
@@ -120,7 +120,7 @@ falls back to a partial-index scan plus recheck. Verify with
 
 (d/q '[:find ?name ?score
        :where [(similar-to $ :p/name "Alice Henderson" 0.5) [[?e ?name ?score]]]
-       :order [?score :desc]]
+       :order (desc ?score)]
      db)
 ;; =>
 ;; [["Alice Henderson"  1.0]
@@ -141,7 +141,7 @@ clause: the bound `?e` joins back into the rest of the where-graph.
   [?issue :issue/assignee ?dev]
   [?dev :user/name ?dev-name]
 :find ?title ?dev-name ?score
-:order [?score :desc]
+:order (desc ?score)
 ```
 
 ## What this does NOT give you
