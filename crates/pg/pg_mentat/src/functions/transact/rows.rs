@@ -165,9 +165,40 @@ fn by_type<'v>(rows: impl IntoIterator<Item = Datom<'v>>) -> BTreeMap<&'static s
     out
 }
 
-/// Run `f` with sequential scans off and one plan per statement: every
-/// statement here looks rows up by key, and on a table that has grown a lot
-/// since its last ANALYZE the planner would otherwise scan it once per key.
+// How the statements below find rows by key.
+//
+// On a table with no statistics yet, every index that has the key's columns
+// somewhere looks equally good to the planner, and it can pick one that reads a
+// whole attribute for each key. So each lookup asks for its rows in an order that
+// only the index meant for it gives, with sorting off. A plain equality on a
+// column would drop it from the order, hence the ranges from a value to itself. A
+// row comparison finds its start exactly, but only its first column ends the scan
+// (before PostgreSQL 18), so it is used only to take the first row found, which the
+// statement then compares with the key.
+
+/// The one row of `table` whose (e, a, v) is (t.e, t.a, `v`), as `x`.
+fn datom_row(table: &str, v: &str) -> (String, String) {
+    (
+        format!(
+            "LATERAL (SELECT c.ctid, c.e, c.a, c.v FROM {table} c \
+              WHERE c.store_id = $1 AND (c.e, c.a, c.v) >= (t.e, t.a, {v}) AND c.e <= t.e \
+              ORDER BY c.e, c.a, c.v LIMIT 1) x"
+        ),
+        format!("x.e = t.e AND x.a = t.a AND x.v = {v}"),
+    )
+}
+
+/// `select` of the rows of `table` for (t.e, t.a), as `x`.
+fn pair_rows(table: &str, select: &str) -> String {
+    format!(
+        "LATERAL (SELECT {select} FROM {table} c \
+          WHERE c.store_id = $1 AND c.a = t.a AND c.e >= t.e AND c.e <= t.e \
+          ORDER BY c.e OFFSET 0) x"
+    )
+}
+
+/// Run `f` with settings for statements that look rows up by key, whose plans
+/// are kept: no sequential scans and no sorts, and one plan per statement.
 pub(super) fn by_index<R>(f: impl FnOnce() -> R) -> R {
     // SAFETY: a GUC nest level opened and closed here; if `f` raises an ERROR,
     // the (sub)transaction's abort closes it.
@@ -175,6 +206,7 @@ pub(super) fn by_index<R>(f: impl FnOnce() -> R) -> R {
         let level = pg_sys::NewGUCNestLevel();
         for (name, value) in [
             (c"enable_seqscan", c"off"),
+            (c"enable_sort", c"off"),
             (c"plan_cache_mode", c"force_generic_plan"),
             // A scan with no index to use (the schema cache's load) costs 1e10
             // with sequential scans off, enough for JIT to compile it.
@@ -202,12 +234,26 @@ impl Rows<'_> {
     pub(super) fn holders(&self, keys: &[(i64, &TypedValue)]) -> Result<Vec<Option<i64>>, BoxErr> {
         let mut out = vec![None; keys.len()];
         for (ty, c) in by_type(keys.iter().map(|&(a, v)| (0, a, v))) {
+            let v = value_sql(ty, "t.v");
+            let (range, order, found) = match ty {
+                // Refs are indexed by value first.
+                "ref" => (
+                    format!("(c.v, c.a) >= ({v}, t.a) AND c.v <= {v}"),
+                    "c.v, c.a",
+                    format!("h.v = {v} AND h.a = t.a"),
+                ),
+                _ => (
+                    format!("c.a = t.a AND c.v >= {v} AND c.v <= {v}"),
+                    "c.v, c.e",
+                    "true".to_string(),
+                ),
+            };
             let sql = format!(
                 "SELECT t.i, h.e FROM unnest($2::bigint[], $3::bigint[], $4::text[]) AS t(i, a, v), \
-                 LATERAL (SELECT c.e FROM {}.current_{ty} c \
-                           WHERE c.store_id = $1 AND c.a = t.a AND c.v = {} LIMIT 1) h",
-                self.qs,
-                value_sql(ty, "t.v")
+                 LATERAL (SELECT c.e, c.a, c.v FROM {}.current_{ty} c \
+                           WHERE c.store_id = $1 AND {range} ORDER BY {order} LIMIT 1) h \
+                  WHERE {found}",
+                self.qs
             );
             let args = [self.store_id.into(), c.i.into(), c.a.into(), c.v.into()];
             run(sql, &args, |row| {
@@ -224,13 +270,11 @@ impl Rows<'_> {
     pub(super) fn live(&self, datoms: &[Datom<'_>]) -> Result<Vec<bool>, BoxErr> {
         let mut out = vec![false; datoms.len()];
         for (ty, c) in by_type(datoms.iter().copied()) {
+            let table = format!("{}.current_{ty}", self.qs);
+            let (row, found) = datom_row(&table, &value_sql(ty, "t.v"));
             let sql = format!(
                 "SELECT t.i FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::text[]) \
-                   AS t(i, e, a, v), \
-                 LATERAL (SELECT 1 FROM {}.current_{ty} c \
-                           WHERE c.store_id = $1 AND c.e = t.e AND c.a = t.a AND c.v = {} LIMIT 1) l",
-                self.qs,
-                value_sql(ty, "t.v")
+                   AS t(i, e, a, v), {row} WHERE {found}"
             );
             let args = [
                 self.store_id.into(),
@@ -267,12 +311,10 @@ impl Rows<'_> {
                 "instant" => sql_micros_from_instant("c.v"),
                 _ => "c.v".to_string(),
             };
-            // OFFSET 0 keeps the subquery, so each pair is one index probe.
+            let table = format!("{}.current_{ty}", self.qs);
             let sql = format!(
-                "SELECT t.e, t.a, c.v FROM unnest($2::bigint[], $3::bigint[]) AS t(e, a), \
-                 LATERAL (SELECT {v} AS v FROM {}.current_{ty} c \
-                           WHERE c.store_id = $1 AND c.e = t.e AND c.a = t.a OFFSET 0) c",
-                self.qs
+                "SELECT t.e, t.a, x.v FROM unnest($2::bigint[], $3::bigint[]) AS t(e, a), {}",
+                pair_rows(&table, &format!("{v} AS v"))
             );
             let args = [self.store_id.into(), es.into(), as_.into()];
             run(sql, &args, |row| {
@@ -298,8 +340,10 @@ impl Rows<'_> {
                 _ => "v".to_string(),
             };
             let sql = format!(
-                "SELECT e, a, {v} FROM {}.current_{ty} WHERE store_id = $1 AND e = ANY($2) \
-                 ORDER BY e, a",
+                "SELECT x.e, x.a, x.v FROM unnest($2::bigint[]) AS t(e), \
+                 LATERAL (SELECT e, a, {v} AS v FROM {}.current_{ty} c \
+                           WHERE c.store_id = $1 AND c.e >= t.e AND c.e <= t.e \
+                           ORDER BY c.e, c.a, c.v OFFSET 0) x",
                 self.qs
             );
             let args = [self.store_id.into(), entities.to_vec().into()];
@@ -311,7 +355,10 @@ impl Rows<'_> {
             })?;
         }
         let sql = format!(
-            "SELECT e, a, v FROM {}.current_ref WHERE store_id = $1 AND v = ANY($2) ORDER BY e, a",
+            "SELECT x.e, x.a, x.v FROM unnest($2::bigint[]) AS t(v), \
+             LATERAL (SELECT e, a, v FROM {}.current_ref c \
+                       WHERE c.store_id = $1 AND c.v >= t.v AND c.v <= t.v \
+                       ORDER BY c.v, c.a, c.e OFFSET 0) x",
             self.qs
         );
         let args = [self.store_id.into(), entities.to_vec().into()];
@@ -375,22 +422,33 @@ impl Rows<'_> {
 
     /// The datoms are no longer current.
     pub(super) fn delete_current(&self, datoms: &[Datom<'_>]) -> Result<(), BoxErr> {
-        self.delete(datoms, "current_", "")
+        for (ty, c) in by_type(datoms.iter().copied()) {
+            let table = format!("{}.current_{ty}", self.qs);
+            let (row, found) = datom_row(&table, &value_sql(ty, "t.v"));
+            let sql = format!(
+                "DELETE FROM {table} d \
+                  USING unnest($2::bigint[], $3::bigint[], $4::text[]) AS t(e, a, v), {row} \
+                  WHERE d.ctid = x.ctid AND {found}"
+            );
+            let args = [self.store_id.into(), c.e.into(), c.a.into(), c.v.into()];
+            run(sql, &args, |_| Ok(()))?;
+        }
+        Ok(())
     }
 
     /// Delete the datoms' log rows, whatever their transaction.
     pub(super) fn delete_log(&self, datoms: &[Datom<'_>]) -> Result<(), BoxErr> {
-        self.delete(datoms, "datoms_", "_new")
-    }
-
-    fn delete(&self, datoms: &[Datom<'_>], prefix: &str, postfix: &str) -> Result<(), BoxErr> {
         for (ty, c) in by_type(datoms.iter().copied()) {
+            let table = format!("{}.datoms_{ty}_new", self.qs);
+            let v = value_sql(ty, "t.v");
             let sql = format!(
-                "DELETE FROM {}.{prefix}{ty}{postfix} c \
-                  USING unnest($2::bigint[], $3::bigint[], $4::text[]) AS t(e, a, v) \
-                  WHERE c.store_id = $1 AND c.e = t.e AND c.a = t.a AND c.v = {}",
-                self.qs,
-                value_sql(ty, "t.v")
+                "DELETE FROM {table} d \
+                  USING unnest($2::bigint[], $3::bigint[], $4::text[]) AS t(e, a, v), \
+                  LATERAL (SELECT c.ctid FROM {table} c \
+                            WHERE c.store_id = $1 AND c.e = t.e AND c.a = t.a \
+                              AND c.v >= {v} AND c.v <= {v} \
+                            ORDER BY c.v, c.tx OFFSET 0) x \
+                  WHERE d.ctid = x.ctid"
             );
             let args = [self.store_id.into(), c.e.into(), c.a.into(), c.v.into()];
             run(sql, &args, |_| Ok(()))?;
@@ -401,11 +459,11 @@ impl Rows<'_> {
     /// Delete the log rows of each (e, a), whose attributes have this value type.
     pub(super) fn forget(&self, value_type: &str, pairs: &[Pair]) -> Result<(), BoxErr> {
         let (es, as_): (Vec<i64>, Vec<i64>) = pairs.iter().copied().unzip();
+        let table = format!("{}.datoms_{}_new", self.qs, suffix(value_type));
         let sql = format!(
-            "DELETE FROM {}.datoms_{}_new d USING unnest($2::bigint[], $3::bigint[]) AS t(e, a) \
-             WHERE d.store_id = $1 AND d.e = t.e AND d.a = t.a",
-            self.qs,
-            suffix(value_type)
+            "DELETE FROM {table} d USING unnest($2::bigint[], $3::bigint[]) AS t(e, a), {} \
+              WHERE d.ctid = x.ctid",
+            pair_rows(&table, "c.ctid")
         );
         run(sql, &[self.store_id.into(), es.into(), as_.into()], |_| {
             Ok(())

@@ -358,4 +358,50 @@ mod tests {
             "Should find some values > 40"
         );
     }
+    /// The work of a transaction grows with its size, not with its square: an
+    /// entity's index probes read its own rows, on a table that was empty at the
+    /// last ANALYZE too, where the planner used to pick an index that reads the
+    /// whole attribute for each one.
+    #[pg_test]
+    fn work_per_entity_does_not_grow_with_the_transaction() {
+        crate::ensure_extension_loaded();
+        Spi::run("SELECT create_store('ss_lin')").expect("create_store");
+        Spi::run(
+            "SELECT t('ss_lin', '[{:db/ident :sl/id :db/valueType :db.type/string \
+                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity} \
+                {:db/ident :sl/n :db/valueType :db.type/string :db/cardinality :db.cardinality/one} \
+                {:db/ident :sl/tag :db/valueType :db.type/string :db/cardinality :db.cardinality/many}]')",
+        )
+        .expect("schema");
+        // Blocks of the text projection and its indexes read by this backend.
+        let blocks = || {
+            Spi::get_one::<i64>(
+                "SELECT sum(pg_stat_get_xact_blocks_fetched(c.oid))::bigint FROM pg_class c \
+                  WHERE c.relnamespace = 'mentat_ss_lin'::regnamespace \
+                    AND c.relname LIKE '%current_text%'",
+            )
+            .expect("stats")
+            .expect("blocks")
+        };
+        // Blocks per entity to change n entities that the store has already.
+        let update = |from: i64, n: i64| -> i64 {
+            let load = |value: &str| {
+                Spi::run(&format!(
+                    "SELECT t('ss_lin', (SELECT '[' || string_agg(format( \
+                        '{{:sl/id \"k%s\" :sl/n \"{value}%s\" :sl/tag \"{value}\"}}', i, i), ' ') || ']' \
+                        FROM generate_series({from}, {from} + {n} - 1) i))"
+                ))
+                .expect("load");
+            };
+            load("a");
+            let before = blocks();
+            load("b");
+            (blocks() - before) / n
+        };
+        let (small, large) = (update(1, 200), update(1000, 4000));
+        assert!(
+            large < small * 2,
+            "blocks per entity: {small} in 200, {large} in 4000"
+        );
+    }
 }
