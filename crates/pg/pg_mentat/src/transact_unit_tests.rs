@@ -1380,4 +1380,61 @@ mod tests {
             .collect();
         assert_eq!(vals, (0..20).collect::<Vec<i64>>());
     }
+    /// Maps nested in a map, and (lookup-ref a v), as on the embedded engine. A
+    /// nested map without a way to find it is an error, as in Datomic.
+    #[pg_test]
+    fn nested_maps_and_lookup_ref_calls() {
+        setup();
+        Spi::run(
+            "SELECT edn_t('[{:db/ident :nm/id :db/valueType :db.type/string \
+                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity} \
+                {:db/ident :nm/street :db/valueType :db.type/string :db/cardinality :db.cardinality/one} \
+                {:db/ident :nm/home :db/valueType :db.type/ref :db/cardinality :db.cardinality/one \
+                 :db/isComponent true} \
+                {:db/ident :nm/addr :db/valueType :db.type/ref :db/cardinality :db.cardinality/many \
+                 :db/isComponent true} \
+                {:db/ident :nm/friend :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}]')",
+        )
+        .expect("schema");
+        let t = |tx: &str| {
+            Spi::get_one_with_args::<String>("SELECT edn_t($1)", &[tx.into()])
+                .expect(tx)
+                .expect(tx)
+        };
+        let q = |query: &str| {
+            Spi::get_one_with_args::<pgrx::JsonB>(
+                "SELECT edn_q($1, '{}') -> 'result'",
+                &[query.into()],
+            )
+            .expect(query)
+            .expect(query)
+            .0
+        };
+        t(
+            "[{:nm/id \"a\" :nm/home {:nm/street \"Main\" :nm/home {:nm/street \"Attic\"}} \
+             :nm/addr [{:nm/street \"One\"} {:nm/street \"Two\"}] :nm/friend {:nm/id \"b\"}}]",
+        );
+        assert_eq!(
+            q("[:find ?s . :where [?e :nm/id \"a\"] [?e :nm/home ?h] [?h :nm/home ?i] [?i :nm/street ?s]]"),
+            "Attic"
+        );
+        assert_eq!(
+            q("[:find (count ?h) . :where [?e :nm/id \"a\"] [?e :nm/addr ?h]]"),
+            2
+        );
+        // The nested map with an identity upserts, by itself and in a map.
+        t("[{:nm/id \"c\" :nm/friend {:nm/id \"b\" :nm/street \"B St\"}}]");
+        assert_eq!(q("[:find (count ?e) . :where [?e :nm/id \"b\"]]"), 1);
+        t("[[:db/add (lookup-ref :nm/id \"b\") :nm/friend (lookup-ref :nm/id \"a\")]]");
+        assert_eq!(
+            q("[:find ?i . :where [?b :nm/id \"b\"] [?b :nm/friend ?a] [?a :nm/id ?i]]"),
+            "a"
+        );
+        for tx in [
+            "[{:nm/id \"d\" :nm/friend {:nm/street \"nowhere\"}}]",
+            "[{:nm/id \"d\" :nm/street {:nm/id \"e\"}}]",
+        ] {
+            assert!(raises_error(&format!("SELECT edn_t('{tx}')")), "{tx}");
+        }
+    }
 }

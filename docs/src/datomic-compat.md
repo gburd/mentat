@@ -17,7 +17,7 @@ pg_mentat provides Datomic-compatible schema, transactions, and Datalog queries 
 | `:db/retractEntity` | Yes | Yes | **Complete** -- cascades `:db/isComponent` children and retracts inbound refs (1.14.0); accepts a lookup ref |
 | `:db.fn/cas` | Yes | Yes | **Complete** -- compare-and-swap; accepts a lookup ref |
 | `with` (speculative) | Yes | Yes | **Complete** -- `mentat_with()` |
-| Map notation | Yes | Yes | **Complete** |
+| Map notation | Yes | Yes | **Complete** -- maps nest (since 1.23.0 on pg_mentat): the value of a ref attribute can be a map, if the attribute is a `:db/isComponent` or the nested map has a `:db/id` or a `:db.unique/identity` attribute |
 | Tempids | Yes | Yes | **Complete** -- a tempid used only as a ref value, never as the entity of a datom and not upserting, fails with `:db.error/tempid-not-an-entity` naming it, as in Datomic (1.19.0; it used to make an entity with no datoms). The reserved tempid `"datomic.tx"` names the transaction being committed (1.19.0); see [The transaction tempid](#the-transaction-tempid-datomictx) |
 | Lookup refs | Yes | Yes | **Complete** -- `[:unique/attr v]` (or `(lookup-ref a v)`) in entity position, `:db/id`, and as the value of a ref attribute; in map form, for a cardinality-many ref, `[[:a/id 1] [:a/id 2]]` is a list of lookup refs (see [Lookup refs in a list of values](#lookup-refs-in-a-list-of-values)). The embedded engine and DuckDB accept the vector form since 1.18.0 |
 | Upsert (unique/identity) | Yes | Yes | **Complete** |

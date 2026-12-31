@@ -703,7 +703,8 @@ struct Names<'s> {
     qs: &'s str,
     /// Tempid -> the entid allocated for it (`TX_PENDING` for "datomic.tx").
     tempids: BTreeMap<String, i64>,
-    /// The entids allocated for maps without a :db/id, by position.
+    /// The entids allocated for maps without a :db/id, by the map's address: the
+    /// transaction data stays in place while the call reads it more than once.
     anonymous: HashMap<usize, i64>,
     /// Every entid allocated.
     fresh: HashSet<i64>,
@@ -737,13 +738,17 @@ impl<'s> Names<'s> {
         Ok(e)
     }
 
-    /// The entity of the map at `index`, which has no :db/id.
-    fn anonymous(&mut self, index: usize) -> Result<i64, BoxErr> {
-        if let Some(&e) = self.anonymous.get(&index) {
+    /// The entity of a map: its :db/id, or a new one.
+    fn of_map(&mut self, map: &BTreeMap<edn::Value, edn::Value>) -> Result<i64, BoxErr> {
+        if let Some(place) = map.get(&db_id()) {
+            return resolve_entity_place(place, self);
+        }
+        let key = std::ptr::from_ref(map) as usize;
+        if let Some(&e) = self.anonymous.get(&key) {
             return Ok(e);
         }
         let e = self.allocate()?;
-        self.anonymous.insert(index, e);
+        self.anonymous.insert(key, e);
         Ok(e)
     }
 
@@ -1074,11 +1079,10 @@ fn install_schema(
     Ok(change)
 }
 
-/// The entity of a schema-defining assertion: as given, or of the map without a
-/// :db/id at this position.
+/// The entity of a schema-defining assertion: a place, or that of a map.
 enum SchemaEntity<'v> {
-    Given(&'v edn::Value),
-    Anonymous(usize),
+    Place(&'v edn::Value),
+    Map(&'v BTreeMap<edn::Value, edn::Value>),
 }
 
 /// The schema-defining attribute an attribute place names. Read off the text: the
@@ -1106,8 +1110,29 @@ fn schema_attribute(attr: &edn::Value) -> Option<i64> {
 
 /// The transaction's assertions of schema-defining attributes, in order.
 fn schema_assertions(entities: &[edn::Value]) -> Vec<(SchemaEntity<'_>, i64, &edn::Value)> {
+    fn visit<'v>(
+        map: &'v BTreeMap<edn::Value, edn::Value>,
+        found: &mut Vec<(SchemaEntity<'v>, i64, &'v edn::Value)>,
+    ) {
+        for (attr, value) in map {
+            if let Some(a) = schema_attribute(attr) {
+                found.push((SchemaEntity::Map(map), a, value));
+                continue;
+            }
+            // Maps nested in it can define idents too.
+            let values = match value {
+                edn::Value::Vector(values) => values.as_slice(),
+                one => std::slice::from_ref(one),
+            };
+            for nested in values {
+                if let edn::Value::Map(nested) = nested {
+                    visit(nested, found);
+                }
+            }
+        }
+    }
     let mut found = Vec::new();
-    for (i, item) in entities.iter().enumerate() {
+    for item in entities {
         match read_form(item) {
             Ok(Form::Write {
                 added: true,
@@ -1117,19 +1142,10 @@ fn schema_assertions(entities: &[edn::Value]) -> Vec<(SchemaEntity<'_>, i64, &ed
                 ..
             }) => {
                 if let Some(a) = schema_attribute(a) {
-                    found.push((SchemaEntity::Given(e), a, v));
+                    found.push((SchemaEntity::Place(e), a, v));
                 }
             }
-            Ok(Form::Map(map)) => {
-                for (attr, value) in map {
-                    if let Some(a) = schema_attribute(attr) {
-                        let entity = map
-                            .get(&db_id())
-                            .map_or(SchemaEntity::Anonymous(i), SchemaEntity::Given);
-                        found.push((entity, a, value));
-                    }
-                }
-            }
+            Ok(Form::Map(map)) => visit(map, &mut found),
             // parse_ops reports a malformed item.
             _ => {}
         }
@@ -1149,8 +1165,8 @@ fn schema_change(
     let mut places = Vec::with_capacity(found.len());
     for (entity, _, _) in found {
         places.push(match entity {
-            SchemaEntity::Anonymous(i) => names.anonymous(*i)?,
-            SchemaEntity::Given(place) => resolve_entity_place(place, names)?,
+            SchemaEntity::Map(map) => names.of_map(map)?,
+            SchemaEntity::Place(place) => resolve_entity_place(place, names)?,
         });
     }
     for (a, v) in &names.lookups {
@@ -1201,7 +1217,7 @@ fn schema_change(
 /// is resolvable now, including the ones this transaction defines.
 fn parse_ops(entities: &[edn::Value], names: &mut Names<'_>) -> Result<Vec<Op>, BoxErr> {
     let mut ops: Vec<Op> = Vec::new();
-    for (i, item) in entities.iter().enumerate() {
+    for item in entities {
         match read_form(item)? {
             Form::RetractEntity(e) => {
                 let e = resolve_entity_place(e, names)?;
@@ -1235,26 +1251,67 @@ fn parse_ops(entities: &[edn::Value], names: &mut Names<'_>) -> Result<Vec<Op>, 
                 }
             }
             Form::Map(map) => {
-                let e = match map.get(&db_id()) {
-                    Some(place) => resolve_entity_place(place, names)?,
-                    None => names.anonymous(i)?,
-                };
-                for (attr, value) in map.iter().filter(|(attr, _)| **attr != db_id()) {
-                    let a = resolve_attribute(attr)?;
-                    for value in exploded_values(a, value) {
-                        let v = encode_attr_value(a, value, names)?;
-                        ops.push(Op::Write(PendingDatom {
-                            e,
-                            a,
-                            v,
-                            added: true,
-                        }));
-                    }
-                }
+                map_ops(map, names, &mut ops)?;
             }
         }
     }
     Ok(ops)
+}
+
+/// The assertions of a map and of the maps nested in it. Returns its entity.
+fn map_ops(
+    map: &BTreeMap<edn::Value, edn::Value>,
+    names: &mut Names<'_>,
+    ops: &mut Vec<Op>,
+) -> Result<i64, BoxErr> {
+    let e = names.of_map(map)?;
+    for (attr, value) in map.iter().filter(|(attr, _)| **attr != db_id()) {
+        let a = resolve_attribute(attr)?;
+        for value in exploded_values(a, value) {
+            let v = match value {
+                edn::Value::Map(nested) => {
+                    check_nested_map(a, nested)?;
+                    TypedValue::Ref(map_ops(nested, names, ops)?)
+                }
+                _ => encode_attr_value(a, value, names)?,
+            };
+            ops.push(Op::Write(PendingDatom {
+                e,
+                a,
+                v,
+                added: true,
+            }));
+        }
+    }
+    Ok(e)
+}
+
+/// A nested map is the entity a ref attribute refers to. As in Datomic, it has to
+/// be a component, or have an identity: else nothing but this ref could find it.
+fn check_nested_map(a: i64, nested: &BTreeMap<edn::Value, edn::Value>) -> Result<(), MentatError> {
+    let info = lookup_attribute_info(a);
+    let is_ref = info.as_ref().is_some_and(|i| i.value_type == "ref");
+    let is_identity = |attr: &edn::Value| match attr {
+        edn::Value::Keyword(kw) => store_cache()
+            .get_attribute_by_ident(&format!("{kw}"))
+            .is_some_and(|i| i.unique_constraint.as_deref() == Some("identity")),
+        _ => false,
+    };
+    let found_otherwise =
+        info.is_some_and(|i| i.component) || nested.keys().any(|k| *k == db_id() || is_identity(k));
+    if is_ref && found_otherwise {
+        return Ok(());
+    }
+    let attr = store_cache().get_ident(a).unwrap_or_else(|| a.to_string());
+    let why = if is_ref {
+        "give it a :db/id or a :db.unique/identity attribute, or make the attribute a \
+         :db/isComponent"
+    } else {
+        "only a :db.type/ref attribute can have one"
+    };
+    Err(MentatError::InvalidTransaction {
+        message: format!("nested map as the value of {attr}: {why}."),
+    })
 }
 
 /// The transaction report, as in Datomic: the database before and after it, the
@@ -1918,6 +1975,11 @@ fn resolve_entity_place(value: &edn::Value, names: &mut Names<'_>) -> Result<i64
             })?;
             Ok(entid)
         }
+        // (lookup-ref :attribute value), as on the embedded engine.
+        edn::Value::List(items) if items.len() == 3 && is_lookup_ref_call(items.front()) => {
+            let pair = items.iter().skip(1).cloned().collect();
+            resolve_entity_place(&edn::Value::Vector(pair), names)
+        }
         edn::Value::Vector(ref vec) if vec.len() == 2 => {
             // Lookup ref: [:attribute value]
             // Example: [:person/email "alice@example.com"]
@@ -1972,6 +2034,10 @@ const TX_PARTITION: i64 = 1_000_000_000_000;
 fn transaction_exists(tx: i64, qs: &str) -> Result<bool, BoxErr> {
     let sql = format!("SELECT EXISTS (SELECT 1 FROM {qs}.transactions WHERE tx = $1)");
     Ok(Spi::get_one_with_args::<bool>(&sql, &[tx.into()])?.unwrap_or(false))
+}
+
+fn is_lookup_ref_call(head: Option<&edn::Value>) -> bool {
+    matches!(head, Some(edn::Value::PlainSymbol(s)) if s.name() == "lookup-ref")
 }
 
 /// Resolve attribute (entid or ident) using cache. Errors if the ident is not found.
