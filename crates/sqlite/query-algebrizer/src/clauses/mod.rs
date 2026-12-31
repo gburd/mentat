@@ -137,6 +137,10 @@ pub struct ConjoiningClauses {
     /// A data source used to generate an alias for a table -- e.g., from "datoms" to "datoms123".
     alias_counter: RcCounter,
 
+    /// The same for computed tables.  Shared with nested CCs, because a `not` body refers to the
+    /// enclosing query's computed tables by alias.
+    computed_counter: RcCounter,
+
     /// A vector of source/alias pairs used to construct a SQL `FROM` list.
     pub from: Vec<SourceAlias>,
 
@@ -279,6 +283,7 @@ impl Default for ConjoiningClauses {
         ConjoiningClauses {
             empty_because: None,
             alias_counter: RcCounter::new(),
+            computed_counter: RcCounter::new(),
             from: vec![],
             computed_tables: vec![],
             wheres: ColumnIntersection::default(),
@@ -379,6 +384,7 @@ impl ConjoiningClauses {
     fn make_receptacle(&self) -> ConjoiningClauses {
         ConjoiningClauses {
             alias_counter: self.alias_counter.clone(),
+            computed_counter: self.computed_counter.clone(),
             empty_because: self.empty_because.clone(),
             input_variables: self.input_variables.clone(),
             value_bindings: self.value_bindings.clone(),
@@ -395,6 +401,7 @@ impl ConjoiningClauses {
     fn use_as_template(&self, vars: &BTreeSet<Variable>) -> ConjoiningClauses {
         ConjoiningClauses {
             alias_counter: self.alias_counter.clone(),
+            computed_counter: self.computed_counter.clone(),
             empty_because: self.empty_because.clone(),
             input_variables: self.input_variables.intersection(vars).cloned().collect(),
             value_bindings: self.value_bindings.with_intersected_keys(vars),
@@ -937,7 +944,9 @@ impl ConjoiningClauses {
 
     pub(crate) fn next_alias_for_table(&mut self, table: DatomsTable) -> TableAlias {
         match table {
-            DatomsTable::Computed(u) => format!("{}{:02}", table.name(), u),
+            DatomsTable::Computed(_) => {
+                format!("{}{:02}", table.name(), self.computed_counter.next())
+            }
             _ => format!("{}{:02}", table.name(), self.alias_counter.next()),
         }
     }

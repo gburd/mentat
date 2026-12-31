@@ -105,6 +105,25 @@ fn negative_integers_can_be_bound() {
     );
 }
 
+/// The computed tables of a `not-join` body and of the enclosing query had the same names.
+#[test]
+fn not_join_over_an_or_join() {
+    let s = setup();
+    let ids = QueryInputs::with_collection(
+        var("?i"),
+        vec![
+            TypedValue::typed_string("one"),
+            TypedValue::typed_string("five"),
+        ],
+    );
+    expect_in(
+        &s,
+        "[:find [?i ...] :in [?i ...] :where (not-join [?i] (or-join [?i] (and [?e :v/id ?i] [?e :v/s _])))]",
+        ids,
+        &["five"],
+    );
+}
+
 /// Infinities can be stored and looked for; NaN can't.
 #[test]
 fn numbers_that_are_not_finite() {
