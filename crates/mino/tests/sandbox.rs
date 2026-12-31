@@ -377,6 +377,17 @@ fn ordinary_patterns_are_not_refused() {
             "nil",
         ),
         (r"zzz(.{1,80})(?=\s|$)", log, "nil"),
+        // A word boundary on text that isn't ASCII, and groups in a long match.
+        (
+            r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})\b",
+            log,
+            "nil",
+        ),
+        (
+            r"(?s)^2026.*?(user=\w+).*(status=\d+).*(-----END CERTIFICATE-----)?$",
+            log,
+            "GROUPS",
+        ),
     ] {
         let mut it = Interpreter::sandboxed();
         it.set_limits(Limits {
@@ -394,9 +405,32 @@ fn ordinary_patterns_are_not_refused() {
         let r = it.eval_to_string("(re-find (re-pattern pattern) text)");
         if found == "CSV" {
             assert!(r.is_ok_and(|r| r.ends_with(r#""a" "b" "c" "d" "e" "f"]"#)));
+        } else if found == "GROUPS" {
+            let groups = r#"" "user=joe12" "status=500" nil]"#;
+            assert!(r.is_ok_and(|r| r.ends_with(groups)));
         } else {
             assert_eq!(r.as_deref(), Ok(found), "{pattern}");
         }
+    }
+}
+
+/// The first match in a long text is the one that a short text has, wherever it
+/// is. This pattern takes half a second for about 122,570 bytes, by estimate, and
+/// a DFA can't run it on text that isn't ASCII. A search in pieces of that size
+/// found "York".
+#[test]
+fn a_long_text_has_the_same_match() {
+    let (mut it, _) = limited();
+    let after = "é, ".repeat(300_000);
+    for before in (122_300..122_700).step_by(3) {
+        let text = format!("é{}New York City. {after}", " ".repeat(before));
+        it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text)));
+        let src = r#"(re-find #"\b(?:New York City|York|x{200})\b" text)"#;
+        assert_eq!(
+            it.eval_to_string(src).as_deref(),
+            Ok("\"New York City\""),
+            "{before}"
+        );
     }
 }
 

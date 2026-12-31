@@ -83,18 +83,11 @@ impl Cost {
         self.whole.compared / 2
     }
 
-    /// The most bytes from the start of a match that decide it, lookahead
-    /// included. `usize::MAX` if there is no bound.
-    pub fn reach(&self) -> usize {
-        self.whole.reach
-    }
-
     /// The most nanoseconds for one pass of a plain pattern over `bytes` bytes.
     /// The `regex` crate has engines that are a thousand times faster than this,
     /// but falls back to one that isn't when the text defeats them.
-    pub fn pass(&self, bytes: usize, groups: bool) -> u64 {
-        let groups = if groups { self.whole.groups } else { 0 };
-        nanoseconds(self.whole.positions, groups, bytes)
+    pub fn pass(&self, bytes: usize) -> u64 {
+        nanoseconds(self.whole.positions, self.whole.groups, bytes)
     }
 
     /// The most nanoseconds for one byte of the text if a DFA of a plain pattern
@@ -171,7 +164,8 @@ struct Piece {
     /// Its characters and assertions, with each repeat written out as the
     /// `regex` crate gets it: 8 for `(?:ab{3}){2}`.
     positions: u64,
-    /// See [`Cost::reach`].
+    /// The most bytes from where it starts that decide its match, lookahead
+    /// included. `usize::MAX` if there is no bound.
     reach: usize,
     groups: u64,
     /// About how many states the `regex` crate has for it. Compiling takes 500
