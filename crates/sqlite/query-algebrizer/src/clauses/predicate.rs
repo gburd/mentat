@@ -378,9 +378,8 @@ mod testing {
         assert_eq!(
             clauses.0[0],
             ColumnConstraint::HasTypes {
-                value: column.0.clone(),
+                value: column.clone(),
                 value_types: ValueTypeSet::of_numeric_types(),
-                check_value: true,
             }
             .into()
         );

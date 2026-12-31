@@ -1215,6 +1215,15 @@ impl ContainsVariables for WhereClause {
     fn accumulate_mentioned_variables(&self, acc: &mut BTreeSet<Variable>) {
         use self::WhereClause::*;
         match self {
+            // The other variables of an `or-join` or `not-join` are local to it.
+            OrJoin(self::OrJoin {
+                unify_vars: UnifyVars::Explicit(ref vars),
+                ..
+            }) => acc.extend(vars.iter().cloned()),
+            NotJoin(self::NotJoin {
+                unify_vars: UnifyVars::Explicit(ref vars),
+                ..
+            }) => acc.extend(vars.iter().cloned()),
             OrJoin(ref o) => o.accumulate_mentioned_variables(acc),
             Pred(ref p) => p.accumulate_mentioned_variables(acc),
             Pattern(ref p) => p.accumulate_mentioned_variables(acc),

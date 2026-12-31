@@ -84,7 +84,6 @@ impl From<QueryValue> for ColumnOrExpression {
         match v {
             QueryValue::Column(c) => ColumnOrExpression::Column(c),
             QueryValue::Entid(e) => ColumnOrExpression::Entid(e),
-            QueryValue::PrimitiveLong(v) => ColumnOrExpression::Long(v),
             QueryValue::TypedValue(v) => ColumnOrExpression::Value(v),
         }
     }
@@ -144,6 +143,8 @@ pub enum Constraint {
     NotExists {
         subquery: TableOrSubquery,
     },
+    /// Both values are longs or both are doubles, given that they compare equal.
+    SameStorageClass(ColumnOrExpression, ColumnOrExpression),
     TypeCheck {
         value: ColumnOrExpression,
         affinity: SQLTypeAffinity,
@@ -342,6 +343,9 @@ impl QueryFragment for Expression {
     }
 }
 
+/// The type of `v` in a DuckDB store.
+const DUCKDB_VALUE: &str = "UNION(i BIGINT, d DOUBLE, s VARCHAR, b BLOB)";
+
 /// An aggregate on DuckDB. Its argument names a projected column that holds a
 /// `v` (a UNION), which DuckDB's aggregates don't accept, so unwrap it to the
 /// member the result type implies (SQLite's aggregates work on its storage
@@ -362,7 +366,6 @@ fn push_duckdb_aggregate(
     let Expression::Unary { sql_op, ref arg } = e;
     // The argument is an inner query's column (`"?x"`), whose type is the
     // store's UNION; a constant is cast to it first.
-    let union = "UNION(i BIGINT, d DOUBLE, s VARCHAR, b BLOB)";
     out.push_sql(sql_op);
     out.push_sql("(");
     let member = match (*sql_op, t) {
@@ -379,12 +382,12 @@ fn push_duckdb_aggregate(
         Some("num") => {
             out.push_sql("mentat_num(CAST(");
             arg.push_sql(out)?;
-            out.push_sql(&format!(" AS {union}))"));
+            out.push_sql(&format!(" AS {DUCKDB_VALUE}))"));
         }
         Some(m) => {
             out.push_sql("union_extract(CAST(");
             arg.push_sql(out)?;
-            out.push_sql(&format!(" AS {union}), '{m}')"));
+            out.push_sql(&format!(" AS {DUCKDB_VALUE}), '{m}')"));
         }
     }
     out.push_sql(")");
@@ -562,6 +565,9 @@ impl QueryFragment for Constraint {
                 ref value,
                 ref affinity,
             } => {
+                if out.dialect() == Dialect::DuckDb {
+                    return push_duckdb_type_check(out, value, *affinity);
+                }
                 out.push_sql("typeof(");
                 value.push_sql(out)?;
                 out.push_sql(") = ");
@@ -574,6 +580,19 @@ impl QueryFragment for Constraint {
                 });
                 Ok(())
             }
+            SameStorageClass(ref left, ref right) => {
+                // DuckDB's UNION values are equal only within one member.
+                if out.dialect() == Dialect::DuckDb {
+                    out.push_sql("true");
+                    return Ok(());
+                }
+                out.push_sql("typeof(");
+                left.push_sql(out)?;
+                out.push_sql(") = typeof(");
+                right.push_sql(out)?;
+                out.push_sql(")");
+                Ok(())
+            }
             StringMatch {
                 op,
                 ref value,
@@ -582,6 +601,25 @@ impl QueryFragment for Constraint {
             } => push_string_match(out, *op, value, *keyword, pattern),
         }
     }
+}
+
+/// The member of the DuckDB store's UNION that holds values of `affinity`.
+fn push_duckdb_type_check(
+    out: &mut dyn QueryBuilder,
+    value: &ColumnOrExpression,
+    affinity: SQLTypeAffinity,
+) -> BuildQueryResult {
+    out.push_sql("union_tag(CAST(");
+    value.push_sql(out)?;
+    out.push_sql(&format!(" AS {DUCKDB_VALUE}))"));
+    out.push_sql(match affinity {
+        SQLTypeAffinity::Null => " IS NULL",
+        SQLTypeAffinity::Integer => " = 'i'",
+        SQLTypeAffinity::Real => " = 'd'",
+        SQLTypeAffinity::Text => " = 's'",
+        SQLTypeAffinity::Blob => " = 'b'",
+    });
+    Ok(())
 }
 
 /// Translate a `like` pattern (`%`, `_`, `\` escapes, as in PostgreSQL) to a SQLite GLOB
@@ -822,7 +860,19 @@ fn source_alias_push_sql(out: &mut dyn QueryBuilder, sa: &SourceAlias) -> BuildQ
         out.push_sql(" AS ");
         return out.push_identifier(alias.as_str());
     }
-    out.push_identifier(table.name())?;
+    if *table == DatomsTable::AllTransactions {
+        // The log holds a fulltext string as the rowid of its text; DuckDB's holds the text.
+        out.push_sql(match out.dialect() {
+            Dialect::DuckDb => "(SELECT *, v AS raw_v FROM transactions)",
+            Dialect::Sqlite => {
+                "(SELECT e, a, CASE WHEN value_type_tag = 10 AND typeof(v) = 'integer' \
+                 THEN (SELECT text FROM fulltext_values WHERE rowid = transactions.v) \
+                 ELSE v END AS v, v AS raw_v, value_type_tag, tx, added FROM transactions)"
+            }
+        });
+    } else {
+        out.push_identifier(table.name())?;
+    }
     out.push_sql(" AS ");
     out.push_identifier(alias.as_str())
 }

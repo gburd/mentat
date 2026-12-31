@@ -8,7 +8,6 @@
 // CONDITIONS OF ANY KIND, either express or implied. See the License for the
 // specific language governing permissions and limitations under the License.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use core_traits::ValueTypeSet;
@@ -461,22 +460,14 @@ impl ConjoiningClauses {
             // or, we know that they're all the same.
             // Because we just made an empty template, and created a new alias from the destination CC,
             // we know that we can blindly merge: collisions aren't possible.
-            if let Some(first) = receptacles.peek() {
-                for (v, cols) in &first.column_bindings {
-                    match self.column_bindings.entry(v.clone()) {
-                        Entry::Vacant(e) => {
-                            e.insert(cols.clone());
-                        }
-                        Entry::Occupied(mut e) => {
-                            e.get_mut().append(&mut cols.clone());
-                        }
-                    }
+            let bindings = match receptacles.peek() {
+                Some(first) => first.column_bindings.clone(),
+                None => {
+                    // No non-empty receptacles? The destination CC is known-empty, because or([]) is false.
+                    self.mark_known_empty(reason.unwrap_or(EmptyBecause::AttributeLookupFailed));
+                    return Ok(());
                 }
-            } else {
-                // No non-empty receptacles? The destination CC is known-empty, because or([]) is false.
-                self.mark_known_empty(reason.unwrap_or(EmptyBecause::AttributeLookupFailed));
-                return Ok(());
-            }
+            };
 
             // Otherwise, we fold together the receptacles.
             //
@@ -500,10 +491,26 @@ impl ConjoiningClauses {
             }
 
             let mut alternates: Vec<ColumnIntersection> = vec_for_iterator(&receptacles);
+            let mut types: BTreeMap<Variable, ValueTypeSet> = BTreeMap::default();
             for r in receptacles {
-                folded.broaden_types(r.known_types);
+                for v in bindings.keys() {
+                    let ty = types.entry(v.clone()).or_insert_with(ValueTypeSet::none);
+                    *ty = ty.union(r.known_type_set(v));
+                }
                 alternates.push(r.wheres);
             }
+
+            for (v, cols) in bindings {
+                // Arms that disagree on the type leave it to each row.
+                if !types[&v].is_unit() {
+                    self.untyped_columns.extend(cols.iter().cloned());
+                    if let Some(tag) = cols.first().and_then(|col| col.type_tag()) {
+                        self.extracted_types.entry(v.clone()).or_insert(tag);
+                    }
+                }
+                self.column_bindings.entry(v).or_default().extend(cols);
+            }
+            folded.known_types = types;
 
             if alternates.len() == 1 {
                 // Simplify.
@@ -592,7 +599,9 @@ impl ConjoiningClauses {
             UnifyVars::Explicit(vs) => vs,
         };
 
-        let template = self.use_as_template(&projected);
+        // An arm is a subquery of its own: it can't read a type tag from the enclosing query.
+        let mut template = self.use_as_template(&projected);
+        template.extracted_types.clear();
 
         let mut acc = Vec::with_capacity(join_clauses.len());
         let mut empty_because: Option<EmptyBecause> = None;
@@ -669,37 +678,25 @@ impl ConjoiningClauses {
         let projection: BTreeSet<Variable> = projected.into_iter().collect();
         let mut type_needed: BTreeSet<Variable> = BTreeSet::default();
 
-        // For any variable which has an imprecise type anywhere in the UNION, add it to the
-        // set that needs type extraction. All UNION arms must project the same columns.
+        // Collect the types of the projected variables from the arms; the arms already have those
+        // the parent knew.  The other variables are local to the arms, even one the enclosing query
+        // happens to have too.
+        let mut types: BTreeMap<Variable, ValueTypeSet> = BTreeMap::default();
         for var in projection.iter() {
-            if acc.iter().any(|cc| cc.known_type(var).is_none()) {
+            let ty = acc.iter().fold(ValueTypeSet::none(), |ty, cc| {
+                ty.union(cc.known_type_set(var))
+            });
+            // For any variable which has an imprecise type in the UNION, add it to the set that
+            // needs type extraction. All UNION arms must project the same columns.
+            if !ty.is_unit() {
                 type_needed.insert(var.clone());
             }
+            types.insert(var.clone(), ty);
         }
 
         // Hang on to these so we can stuff them in our column bindings.
-        let var_associations: Vec<Variable>;
-        let type_associations: Vec<Variable>;
-        {
-            var_associations = projection.iter().cloned().collect();
-            type_associations = type_needed.iter().cloned().collect();
-        }
-
-        // Collect the new type information from the arms. There's some redundant work here --
-        // they already have all of the information from the parent.
-        // Note that we start with the first clause's type information.
-        {
-            let mut clauses = acc.iter();
-            let mut additional_types = clauses
-                .next()
-                .expect("there to be at least one clause")
-                .known_types
-                .clone();
-            for cc in clauses {
-                union_types(&mut additional_types, &cc.known_types);
-            }
-            self.broaden_types(additional_types);
-        }
+        let var_associations: Vec<Variable> = projection.iter().cloned().collect();
+        let type_associations: Vec<Variable> = type_needed.iter().cloned().collect();
 
         let union = ComputedTable::Union {
             projection,
@@ -720,54 +717,19 @@ impl ConjoiningClauses {
             );
         }
         for var in type_associations.into_iter() {
-            self.extracted_types.insert(
-                var.clone(),
-                QualifiedAlias::new(alias.clone(), VariableColumn::VariableTypeTag(var)),
-            );
+            self.untyped_columns.push(QualifiedAlias::new(
+                alias.clone(),
+                VariableColumn::Variable(var.clone()),
+            ));
+            // The tag must be that of the column the variable is read from.
+            self.extracted_types.entry(var.clone()).or_insert_with(|| {
+                QualifiedAlias::new(alias.clone(), VariableColumn::VariableTypeTag(var))
+            });
         }
         self.from.push(SourceAlias(table, alias));
+        self.narrow_types(types);
         Ok(())
     }
-}
-
-/// Helper to fold together a set of type maps.
-fn union_types(
-    into: &mut BTreeMap<Variable, ValueTypeSet>,
-    additional_types: &BTreeMap<Variable, ValueTypeSet>,
-) {
-    // We want the exclusive disjunction -- any variable not mentioned in both sets -- to default
-    // to ValueTypeSet::Any.
-    // This is necessary because we lazily populate known_types, so sometimes the type set will
-    // be missing a `ValueTypeSet::Any` for a variable, and we want to broaden rather than
-    // accidentally taking the other side's word for it!
-    // The alternative would be to exhaustively pre-fill `known_types` with all mentioned variables
-    // in the whole query, which is daunting.
-    let mut any: BTreeMap<Variable, ValueTypeSet>;
-    // Scoped borrow of `into`.
-    {
-        let i: BTreeSet<&Variable> = into.keys().collect();
-        let a: BTreeSet<&Variable> = additional_types.keys().collect();
-        any = i
-            .symmetric_difference(&a)
-            .map(|v| ((*v).clone(), ValueTypeSet::any()))
-            .collect();
-    }
-
-    // Collect the additional types.
-    for (var, new_types) in additional_types {
-        match into.entry(var.clone()) {
-            Entry::Vacant(e) => {
-                e.insert(*new_types);
-            }
-            Entry::Occupied(mut e) => {
-                let new = e.get().union(*new_types);
-                e.insert(new);
-            }
-        }
-    }
-
-    // Blat in those that are disjoint.
-    into.append(&mut any);
 }
 
 #[cfg(test)]

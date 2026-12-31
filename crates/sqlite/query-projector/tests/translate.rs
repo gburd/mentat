@@ -272,8 +272,9 @@ fn test_bound_variable_limit_affects_types() {
 
     // TODO: this query isn't actually correct -- we don't yet algebrize for variables that are
     // specified in `:in` but not provided at algebrizing time. But it shows what we care about
-    // at the moment: we don't project a type column, because we know it's a Long.
-    assert_eq!(sql, "SELECT DISTINCT `datoms00`.e AS `?x`, `datoms00`.v AS `?limit` FROM `datoms` AS `datoms00` LIMIT $ilimit");
+    // at the moment: we don't project a type column, because we know it's a Long. The attribute
+    // isn't known, so its value must be checked to be one.
+    assert_eq!(sql, "SELECT DISTINCT `datoms00`.e AS `?x`, `datoms00`.v AS `?limit` FROM `datoms` AS `datoms00` WHERE ((`datoms00`.value_type_tag = 5 AND (typeof(`datoms00`.v) = 'integer'))) LIMIT $ilimit");
     assert_eq!(args, vec![]);
 }
 
@@ -309,9 +310,9 @@ fn test_unknown_attribute_double_value() {
     let query = r#"[:find ?x :where [?x _ 9.95]]"#;
     let SQLQuery { sql, args } = translate(&schema, query);
 
-    // In general, doubles _could_ be 1.0, which might match a boolean or a ref. Set tag = 5 to
-    // make sure we only match numbers.
-    assert_eq!(sql, "SELECT DISTINCT `datoms00`.e AS `?x` FROM `datoms` AS `datoms00` WHERE `datoms00`.v = 9.95e0 AND (`datoms00`.value_type_tag = 5)");
+    // In general, doubles _could_ be 1.0, which might match a boolean, a ref or a long. The tag
+    // and the storage class make sure we only match doubles.
+    assert_eq!(sql, "SELECT DISTINCT `datoms00`.e AS `?x` FROM `datoms` AS `datoms00` WHERE `datoms00`.v = 9.95e0 AND ((`datoms00`.value_type_tag = 5 AND (typeof(`datoms00`.v) = 'real')))");
     assert_eq!(args, vec![]);
 }
 
@@ -324,32 +325,20 @@ fn test_unknown_attribute_integer_value() {
     let one = r#"[:find ?x :where [?x _ 1]]"#;
     let two = r#"[:find ?x :where [?x _ 2]]"#;
 
-    // Can't match boolean; no need to filter it out. A string's tag is always excluded: a
-    // fulltext value in `datoms` is an integer rowid (#145).
-    let SQLQuery { sql, args } = translate(&schema, negative);
-    assert_eq!(
-        sql,
-        "SELECT DISTINCT `datoms00`.e AS `?x` FROM `datoms` AS `datoms00` WHERE (`datoms00`.v = -1 AND `datoms00`.value_type_tag <> 10)"
-    );
-    assert_eq!(args, vec![]);
-
-    // Excludes booleans.
-    let SQLQuery { sql, args } = translate(&schema, zero);
-    assert_eq!(sql, "SELECT DISTINCT `datoms00`.e AS `?x` FROM `datoms` AS `datoms00` WHERE (`datoms00`.v = 0 AND `datoms00`.value_type_tag <> 10 AND `datoms00`.value_type_tag <> 1)");
-    assert_eq!(args, vec![]);
-
-    // Excludes booleans.
-    let SQLQuery { sql, args } = translate(&schema, one);
-    assert_eq!(sql, "SELECT DISTINCT `datoms00`.e AS `?x` FROM `datoms` AS `datoms00` WHERE (`datoms00`.v = 1 AND `datoms00`.value_type_tag <> 10 AND `datoms00`.value_type_tag <> 1)");
-    assert_eq!(args, vec![]);
-
-    // Can't match boolean; no need to filter it out.
-    let SQLQuery { sql, args } = translate(&schema, two);
-    assert_eq!(
-        sql,
-        "SELECT DISTINCT `datoms00`.e AS `?x` FROM `datoms` AS `datoms00` WHERE (`datoms00`.v = 2 AND `datoms00`.value_type_tag <> 10)"
-    );
-    assert_eq!(args, vec![]);
+    // A long or a ref, as on pg_mentat: not a boolean, an instant or a double, which compare equal
+    // to an integer, nor a fulltext string, whose value in `datoms` is an integer rowid (#145).
+    for (query, value) in [(negative, -1), (zero, 0), (one, 1), (two, 2)] {
+        let SQLQuery { sql, args } = translate(&schema, query);
+        assert_eq!(
+            sql,
+            format!(
+                "SELECT DISTINCT `datoms00`.e AS `?x` FROM `datoms` AS `datoms00` \
+                 WHERE `datoms00`.v = {value} AND (`datoms00`.value_type_tag = 0 OR \
+                 (`datoms00`.value_type_tag = 5 AND (typeof(`datoms00`.v) = 'integer')))"
+            )
+        );
+        assert_eq!(args, vec![]);
+    }
 }
 
 #[test]
@@ -1049,7 +1038,7 @@ fn test_unbound_attribute_with_ground() {
          typeof(`all_datoms00`.v) AS `?v_typeof` \
          FROM `all_datoms` AS `all_datoms00` \
          WHERE NOT EXISTS (SELECT 1 WHERE `all_datoms00`.v = 17 AND \
-         (`all_datoms00`.value_type_tag = 5))"
+         ((`all_datoms00`.value_type_tag = 5 AND (typeof(`all_datoms00`.v) = 'integer'))))"
     );
 }
 
@@ -1365,7 +1354,8 @@ fn test_project_aggregates() {
          `datoms00`.a AS `?a`, \
          `datoms00`.e AS `?e` \
          FROM `datoms` AS `datoms00`, `datoms` AS `datoms01` \
-         WHERE `datoms01`.a = 99 AND `datoms00`.v = `datoms01`.e) \
+         WHERE `datoms01`.a = 99 AND `datoms00`.v = `datoms01`.e \
+         AND (`datoms00`.value_type_tag = 0)) \
          GROUP BY `?a`) \
          WHERE `(max ?x)` IS NOT NULL \
          ORDER BY `?a` ASC"
@@ -1392,7 +1382,8 @@ fn test_project_aggregates() {
          `datoms00`.a AS `?a`, \
          `datoms00`.e AS `?e` \
          FROM `datoms` AS `datoms00`, `datoms` AS `datoms01` \
-         WHERE `datoms01`.a = 99 AND `datoms00`.v = `datoms01`.e) \
+         WHERE `datoms01`.a = 99 AND `datoms00`.v = `datoms01`.e \
+         AND (`datoms00`.value_type_tag = 0)) \
          GROUP BY `?a` \
          ORDER BY `?a` DESC \
          LIMIT 10) \
@@ -1543,15 +1534,17 @@ fn test_tx_data() {
     let SQLQuery { sql, args } = translate(&schema, query);
     assert_eq!(
         sql,
-        "SELECT DISTINCT `transactions00`.e AS `?e`, \
-         `transactions00`.a AS `?a`, \
-         `transactions00`.v AS `?v`, \
-         `transactions00`.value_type_tag AS `?v_value_type_tag`, \
-         typeof(`transactions00`.v) AS `?v_typeof`, \
-         `transactions00`.tx AS `?tx`, \
-         `transactions00`.added AS `?added` \
-         FROM `transactions` AS `transactions00` \
-         WHERE `transactions00`.tx = 1000"
+        "SELECT DISTINCT `all_transactions00`.e AS `?e`, \
+         `all_transactions00`.a AS `?a`, \
+         `all_transactions00`.v AS `?v`, \
+         `all_transactions00`.value_type_tag AS `?v_value_type_tag`, \
+         typeof(`all_transactions00`.v) AS `?v_typeof`, \
+         `all_transactions00`.tx AS `?tx`, \
+         `all_transactions00`.added AS `?added` \
+         FROM (SELECT e, a, CASE WHEN value_type_tag = 10 AND typeof(v) = 'integer' \
+         THEN (SELECT text FROM fulltext_values WHERE rowid = transactions.v) \
+         ELSE v END AS v, v AS raw_v, value_type_tag, tx, added FROM transactions) AS `all_transactions00` \
+         WHERE `all_transactions00`.tx = 1000"
     );
     assert_eq!(args, vec![]);
 
@@ -1561,13 +1554,15 @@ fn test_tx_data() {
     let SQLQuery { sql, args } = translate(&schema, query);
     assert_eq!(
         sql,
-        "SELECT `transactions00`.a AS `?a`, \
-         `transactions00`.v AS `?v`, \
-         `transactions00`.value_type_tag AS `?v_value_type_tag`, \
-         typeof(`transactions00`.v) AS `?v_typeof`, \
-         `transactions00`.added AS `?added` \
-         FROM `transactions` AS `transactions00` \
-         WHERE `transactions00`.tx = 1000 \
+        "SELECT `all_transactions00`.a AS `?a`, \
+         `all_transactions00`.v AS `?v`, \
+         `all_transactions00`.value_type_tag AS `?v_value_type_tag`, \
+         typeof(`all_transactions00`.v) AS `?v_typeof`, \
+         `all_transactions00`.added AS `?added` \
+         FROM (SELECT e, a, CASE WHEN value_type_tag = 10 AND typeof(v) = 'integer' \
+         THEN (SELECT text FROM fulltext_values WHERE rowid = transactions.v) \
+         ELSE v END AS v, v AS raw_v, value_type_tag, tx, added FROM transactions) AS `all_transactions00` \
+         WHERE `all_transactions00`.tx = 1000 \
          LIMIT 1"
     );
     assert_eq!(args, vec![]);
@@ -1579,18 +1574,20 @@ fn test_tx_data() {
     let SQLQuery { sql, args } = translate(&schema, query);
     assert_eq!(
         sql,
-        "SELECT DISTINCT `transactions01`.e AS `?e`, \
-         `transactions01`.a AS `?a`, \
-         `transactions01`.v AS `?v`, \
-         `transactions01`.value_type_tag AS `?v_value_type_tag`, \
-         typeof(`transactions01`.v) AS `?v_typeof`, \
+        "SELECT DISTINCT `all_transactions01`.e AS `?e`, \
+         `all_transactions01`.a AS `?a`, \
+         `all_transactions01`.v AS `?v`, \
+         `all_transactions01`.value_type_tag AS `?v_value_type_tag`, \
+         typeof(`all_transactions01`.v) AS `?v_typeof`, \
          `transactions00`.tx AS `?tx`, \
-         `transactions01`.added AS `?added` \
+         `all_transactions01`.added AS `?added` \
          FROM `transactions` AS `transactions00`, \
-         `transactions` AS `transactions01` \
+         (SELECT e, a, CASE WHEN value_type_tag = 10 AND typeof(v) = 'integer' \
+         THEN (SELECT text FROM fulltext_values WHERE rowid = transactions.v) \
+         ELSE v END AS v, v AS raw_v, value_type_tag, tx, added FROM transactions) AS `all_transactions01` \
          WHERE 1000 <= `transactions00`.tx \
          AND `transactions00`.tx < 2000 \
-         AND `transactions01`.tx = `transactions00`.tx"
+         AND `all_transactions01`.tx = `transactions00`.tx"
     );
     assert_eq!(args, vec![]);
 }

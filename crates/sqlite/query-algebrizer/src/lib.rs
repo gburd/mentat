@@ -31,7 +31,7 @@ mod where_fn_desugar;
 
 use core_traits::{Entid, TypedValue, ValueType};
 
-use mentat_core::{parse_query, CachedAttributes, Schema};
+use mentat_core::{parse_query, CachedAttributes, SQLValueTypeSet, Schema};
 
 use mentat_core::counter::RcCounter;
 
@@ -247,7 +247,7 @@ fn validate_and_simplify_order(
                 }
 
                 // Otherwise, determine if we also need to order by type…
-                if cc.known_type(&var).is_none() {
+                if !cc.known_type_set(&var).has_unique_type_tag() {
                     order_bys.push(OrderBy(
                         direction.clone(),
                         VariableColumn::VariableTypeTag(var.clone()),

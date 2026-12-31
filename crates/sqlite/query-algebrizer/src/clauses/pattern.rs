@@ -24,7 +24,7 @@ use query_algebrizer_traits::errors::{AlgebrizerError, Result};
 
 use crate::types::{
     ColumnConstraint, DatomsColumn, DatomsTable, EmptyBecause, EvolvedNonValuePlace,
-    EvolvedPattern, EvolvedValuePlace, PlaceOrEmpty, SourceAlias,
+    EvolvedPattern, EvolvedValuePlace, PlaceOrEmpty, QualifiedAlias, SourceAlias,
 };
 
 use crate::Known;
@@ -163,13 +163,24 @@ impl ConjoiningClauses {
                     if self.is_known_empty() {
                         return;
                     }
+                } else {
+                    self.untyped_columns
+                        .push(QualifiedAlias::new(col.clone(), DatomsColumn::Value));
                 }
 
                 self.bind_column_to_var(schema, col.clone(), DatomsColumn::Value, v.clone());
             }
             EvolvedValuePlace::Entid(i) => match value_type {
-                Some(ValueType::Ref) | None => {
+                Some(ValueType::Ref) => {
                     self.constrain_column_to_entity(col.clone(), DatomsColumn::Value, i);
+                }
+                None => {
+                    self.constrain_column_to_entity(col.clone(), DatomsColumn::Value, i);
+                    self.wheres
+                        .add_intersection(ColumnConstraint::has_unit_type(
+                            QualifiedAlias::new(col.clone(), DatomsColumn::Value),
+                            ValueType::Ref,
+                        ));
                 }
                 Some(value_type) => {
                     self.mark_known_empty(EmptyBecause::ValueTypeMismatch(
@@ -187,20 +198,10 @@ impl ConjoiningClauses {
                 if let Some(ValueType::Ref) = value_type {
                     self.constrain_column_to_entity(col.clone(), DatomsColumn::Value, i);
                 } else {
-                    // If we have a pattern like:
-                    //
-                    //   `[123 ?a 1]`
-                    //
-                    // then `1` could be an entid (ref), a long, a boolean, or an instant.
-                    //
-                    // We represent these constraints during execution:
-                    //
-                    // - Constraining the value column to the plain numeric value '1'.
-                    // - Constraining its type column to one of a set of types.
-                    //
-                    // TODO: isn't there a bug here? We'll happily take a numeric value
-                    // for a non-numeric attribute!
-                    self.constrain_value_to_numeric(col.clone(), i);
+                    self.constrain_value_to_integer(
+                        QualifiedAlias::new(col.clone(), DatomsColumn::Value),
+                        i,
+                    );
                 }
             }
             EvolvedValuePlace::IdentOrKeyword(ref kw) => {
@@ -232,7 +233,7 @@ impl ConjoiningClauses {
                     );
                     self.wheres
                         .add_intersection(ColumnConstraint::has_unit_type(
-                            col.clone(),
+                            QualifiedAlias::new(col.clone(), DatomsColumn::Value),
                             ValueType::Keyword,
                         ));
                 };
@@ -272,7 +273,7 @@ impl ConjoiningClauses {
                 if value_type.is_none() {
                     self.wheres
                         .add_intersection(ColumnConstraint::has_unit_type(
-                            col.clone(),
+                            QualifiedAlias::new(col.clone(), DatomsColumn::Value),
                             typed_value_type,
                         ));
                 }
@@ -754,7 +755,10 @@ impl ConjoiningClauses {
         use crate::types::TransactionsColumn;
 
         let schema = known.schema;
-        let col = self.next_alias_for_table(DatomsTable::Transactions);
+        let attribute = self.get_attribute(schema, &pattern);
+        let value_type = attribute.map(|a| a.value_type);
+        let table = self.history_table(schema, attribute, &pattern.value);
+        let col = self.next_alias_for_table(table);
 
         self.constrain_to_ref(&pattern.entity);
         self.constrain_to_ref(&pattern.attribute);
@@ -785,8 +789,18 @@ impl ConjoiningClauses {
             }
         }
 
-        // The value type may be constrained by a known attribute.
-        let value_type = self.get_value_type(schema, &pattern);
+        // A value of the wrong type for the attribute matches nothing, as in the current state.
+        let value = QualifiedAlias::new(col.clone(), TransactionsColumn::Value);
+        let is_a = |cc: &mut Self, constant: TypedValue| match value_type {
+            Some(expected) if expected != constant.value_type() => {
+                cc.mark_known_empty(EmptyBecause::ValueTypeMismatch(expected, constant));
+            }
+            Some(_) => {}
+            None => cc.wheres.add_intersection(ColumnConstraint::has_unit_type(
+                value.clone(),
+                constant.value_type(),
+            )),
+        };
         match pattern.value {
             EvolvedValuePlace::Placeholder => {}
             EvolvedValuePlace::Variable(ref v) => {
@@ -795,17 +809,21 @@ impl ConjoiningClauses {
                     if self.is_known_empty() {
                         return Ok(());
                     }
+                } else {
+                    self.untyped_columns.push(value.clone());
                 }
                 self.bind_column_to_var(schema, col.clone(), TransactionsColumn::Value, v.clone());
             }
             EvolvedValuePlace::Entid(i) => {
+                is_a(self, TypedValue::Ref(i));
                 self.constrain_column_to_entity(col.clone(), TransactionsColumn::Value, i);
             }
             EvolvedValuePlace::EntidOrInteger(i) => {
-                // On the history source we don't attribute-direct the value type,
-                // so treat a bare integer as a numeric value (matching a ref or
-                // long). This mirrors the current-state fallback.
-                self.constrain_value_to_numeric(col.clone(), i);
+                if let Some(ValueType::Ref) = value_type {
+                    self.constrain_column_to_entity(col.clone(), TransactionsColumn::Value, i);
+                } else {
+                    self.constrain_value_to_integer(value.clone(), i);
+                }
             }
             EvolvedValuePlace::IdentOrKeyword(ref kw) => {
                 if let Some(ValueType::Ref) = value_type {
@@ -820,19 +838,21 @@ impl ConjoiningClauses {
                         return Ok(());
                     }
                 } else {
+                    let constant = TypedValue::Keyword(kw.clone());
+                    is_a(self, constant.clone());
                     self.constrain_column_to_constant(
                         col.clone(),
                         TransactionsColumn::Value,
-                        TypedValue::Keyword(kw.clone()),
+                        constant,
                     );
                 }
             }
             EvolvedValuePlace::Value(ref c) => {
-                let typed_value = c.clone();
+                is_a(self, c.clone());
                 self.constrain_column_to_constant(
                     col.clone(),
                     TransactionsColumn::Value,
-                    typed_value,
+                    c.clone(),
                 );
             }
         }
@@ -866,13 +886,13 @@ impl ConjoiningClauses {
 
         // Apply any whole-query temporal bound to this transactions alias.
         if let Some(temporal) = self.temporal {
-            self.apply_temporal_bound(temporal, &col, &pattern);
+            self.apply_temporal_bound(temporal, table, &col, &pattern);
             if self.is_known_empty() {
                 return Ok(());
             }
         }
 
-        self.from.push(SourceAlias(DatomsTable::Transactions, col));
+        self.from.push(SourceAlias(table, col));
         Ok(())
     }
 
@@ -890,12 +910,11 @@ impl ConjoiningClauses {
     fn apply_temporal_bound(
         &mut self,
         temporal: crate::clauses::TemporalBound,
+        table: DatomsTable,
         col: &crate::types::TableAlias,
         pattern: &EvolvedPattern,
     ) {
-        use crate::types::{
-            Column, ComputedTable, Inequality, QualifiedAlias, QueryValue, TransactionsColumn,
-        };
+        use crate::types::{Column, ComputedTable, Inequality, QueryValue, TransactionsColumn};
         use core_traits::TypedValue;
 
         let tx_col = |alias: &crate::types::TableAlias| {
@@ -946,16 +965,23 @@ impl ConjoiningClauses {
             QueryValue::Column(QualifiedAlias(col.clone(), Column::Transactions(c)))
         };
 
-        // Correlate e, a, v with the outer row.
+        // Correlate e, a, v with the outer row, by the value as stored.
         for c in [
             TransactionsColumn::Entity,
             TransactionsColumn::Attribute,
-            TransactionsColumn::Value,
             TransactionsColumn::ValueTypeTag,
         ] {
             sub.wheres
                 .add_intersection(ColumnConstraint::Equals(inner(c.clone()), outer(c)));
         }
+        let stored = match table {
+            DatomsTable::AllTransactions => TransactionsColumn::RawValue,
+            _ => TransactionsColumn::Value,
+        };
+        sub.wheres.add_intersection(ColumnConstraint::Equals(
+            inner(TransactionsColumn::Value),
+            outer(stored),
+        ));
         // The later row is a retraction (added = 0).
         sub.wheres.add_intersection(ColumnConstraint::Equals(
             inner(TransactionsColumn::Added),
@@ -1160,7 +1186,10 @@ mod testing {
             cc.wheres,
             vec![
                 ColumnConstraint::Equals(d0_v, QueryValue::TypedValue(TypedValue::Boolean(true))),
-                ColumnConstraint::has_unit_type("datoms00".to_string(), ValueType::Boolean),
+                ColumnConstraint::has_unit_type(
+                    QualifiedAlias::new("datoms00".to_string(), DatomsColumn::Value),
+                    ValueType::Boolean
+                ),
             ]
             .into()
         );
@@ -1354,7 +1383,10 @@ mod testing {
                     d0_v,
                     QueryValue::TypedValue(TypedValue::typed_string("hello"))
                 ),
-                ColumnConstraint::has_unit_type("all_datoms00".to_string(), ValueType::String),
+                ColumnConstraint::has_unit_type(
+                    QualifiedAlias::new("all_datoms00".to_string(), DatomsColumn::Value),
+                    ValueType::String
+                ),
             ]
             .into()
         );

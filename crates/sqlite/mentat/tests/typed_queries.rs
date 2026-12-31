@@ -88,6 +88,114 @@ fn var(name: &str) -> Variable {
     Variable::from_valid_name(name)
 }
 
+/// Equal in SQL is not equal: a join, an input or a constant matches only values of its type.
+#[test]
+fn values_of_different_types_are_different() {
+    let s = setup();
+    let attrs = |v: &str| {
+        format!(
+            "[:find [?i ...] :where [?e :v/id \"one\"] [?e {v} ?v] [?e ?a ?v] [?a :db/ident ?i]]"
+        )
+    };
+    expect(&s, &attrs(":v/l"), &[":v/l", ":v/l2"]);
+    for a in [":v/d", ":v/b", ":v/r", ":v/i"] {
+        expect(&s, &attrs(a), &[a]);
+    }
+    // Neither side's attribute is known.
+    expect(
+        &s,
+        "[:find ?i ?j :where [?e :v/id \"one\"] [?e ?a ?v] [?e ?b ?v] [?a :db/ident ?i]
+          [?b :db/ident ?j] (not [?b :db/ident ?i])]",
+        &[":v/l :v/l2", ":v/l2 :v/l"],
+    );
+    let with = |v: TypedValue, coll: bool| match coll {
+        false => QueryInputs::with_value_sequence(vec![(var("?v"), v)]),
+        true => QueryInputs::with_collection(var("?v"), vec![v]),
+    };
+    for (v, want) in [
+        (TypedValue::Long(1), &[":v/l", ":v/l2"][..]),
+        (TypedValue::Double(1.0.into()), &[":v/d"]),
+        (TypedValue::Boolean(true), &[":v/b"]),
+        (TypedValue::Ref(1), &[":v/r"]),
+        (TypedValue::typed_string("1"), &[":v/s"]),
+    ] {
+        for (coll, binding) in [(false, "?v"), (true, "[?v ...]")] {
+            let q = format!(
+                "[:find [?i ...] :in {binding} :where [?e :v/id \"one\"] [?e ?a ?v] [?a :db/ident ?i]]"
+            );
+            expect_in(&s, &q, with(v.clone(), coll), want);
+        }
+    }
+    let constant = |v: &str| {
+        format!("[:find [?i ...] :where [?e :v/id \"one\"] [?e ?a {v}] [?a :db/ident ?i]]")
+    };
+    // An integer is a long or an entity.
+    expect(&s, &constant("1"), &[":v/l", ":v/l2", ":v/r"]);
+    expect(&s, &constant("1.0"), &[":v/d"]);
+    expect(&s, &constant("true"), &[":v/b"]);
+}
+
+/// The same on the log: under as-of and in a history pattern.
+#[test]
+fn values_of_different_types_are_different_in_the_past() {
+    let s = setup();
+    let t = s.last_tx_id();
+    let as_of = |q: &str| rows(s.q_once_as_of(q, None, t).expect(q).results);
+    let join =
+        "[:find [?i ...] :where [?e :v/id \"one\"] [?e :v/l ?v] [?e ?a ?v] [?a :db/ident ?i]]";
+    assert_eq!(as_of(join), [":v/l", ":v/l2"]);
+    let double = "[:find [?i ...] :where [?e ?a 1.0] [?a :db/ident ?i]]";
+    assert_eq!(as_of(double), [":v/d"]);
+    expect(
+        &s,
+        "[:find [?i ...] :where [?e :v/id \"one\"] [?e :v/b ?v] [?e ?a ?v _ ?op] [?a :db/ident ?i]]",
+        &[":v/b"],
+    );
+}
+
+/// #370, #372: a fulltext value in the log is the rowid of its text.
+#[test]
+fn fulltext_values_in_the_past() {
+    let mut s = setup();
+    let t0 = s.last_tx_id();
+    let r = s
+        .transact(r#"[{:db/id "x" :v/id "x" :v/ft "hello world"}]"#)
+        .unwrap();
+    let (x, t1) = (r.tempids["x"], r.tx_id);
+    let t2 = s
+        .transact(&format!(r#"[[:db/add {x} :v/ft "goodbye"]]"#))
+        .unwrap()
+        .tx_id;
+    let value = "[:find [?v ...] :where [_ :v/ft ?v]]";
+    let by_value = r#"[:find [?i ...] :where [?e :v/ft "hello world"] [?e :v/id ?i]]"#;
+    let any = format!("[:find [?v ...] :where [{x} ?a ?v]]");
+    let past = |q: &str, t| rows(s.q_once_as_of(q, None, t).expect(q).results);
+    assert_eq!(past(value, t1), ["hello world"]);
+    assert_eq!(past(value, t2), ["goodbye"]);
+    assert_eq!(past(by_value, t1), ["x"]);
+    assert!(past(by_value, t2).is_empty());
+    assert_eq!(past(&any, t1), ["hello world", "x"]);
+    let since = |q: &str, t| rows(s.q_once_since(q, None, t).expect(q).results);
+    assert_eq!(since(value, t0), ["goodbye"]);
+    assert_eq!(since(value, t1), ["goodbye"]);
+    let input = QueryInputs::with_value_sequence(vec![(
+        var("?v"),
+        TypedValue::typed_string("hello world"),
+    )]);
+    let q = "[:find [?i ...] :in ?v :where [?e :v/ft ?v] [?e :v/id ?i]]";
+    assert_eq!(rows(s.q_once_as_of(q, input, t1).unwrap().results), ["x"]);
+    expect(
+        &s,
+        &format!("[:find ?v ?op :where [{x} :v/ft ?v _ ?op]]"),
+        &["goodbye true", "hello world false", "hello world true"],
+    );
+    expect(
+        &s,
+        &format!("[:find [?v ...] :where [(tx-data $ {t1}) [[?e _ ?v]]] [?e :v/id _]]"),
+        &["hello world", "x"],
+    );
+}
+
 /// -1 is no entity id, but it is a long.
 #[test]
 fn negative_integers_can_be_bound() {
@@ -102,6 +210,36 @@ fn negative_integers_can_be_bound() {
         &s,
         "[:find ?i ?l :where [?e :v/id ?i] [(get-else $ ?e :v/l2 -1) ?l]]",
         &["five -1", "one 1"],
+    );
+}
+
+/// The type of a variable of a nested `or-join`, and its other variables, stay inside.
+#[test]
+fn or_join_and_not_join_variables_are_local() {
+    let s = setup();
+    // Panicked: the inner ?b has no type in the outer one.
+    expect(
+        &s,
+        "[:find [?i ...] :where [?e :v/id ?i]
+          (or-join [?e] (and [?e :v/id _] (or-join [?b] [?e :v/r ?b] [?b :v/l _])))]",
+        &["five", "one"],
+    );
+    // ?v is another variable inside.
+    expect(
+        &s,
+        "[:find ?i ?v :where [?e :v/id ?i] [?e :v/l ?v] (or-join [?e] [?e :v/s ?v] [?e :v/r ?v])]",
+        &["five 5", "one 1"],
+    );
+    expect(
+        &s,
+        "[:find [?i ...] :where [?e :v/id ?i]
+          (not (or-join [?e] (and [?e :v/r ?b] [?b :v/id _])))]",
+        &["one"],
+    );
+    expect(
+        &s,
+        "[:find [?i ...] :where [?e :v/id ?i] (not (not-join [?e] [?e :v/s ?s]))]",
+        &["one"],
     );
 }
 
@@ -122,6 +260,19 @@ fn not_join_over_an_or_join() {
         ids,
         &["five"],
     );
+}
+
+/// #401: `or` arms that bind one variable to values of different types.
+#[test]
+fn or_over_attributes_of_different_types() {
+    let s = setup();
+    expect(
+        &s,
+        "[:find [?v ...] :where [?e :v/id \"one\"] (or [?e :v/l ?v] [?e :v/b ?v] [?e :v/k ?v])]",
+        &["1", ":k/x", "true"],
+    );
+    let ordered = "[:find ?v :where [?e :v/id _] (or [?e :v/l ?v] [?e :v/d ?v]) :order ?v]";
+    expect(&s, ordered, &["1", "1.0", "5"]);
 }
 
 /// A constant in :find is still something to group by.

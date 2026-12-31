@@ -17,8 +17,8 @@ use crate::clauses::ConjoiningClauses;
 use query_algebrizer_traits::errors::{AlgebrizerError, BindingError, Result};
 
 use crate::types::{
-    Column, ColumnConstraint, DatomsTable, Inequality, QualifiedAlias, QueryValue, SourceAlias,
-    TransactionsColumn,
+    Column, ColumnConstraint, DatomsTable, EvolvedValuePlace, Inequality, QualifiedAlias,
+    QueryValue, SourceAlias, TransactionsColumn,
 };
 
 use crate::Known;
@@ -227,10 +227,14 @@ impl ConjoiningClauses {
         let tx =
             self.resolve_tx_argument(known.schema, &where_fn.operator, 1, args.next().unwrap())?;
 
-        let transactions = self.next_alias_for_table(DatomsTable::Transactions);
+        let value = match b_v {
+            VariableOrPlaceholder::Variable(ref var) => EvolvedValuePlace::Variable(var.clone()),
+            VariableOrPlaceholder::Placeholder => EvolvedValuePlace::Placeholder,
+        };
+        let table = self.history_table(known.schema, None, &value);
+        let transactions = self.next_alias_for_table(table);
 
-        self.from
-            .push(SourceAlias(DatomsTable::Transactions, transactions.clone()));
+        self.from.push(SourceAlias(table, transactions.clone()));
 
         let tx_constraint = ColumnConstraint::Equals(
             QualifiedAlias(
@@ -272,6 +276,10 @@ impl ConjoiningClauses {
         }
 
         if let VariableOrPlaceholder::Variable(ref var) = b_v {
+            self.untyped_columns.push(QualifiedAlias::new(
+                transactions.clone(),
+                TransactionsColumn::Value,
+            ));
             self.bind_column_to_var(
                 known.schema,
                 transactions.clone(),
