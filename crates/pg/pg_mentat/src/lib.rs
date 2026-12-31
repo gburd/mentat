@@ -1580,20 +1580,30 @@ mod tests {
         assert!(is("SELECT '{:a 1 :b 2}'::mentat.edn = '{:b 2, :a 1}'"));
         assert!(is("SELECT '1'::mentat.edn <> '1.0'"));
         assert!(!is("SELECT '\"a\"'::mentat.edn = '\"b\"'"));
+        // Both operators can hash. The planner may swap the sides of a join, and
+        // each one's commutator is the other.
         Spi::run(
-            "CREATE TEMP TABLE j AS SELECT g::text::mentat.edn AS d FROM generate_series(1, 50) g",
+            "CREATE TEMP TABLE few AS SELECT g::text::mentat.edn AS d FROM generate_series(1, 50) g;
+             CREATE TEMP TABLE lots AS SELECT g::text::mentat.edn AS d FROM generate_series(1, 5000) g;
+             ANALYZE few; ANALYZE lots;
+             SET LOCAL enable_nestloop = off; SET LOCAL enable_mergejoin = off",
         )
         .unwrap();
-        Spi::run("SET LOCAL enable_nestloop = off").unwrap();
-        assert!(is("SELECT count(*) = 50 FROM j a JOIN j b ON a.d = b.d"));
-        // mentat.= is declared hashable, so this one is a hash join.
-        assert!(is(
-            "SELECT count(*) = 50 FROM j a JOIN j b ON a.d OPERATOR(mentat.=) b.d"
-        ));
-        assert!(is(
-            "SELECT count(DISTINCT h) = 1 FROM unnest(ARRAY[mentat.edn_hash('0.0'), \
-                    mentat.edn_hash('-0.0')]) h"
-        ));
+        for op in ["OPERATOR(mentat.=)", "OPERATOR(public.=)"] {
+            for join in ["few a JOIN lots b", "lots a JOIN few b"] {
+                let join = format!("FROM {join} ON a.d {op} b.d");
+                assert!(is(&format!("SELECT count(*) = 50 {join}")), "{join}");
+                let plan = Spi::get_one::<pgrx::Json>(&format!(
+                    "EXPLAIN (FORMAT JSON) SELECT count(*) {join}"
+                ));
+                let plan = plan.unwrap().unwrap().0.to_string();
+                assert!(plan.contains("Hash Join"), "{join}: {plan}");
+            }
+            assert!(is(&format!(
+                "SELECT count(*) = 50 FROM lots WHERE d {op} ANY (SELECT d FROM few)"
+            )));
+        }
+        assert!(is("SELECT count(*) = 50 FROM (SELECT DISTINCT d FROM (TABLE few UNION ALL TABLE few) t) u"));
     }
 
     #[pg_test]

@@ -24,7 +24,8 @@ CREATE OPERATOR @extschema@.= (
     COMMUTATOR = OPERATOR(mentat.=),
     NEGATOR = OPERATOR(mentat.<>),
     RESTRICT = pg_catalog.eqsel,
-    JOIN = pg_catalog.eqjoinsel
+    JOIN = pg_catalog.eqjoinsel,
+    HASHES
 );
 
 CREATE OPERATOR @extschema@.<> (
@@ -37,8 +38,13 @@ CREATE OPERATOR @extschema@.<> (
     JOIN = pg_catalog.neqjoinsel
 );
 
--- mentat.= is declared usable for hash joins, which needs this class. GROUP BY
--- and DISTINCT use it too.
+-- For hash joins, GROUP BY, and DISTINCT. Each `=` is the other's commutator,
+-- and the planner may use either in a join, so both need a class; a class has
+-- room for one `=`.
 CREATE OPERATOR CLASS mentat.edn_hash_ops DEFAULT FOR TYPE mentat.edn USING hash AS
     OPERATOR 1 mentat.= (mentat.edn, mentat.edn),
+    FUNCTION 1 mentat.edn_hash(mentat.edn);
+
+CREATE OPERATOR CLASS @extschema@.edn_hash_ops FOR TYPE mentat.edn USING hash AS
+    OPERATOR 1 @extschema@.= (mentat.edn, mentat.edn),
     FUNCTION 1 mentat.edn_hash(mentat.edn);

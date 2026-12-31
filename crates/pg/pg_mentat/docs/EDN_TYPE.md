@@ -24,7 +24,7 @@ The `edn` type is a first-class PostgreSQL type implemented via pgrx. It support
 
 - Text I/O: Parse EDN text on input, print EDN text on output
 - Binary I/O: Efficient binary serialization for COPY and replication
-- Equality comparison: `=` and `<>` operators, with hashing for joins and `GROUP BY`
+- Equality comparison: `=` and `<>` operators, with hashing for joins, `GROUP BY`, and `SELECT DISTINCT`
 - Collection access: `edn_get`, `edn_nth`, `edn_count`
 - Type checking: `edn_is_nil`, `edn_is_map`, etc.
 - Collection operations: `edn_contains`, `edn_keys`, `edn_values`
