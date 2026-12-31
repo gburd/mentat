@@ -83,3 +83,11 @@ fn the_1_22_0_edge_has_the_fresh_pg_gaps_helpers() {
     let defs = |s: &'static str| &s[s.find("-- mentat.has_pg_gaps()").unwrap()..];
     assert_eq!(defs(edge), defs(fresh));
 }
+
+/// The 1.22.0 -> 1.23.0 upgrade defines the mentat.edn operators as a fresh
+/// install does.
+#[test]
+fn the_1_23_0_edge_has_the_fresh_edn_operators() {
+    let edge = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
+    assert!(edge.contains(include_str!("../sql/34_edn_operators.sql")));
+}

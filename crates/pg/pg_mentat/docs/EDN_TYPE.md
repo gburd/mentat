@@ -24,7 +24,7 @@ The `edn` type is a first-class PostgreSQL type implemented via pgrx. It support
 
 - Text I/O: Parse EDN text on input, print EDN text on output
 - Binary I/O: Efficient binary serialization for COPY and replication
-- Equality comparison: `=` and `<>` operators (auto-derived via `PostgresEq`)
+- Equality comparison: `=` and `<>` operators, with hashing for joins and `GROUP BY`
 - Collection access: `edn_get`, `edn_nth`, `edn_count`
 - Type checking: `edn_is_nil`, `edn_is_map`, etc.
 - Collection operations: `edn_contains`, `edn_keys`, `edn_values`
@@ -104,7 +104,7 @@ SELECT '{:name "Alice"}'::edn;  -- calls edn_in
 
 ## Operators
 
-The `edn` type supports equality operators derived from `PostgresEq`:
+The `edn` type has two operators:
 
 | Operator | Description | Example |
 |----------|-------------|---------|
@@ -116,7 +116,9 @@ SELECT '[:a :b :c]'::edn = '[:a :b :c]'::edn;  -- true
 SELECT '{:x 1}'::edn <> '{:x 2}'::edn;          -- true
 ```
 
-Equality is structural: two edn values are equal if they represent the same EDN data.
+Equality is structural: two edn values are equal if they represent the same EDN data. `5` and `5.0` are different values.
+
+There is no ordering, so `ORDER BY` and `count(DISTINCT ...)` need a cast to `text`. `SELECT DISTINCT` and `GROUP BY` work.
 
 ---
 

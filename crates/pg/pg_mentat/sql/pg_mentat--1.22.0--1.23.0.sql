@@ -4,3 +4,41 @@
 -- line `-- === <name> ===`. Script-time rules: pg_catalog-qualify every call,
 -- pin search_path per DO block with pg_catalog.set_config and restore it, and
 -- never SET LOCAL search_path (scripts/pg/check-script-search-path.py).
+
+-- === front ===
+
+CREATE FUNCTION mentat."edn_hash"("value" mentat.edn) RETURNS INT
+IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c
+AS 'MODULE_PATHNAME', 'edn_hash_wrapper';
+
+-- `=` and `<>` for mentat.edn, so that `WHERE doc = '{:a 1}'` works.
+--
+-- pgrx creates mentat.= and mentat.<>, which name their commutators and
+-- negators without a schema. PostgreSQL then made undefined "shell" operators
+-- in the extension's schema, linked to those two, and that is where an
+-- unqualified `=` looks. This defines them, with the links they already have.
+CREATE OPERATOR @extschema@.= (
+    LEFTARG = mentat.edn,
+    RIGHTARG = mentat.edn,
+    FUNCTION = mentat.edn_eq,
+    COMMUTATOR = OPERATOR(mentat.=),
+    NEGATOR = OPERATOR(mentat.<>),
+    RESTRICT = pg_catalog.eqsel,
+    JOIN = pg_catalog.eqjoinsel
+);
+
+CREATE OPERATOR @extschema@.<> (
+    LEFTARG = mentat.edn,
+    RIGHTARG = mentat.edn,
+    FUNCTION = mentat.edn_ne,
+    COMMUTATOR = OPERATOR(mentat.<>),
+    NEGATOR = OPERATOR(mentat.=),
+    RESTRICT = pg_catalog.neqsel,
+    JOIN = pg_catalog.neqjoinsel
+);
+
+-- mentat.= is declared usable for hash joins, which needs this class. GROUP BY
+-- and DISTINCT use it too.
+CREATE OPERATOR CLASS mentat.edn_hash_ops DEFAULT FOR TYPE mentat.edn USING hash AS
+    OPERATOR 1 mentat.= (mentat.edn, mentat.edn),
+    FUNCTION 1 mentat.edn_hash(mentat.edn);

@@ -936,11 +936,15 @@ pub use types::edn::Edn;
 #[pg_schema]
 mod mentat {
     use pgrx::prelude::*;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Serialize};
 
     /// Edn is a PostgreSQL custom type that wraps Mentat's EDN Value.
     /// Uses CBOR for binary storage and custom EDN text I/O functions.
     /// Exposed to PostgreSQL as the "edn" type in the mentat schema.
+    ///
+    /// The stored form is a CBOR map with one key, `edn`, and the value's text.
+    /// Up to 1.22.0 the key was `inner`, and the text had no escapes; those
+    /// rows stay as they are and are read by `types::edn_old`.
     ///
     /// `#[inoutfuncs]` selects the manual `InOutFuncs` impl (below) for text
     /// I/O so `'<edn>'::mentat.edn` parses raw EDN and `::text` renders raw
@@ -949,10 +953,52 @@ mod mentat {
     #[derive(
         Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, PostgresType, PostgresEq,
     )]
+    #[serde(from = "Stored", into = "Stored")]
     #[inoutfuncs]
     pub struct Edn {
-        #[serde(serialize_with = "serialize_edn", deserialize_with = "deserialize_edn")]
         pub(crate) inner: edn::Value,
+    }
+
+    /// The hash that goes with `mentat.=`, for hash joins, GROUP BY, and
+    /// DISTINCT. (pgrx's PostgresHash would declare the operator class for
+    /// whichever `=` is first in the search_path.)
+    #[pg_extern(immutable, strict, parallel_safe)]
+    fn edn_hash(value: Edn) -> i32 {
+        ::pgrx::misc::pgrx_seahash(&value) as i32
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Stored {
+        Edn(String),
+        Inner(String),
+    }
+
+    impl From<Edn> for Stored {
+        fn from(v: Edn) -> Stored {
+            Stored::Edn(v.inner.to_string())
+        }
+    }
+
+    impl From<Stored> for Edn {
+        /// Never fails: one unreadable row would make its table unreadable and
+        /// undumpable. Such a row reads as a string holding the stored text.
+        fn from(stored: Stored) -> Edn {
+            let (value, text) = match stored {
+                Stored::Edn(text) => {
+                    let v = edn::parse::value(&text).ok().map(|v| v.without_spans());
+                    (v, text)
+                }
+                Stored::Inner(text) => (crate::types::edn_old::read(&text), text),
+            };
+            Edn::new(value.unwrap_or_else(|| {
+                ::pgrx::warning!(
+                    "a stored mentat.edn value can't be read as EDN; it is shown as a string \
+                     that holds its text"
+                );
+                edn::Value::Text(text)
+            }))
+        }
     }
 
     impl ::pgrx::inoutfuncs::InOutFuncs for Edn {
@@ -973,25 +1019,6 @@ mod mentat {
         fn output(&self, buffer: &mut ::pgrx::StringInfo) {
             buffer.push_str(&format!("{}", self.inner));
         }
-    }
-
-    fn serialize_edn<S>(value: &edn::Value, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let edn_text = format!("{}", value);
-        serializer.serialize_str(&edn_text)
-    }
-
-    fn deserialize_edn<'de, D>(deserializer: D) -> Result<edn::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        use crate::types::edn as edn_type;
-        let edn_text = String::deserialize(deserializer)?;
-        // Single, shared parse+validate path (size, nesting depth, collection size).
-        let edn = edn_type::parse_and_validate(&edn_text).map_err(serde::de::Error::custom)?;
-        Ok(edn.into_inner())
     }
 
     /// Initialize the pg_mentat extension
@@ -1042,6 +1069,19 @@ mod mentat {
     #[expect(unused_imports)]
     pub use crate::functions::virtual_tables::*;
 }
+
+// `=` and `<>` on mentat.edn, next to the mentat.= and mentat.<> that pgrx
+// makes: without a qualified name PostgreSQL looks in the extension's schema.
+extension_sql_file!(
+    "../sql/34_edn_operators.sql",
+    name = "edn_operators",
+    requires = [
+        mentat::Edn,
+        mentat::edn_eq,
+        mentat::edn_ne,
+        mentat::edn_hash
+    ],
+);
 
 // Monitoring views (index_health, table_health).
 // Must run after schema and tables are created.
@@ -1474,6 +1514,86 @@ mod tests {
             .expect("Failed to execute query")
             .expect("Query returned NULL");
         assert!(result.contains("1"));
+    }
+
+    /// Stored in a table and read back, a value is the same value.
+    #[pg_test]
+    fn test_edn_column_keeps_values() {
+        setup_test_db();
+        Spi::run("CREATE TEMP TABLE docs (d mentat.edn)").unwrap();
+        for text in [
+            r#"{:quote "say \"hi\""}"#,
+            r#"{:path "C:\\dir\\new"}"#,
+            "[5.0 -0.0 1e300 #f NaN #f -Infinity]",
+            r##"[#bytes "" #bytes 00ff #inst "1969-12-31T23:59:59.999999Z" :a/b nil? 5N]"##,
+            "\"line\nbreak ; } \\\" \"",
+        ] {
+            Spi::run("DELETE FROM docs").unwrap();
+            Spi::run_with_args("INSERT INTO docs VALUES ($1::mentat.edn)", &[text.into()]).unwrap();
+            let read = |sql: &str| Spi::get_one::<String>(sql).unwrap().unwrap();
+            let parse = |s: &str| edn::parse::value(s).unwrap().without_spans();
+            let printed = read("SELECT d::text FROM docs");
+            assert_eq!(
+                format!("{:?}", parse(&printed)),
+                format!("{:?}", parse(text))
+            );
+            // What pg_dump does: the text goes in again, and comes out the same.
+            Spi::run("INSERT INTO docs SELECT d::text::mentat.edn FROM docs").unwrap();
+            assert_eq!(read("SELECT max(d::text) FROM docs"), printed);
+        }
+    }
+
+    /// Rows that versions up to 1.22.0 stored: a CBOR map with the key `inner`
+    /// and the text without escapes. pgrx reads any bytea that is a valid
+    /// value of the type, so the test makes one from the bytes themselves.
+    #[pg_test]
+    fn test_edn_column_reads_old_rows() {
+        setup_test_db();
+        Spi::run("CREATE CAST (bytea AS mentat.edn) WITHOUT FUNCTION").unwrap();
+        let old = |stored: &str| {
+            let mut cbor = vec![0xa1, 0x65];
+            cbor.extend_from_slice(b"inner");
+            cbor.push(0x79);
+            cbor.extend_from_slice(&(stored.len() as u16).to_be_bytes());
+            cbor.extend_from_slice(stored.as_bytes());
+            Spi::get_one_with_args::<String>("SELECT ($1::bytea::mentat.edn)::text", &[cbor.into()])
+                .unwrap()
+                .unwrap()
+        };
+        for (stored, value) in [
+            (r#"{ :quote "say "hi"" }"#, r#"{ :quote "say \"hi\"" }"#),
+            (r#"{ :path "C:\dir" }"#, r#"{ :path "C:\\dir" }"#),
+            (r#"[ "a" "b" 5 :k ]"#, r#"[ "a" "b" 5 :k ]"#),
+            // Not readable in any way: a string, and the scan goes on.
+            (r#"[ "a ] "#, r#""[ \"a ] ""#),
+        ] {
+            assert_eq!(old(stored), value);
+        }
+        assert_eq!(old(&format!("[ 1{} ]", "0".repeat(300))), "[ 1e300 ]");
+    }
+
+    /// `=` and `<>` without a schema, whatever the search_path has in it.
+    #[pg_test]
+    fn test_edn_equality_operator() {
+        setup_test_db();
+        let is = |sql: &str| Spi::get_one::<bool>(sql).unwrap().unwrap();
+        assert!(is("SELECT '{:a 1 :b 2}'::mentat.edn = '{:b 2, :a 1}'"));
+        assert!(is("SELECT '1'::mentat.edn <> '1.0'"));
+        assert!(!is("SELECT '\"a\"'::mentat.edn = '\"b\"'"));
+        Spi::run(
+            "CREATE TEMP TABLE j AS SELECT g::text::mentat.edn AS d FROM generate_series(1, 50) g",
+        )
+        .unwrap();
+        Spi::run("SET LOCAL enable_nestloop = off").unwrap();
+        assert!(is("SELECT count(*) = 50 FROM j a JOIN j b ON a.d = b.d"));
+        // mentat.= is declared hashable, so this one is a hash join.
+        assert!(is(
+            "SELECT count(*) = 50 FROM j a JOIN j b ON a.d OPERATOR(mentat.=) b.d"
+        ));
+        assert!(is(
+            "SELECT count(DISTINCT h) = 1 FROM unnest(ARRAY[mentat.edn_hash('0.0'), \
+                    mentat.edn_hash('-0.0')]) h"
+        ));
     }
 
     #[pg_test]

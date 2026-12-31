@@ -5,8 +5,8 @@
 //! the struct's `Serialize` / `Deserialize` impls — do NOT declare them
 //! manually here (duplicate-symbol link error).
 //!
-//! Validation (size, depth) runs inside the serde `deserialize_edn` hook
-//! in `lib.rs`, which calls [`Edn::validate`] on every inbound value.
+//! Validation (size, depth) runs on text input, in `parse_and_validate`. A
+//! stored value was validated when it was written.
 
 // Edn is defined in the mentat schema module in lib.rs
 pub use crate::mentat::Edn;
@@ -142,9 +142,7 @@ impl Edn {
 
 /// Parse + validate an EDN text blob.
 ///
-/// Used by the serde `deserialize_edn` hook in `lib.rs`. Keep this as the
-/// single entry point for parse-with-validation so the same limits apply
-/// to text input, binary input, and serde-deserialized input.
+/// The one entry point for text from outside, so that the limits always apply.
 pub(crate) fn parse_and_validate(input: &str) -> Result<Edn, String> {
     if input.len() > MAX_INPUT_SIZE {
         return Err(format!(
