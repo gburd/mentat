@@ -937,6 +937,7 @@ pub use types::edn::Edn;
 mod mentat {
     use pgrx::prelude::*;
     use serde::{Deserialize, Serialize};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Edn is a PostgreSQL custom type that wraps Mentat's EDN Value.
     /// Uses CBOR for binary storage and custom EDN text I/O functions.
@@ -992,26 +993,71 @@ mod mentat {
                 Stored::Inner(text) => (crate::types::edn_old::read(&text), text),
             };
             let Some((value, uncertain)) = read else {
-                ::pgrx::warning!(
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                warn_once(
+                    &WARNED,
                     "a stored mentat.edn value can't be read as EDN; it is shown as a string \
-                     that holds its text"
+                     that holds its text",
                 );
                 return Edn::new(edn::Value::Text(text));
             };
             if uncertain {
-                ::pgrx::ereport!(
-                    PgLogLevel::WARNING,
-                    PgSqlErrorCode::ERRCODE_WARNING,
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                warn_once(
+                    &WARNED,
                     "a mentat.edn value stored before 1.23.0 can be read in more than one way, \
                      because the quotes in its strings weren't escaped",
-                    format!(
-                        "It is read as {:.200}. Compare it with its source. To keep it, and end \
-                         this warning, store it again: UPDATE t SET d = d::text::mentat.edn.",
-                        value.to_string()
-                    )
                 );
             }
             Edn::new(value)
+        }
+    }
+
+    /// Warn that a value may not be what was stored, once per session: a query can
+    /// read millions of them. The message must not quote the value, since it also
+    /// goes to the server log.
+    fn warn_once(warned: &AtomicBool, message: &'static str) {
+        // A parallel worker is a process of its own for each query, and the session
+        // would get the warning again from each.
+        // SAFETY: a plain integer that PostgreSQL sets when the process starts.
+        let worker = unsafe { pg_sys::ParallelWorkerNumber } >= 0;
+        if worker || warned.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        pg_sys::panic::ErrorReport::new(
+            PgSqlErrorCode::ERRCODE_WARNING,
+            message,
+            ::pgrx::function_name!(),
+        )
+        .set_hint(
+            "mentat.edn_is_uncertain(value) finds all of them: see \"Values stored before \
+             1.23.0\" in EDN_TYPE.md. This is reported once per session.",
+        )
+        .report(PgLogLevel::WARNING);
+    }
+
+    /// Whether a stored value could be another one than it is read as, or can't be
+    /// read as EDN. That can only be told from its stored form, so this doesn't
+    /// take an `Edn`.
+    #[pg_extern(
+        immutable,
+        strict,
+        parallel_safe,
+        requires = [Edn],
+        sql = r#"
+CREATE FUNCTION mentat."edn_is_uncertain"("value" mentat.edn) RETURNS bool
+IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c
+AS 'MODULE_PATHNAME', 'edn_is_uncertain_wrapper';
+"#
+    )]
+    fn edn_is_uncertain(value: ::pgrx::AnyElement) -> bool {
+        // SAFETY: the SQL declaration takes nothing but a mentat.edn.
+        let stored = unsafe { ::pgrx::datum::cbor_decode(value.datum().cast_mut_ptr()) };
+        match stored {
+            Stored::Edn(text) => edn::parse::value(&text).is_err(),
+            Stored::Inner(text) => {
+                crate::types::edn_old::read(&text).is_none_or(|(_, uncertain)| uncertain)
+            }
         }
     }
 
@@ -1584,6 +1630,60 @@ mod tests {
             assert_eq!(old(stored), value);
         }
         assert_eq!(old(&format!("[ 1{} ]", "0".repeat(300))), "[ 1e300 ]");
+    }
+
+    /// Old rows that aren't read with certainty give one warning, not one each,
+    /// and it doesn't quote them. edn_is_uncertain() finds them.
+    #[pg_test]
+    fn test_edn_uncertain_rows_warn_once() {
+        use std::sync::Mutex;
+        static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        unsafe extern "C-unwind" fn collect(edata: *mut pg_sys::ErrorData) {
+            let edata = unsafe { &*edata };
+            if edata.elevel == pg_sys::WARNING as i32 {
+                for text in [edata.message, edata.detail, edata.hint] {
+                    if !text.is_null() {
+                        let text = unsafe { std::ffi::CStr::from_ptr(text) };
+                        WARNINGS
+                            .lock()
+                            .unwrap()
+                            .push(text.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        setup_test_db();
+        // As in test_edn_column_reads_old_rows: the bytes that 1.22.0 stored.
+        Spi::run(
+            r#"CREATE CAST (bytea AS mentat.edn) WITHOUT FUNCTION;
+               CREATE TEMP TABLE docs AS
+               SELECT ('\xa165'::bytea || 'inner' || '\x78'::bytea
+                       || set_byte('\x00', 0, length(t)) || t::bytea)::mentat.edn AS d
+               FROM unnest(ARRAY['[ "secret" b" "c" ]', '[ "a ] ', '[ 5 "say "hi" now" ]']) t,
+                    generate_series(1, 50);
+               INSERT INTO docs SELECT '["a\" b" "c"]'"#,
+        )
+        .unwrap();
+        // SAFETY: this backend is the test's own.
+        unsafe { pg_sys::emit_log_hook = Some(collect) };
+        for _ in 0..2 {
+            Spi::run("SELECT count(d::text) FROM docs").unwrap();
+        }
+        unsafe { pg_sys::emit_log_hook = None };
+        let warnings = WARNINGS.lock().unwrap();
+        // Two kinds, each with a message and a hint.
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(
+            !warnings.iter().any(|w| w.contains("secret")),
+            "{warnings:?}"
+        );
+        assert!(warnings.iter().any(|w| w.contains("more than one way")));
+        let count = |sql: &str| Spi::get_one::<i64>(sql).unwrap().unwrap();
+        let uncertain = "SELECT count(*) FROM docs WHERE mentat.edn_is_uncertain(d)";
+        assert_eq!(count(uncertain), 100);
+        Spi::run("UPDATE docs SET d = d::text::mentat.edn WHERE mentat.edn_is_uncertain(d)")
+            .unwrap();
+        assert_eq!(count(uncertain), 0);
     }
 
     /// `=` and `<>` without a schema, whatever the search_path has in it.
