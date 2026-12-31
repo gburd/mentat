@@ -696,6 +696,11 @@ mod tests {
                 "DO $d$ BEGIN PERFORM t('{st}', '[{{:c/name \"after\" :c/color :color/red}}]'); END $d$"
             ))
         ));
+        // The 1.19.0 upgrade tests read the log of excisions of all stores.
+        on(
+            "cw_b",
+            &format!("DELETE FROM mentat.excision_log WHERE store_name = '{st}'"),
+        );
         let _ = text(&format!(
             "SELECT pg_temp.capture($q$SELECT dblink_exec('cw_b', {}) $q$)",
             pgrx::spi::quote_literal("COMMIT")
@@ -709,13 +714,6 @@ mod tests {
         let left = get(
             "cw_a",
             &format!("SELECT count(*) FROM mentat.moved_idents('{st}')"),
-        );
-        // The excise committed through dblink: drop its excision_log row, which
-        // outlives the test's transaction (the 1.19.0 upgrade tests read that
-        // table).
-        on(
-            "cw_a",
-            &format!("DELETE FROM mentat.excision_log WHERE store_name = '{st}'"),
         );
         r.finish();
         assert!(waited, "the repair waited for B");
@@ -744,11 +742,21 @@ mod tests {
             "cw_a",
             &format!("UPDATE mentat_{st}.partitions SET allow_excision = true"),
         );
+        // Without a trace in the log of excisions of all stores, which the 1.19.0
+        // upgrade tests read.
+        on(
+            "cw_a",
+            &format!(
+                "CREATE FUNCTION mentat_{st}.excise(e bigint) RETURNS void LANGUAGE sql AS $$ \
+                   SELECT mentat_excise(ARRAY[e], '{st}'); \
+                   DELETE FROM mentat.excision_log WHERE store_name = '{st}' $$"
+            ),
+        );
         let mut seen = Vec::new();
         for writer_first in [true, false] {
             let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :x/id \"gone\"}]"), "e");
             let write = format!("t('{st}', '[{{:db/id [:x/id \"gone\"] :x/tag [\"secret\"]}}]')");
-            let excise = format!("mentat_excise(ARRAY[{e}]::bigint[], '{st}')");
+            let excise = format!("mentat_{st}.excise({e})");
             let (waited, err) = if writer_first {
                 r.race_sql(&write, &excise)
             } else {
@@ -763,10 +771,6 @@ mod tests {
             );
             seen.push((waited, err, left));
         }
-        on(
-            "cw_a",
-            &format!("DELETE FROM mentat.excision_log WHERE store_name = '{st}'"),
-        );
         // A snapshot from before the wait would miss the writer's rows.
         on("cw_a", "BEGIN ISOLATION LEVEL REPEATABLE READ");
         let snapshot = text(&format!(
