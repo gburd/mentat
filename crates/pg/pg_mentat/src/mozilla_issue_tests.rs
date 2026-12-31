@@ -738,10 +738,7 @@ mod tests {
             let export = Spi::get_one::<String>(&format!("SELECT mentat.export_edn(ARRAY[{i}])"))
                 .unwrap()
                 .unwrap();
-            assert!(
-                export.contains(&format!("#inst {micros}")),
-                "export {text}: {export}"
-            );
+            assert!(export.contains(&inst), "export {text}: {export}");
 
             // Re-asserting the same value is a no-op; replacing it leaves one value.
             let r = tx(&format!("[[:db/add {i} :mx/t {inst}]]"));

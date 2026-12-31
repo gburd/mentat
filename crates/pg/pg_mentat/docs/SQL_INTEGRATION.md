@@ -422,6 +422,14 @@ SELECT mentat.batch('[
 
 Supported operation types: `:query`, `:transact`, `:pull`, `:entity`, `:schema`.
 
+- `:query` takes a query and, if needed, a map with the options of `edn_q`:
+  `[:query [:find ?e :in $ ?n :where [?e :person/name ?n]] {:inputs ["Alice"]}]`.
+- `:transact` takes a vector of transaction items: maps, or vectors that start
+  with a keyword such as `:db/add`. Anything else is an error.
+
+The operations run in order in one PostgreSQL transaction, so an error in one
+undoes all of them.
+
 Returns a JSONB array with one result object per operation:
 
 ```json
@@ -446,15 +454,21 @@ mentat.export_edn(entity_ids BIGINT[]) -> TEXT
 SELECT mentat.export_edn(ARRAY[10042, 10043]);
 -- Returns:
 -- [
---   {:db/id 10042
---    :person/name "Alice"
---    :person/email "alice@example.com"}
---   {:db/id 10043
+--   {:db/id "10042"
+--    :person/email "alice@example.com"
+--    :person/name "Alice"}
+--   {:db/id "10043"
 --    :person/name "Bob"}
 -- ]
 ```
 
 The output can be fed directly into `edn_t` or `mentat.import_edn` on another database for data migration.
+
+The ids are tempids, so the target store gives the entities ids of its own, and
+an entity with a `:db.unique/identity` value that the target already has is
+merged with it. A ref to an entity that isn't in the export is written as its
+ident, or as its entity id if it has none. Such an id means nothing in another
+store, so export both ends of a ref together.
 
 ### mentat.import_edn
 
@@ -493,7 +507,7 @@ SELECT mentat.query_export_edn(
 
 ### mentat.export_all_edn
 
-Export the entire database as EDN transaction data. Use with caution on large databases.
+Export the entire default store, schema included, as EDN transaction data that `mentat.import_edn` can load into an empty store. It has the current facts, not the history. Transactions are left out, except those that carry facts of their own or that something refers to; they are imported as ordinary entities. Use with caution on large databases.
 
 ```sql
 mentat.export_all_edn() -> TEXT

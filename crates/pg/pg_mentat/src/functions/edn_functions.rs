@@ -303,7 +303,7 @@ fn jsonb_to_edn(value: JsonB) -> Edn {
 // Internal conversion helpers
 // ---------------------------------------------------------------------------
 
-fn edn_value_to_json(value: &edn::Value) -> JsonValue {
+pub(crate) fn edn_value_to_json(value: &edn::Value) -> JsonValue {
     match value {
         edn::Value::Nil => JsonValue::Null,
         edn::Value::Boolean(b) => JsonValue::Bool(*b),

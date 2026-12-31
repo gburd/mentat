@@ -3,6 +3,7 @@
 /// These functions provide EDN-native interfaces for batch operations,
 /// import/export, and advanced query patterns.
 use crate::error::MentatError;
+use crate::functions::edn_functions::edn_value_to_json;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::spi::Spi;
@@ -17,6 +18,7 @@ use serde_json::{json, Value as JsonValue};
 /// ```sql
 /// SELECT mentat.batch('[
 ///   [:query [:find ?e :where [?e :person/name]]]
+///   [:query [:find ?e :in $ ?n :where [?e :person/name ?n]] {:inputs ["Alice"]}]
 ///   [:transact [{:db/id "new" :person/name "Alice"}]]
 ///   [:pull [:person/name :person/email] 100]
 ///   [:entity 101]
@@ -85,33 +87,41 @@ fn batch(edn_batch: &str) -> Result<JsonB, Box<dyn std::error::Error + Send + Sy
     Ok(JsonB(json!(results)))
 }
 
-/// Helper: Execute a query operation
+/// Helper: Execute a query operation: `[:query [:find ...]]`, with the options
+/// of `edn_q` in a map after it if there are any, or the query's clauses
+/// without the vector around them, `[:query :find ...]`.
 fn execute_query_op(
     op_vec: &[edn::Value],
 ) -> Result<JsonValue, Box<dyn std::error::Error + Send + Sync>> {
-    if op_vec.len() < 2 {
-        return Err(MentatError::BatchMissingArg {
-            op: "query".to_string(),
-            message:
-                "Requires a query pattern. Example: [:query [:find ?e :where [?e :person/name]]]"
-                    .to_string(),
+    let (query, options) = match &op_vec[1..] {
+        [query @ edn::Value::Vector(_)] => (query.to_string(), json!({})),
+        [query @ edn::Value::Vector(_), edn::Value::Map(options)] => {
+            let mut json = serde_json::Map::new();
+            for (k, v) in options {
+                let key = match k {
+                    edn::Value::Text(s) => s.clone(),
+                    k => k.to_string().trim_start_matches(':').to_string(),
+                };
+                json.insert(key, edn_value_to_json(v));
+            }
+            (query.to_string(), JsonValue::Object(json))
         }
-        .into());
-    }
-
-    // Convert query EDN to string
-    let query_str = edn::Value::Vector(op_vec[1..].to_vec()).to_string();
-
-    // Get inputs if provided (third element)
-    let inputs = if op_vec.len() > 2 {
-        // Parse inputs from EDN to JSON
-        edn_to_json(&op_vec[2])?
-    } else {
-        json!({})
+        clauses @ [edn::Value::Keyword(_), ..] => {
+            let query = edn::Value::Vector(clauses.to_vec());
+            (query.to_string(), json!({}))
+        }
+        _ => {
+            return Err(MentatError::BatchMissingArg {
+                op: "query".to_string(),
+                message: "Requires a query, and after it at most a map of options. Example: \
+                          [:query [:find ?e :in $ ?n :where [?e :person/name ?n]] \
+                          {:inputs [\"Alice\"]}]"
+                    .to_string(),
+            }
+            .into())
+        }
     };
-
-    // Execute query
-    let result = crate::functions::query::mentat_query(&query_str, JsonB(inputs))?;
+    let result = crate::functions::query::mentat_query(&query, JsonB(options))?;
 
     Ok(json!({
         "type": "query",
@@ -119,21 +129,30 @@ fn execute_query_op(
     }))
 }
 
-/// Helper: Execute a transact operation
+/// Helper: Execute a transact operation: `[:transact [item ...]]`, or the items
+/// without the vector around them, `[:transact item ...]`.
 fn execute_transact_op(
     op_vec: &[edn::Value],
 ) -> Result<JsonValue, Box<dyn std::error::Error + Send + Sync>> {
-    if op_vec.len() < 2 {
+    let is_item = |v: &edn::Value| match v {
+        edn::Value::Map(_) => true,
+        edn::Value::Vector(v) => matches!(v.first(), Some(edn::Value::Keyword(_))),
+        _ => false,
+    };
+    let items = match &op_vec[1..] {
+        [edn::Value::Vector(items)] if !is_item(&op_vec[1]) => items,
+        items => items,
+    };
+    if op_vec.len() < 2 || !items.iter().all(is_item) {
         return Err(MentatError::BatchMissingArg {
             op: "transact".to_string(),
-            message: "Requires transaction data. Example: [:transact [[:db/add \"new\" :person/name \"Alice\"]]]".to_string(),
-        }.into());
+            message: "Requires transaction data: maps, or vectors that start with a keyword. \
+                      Example: [:transact [[:db/add \"new\" :person/name \"Alice\"]]]"
+                .to_string(),
+        }
+        .into());
     }
-
-    // Convert tx data to string
-    let tx_data = edn::Value::Vector(op_vec[1..].to_vec()).to_string();
-
-    // Execute transaction
+    let tx_data = edn::Value::Vector(items.to_vec()).to_string();
     let result_str = crate::functions::transact::mentat_transact(&tx_data)?;
     let result: JsonValue = serde_json::from_str(&result_str)?;
 
@@ -241,6 +260,9 @@ fn execute_schema_op() -> Result<JsonValue, Box<dyn std::error::Error + Send + S
 use crate::types::constants::type_tag;
 use crate::types::instant::sql_micros_from_instant;
 
+/// An entity's attributes and their values, by attribute ident.
+type Facts = std::collections::BTreeMap<String, Vec<edn::Value>>;
+
 /// Export entities to EDN format
 ///
 /// Takes a list of entity IDs and exports them as EDN transaction data
@@ -254,73 +276,115 @@ use crate::types::instant::sql_micros_from_instant;
 /// Returns:
 /// ```edn
 /// [
-///   {:db/id 100
+///   {:db/id "100"
 ///    :person/name "Alice"
-///    :person/email "alice@example.com"}
-///   {:db/id 101
+///    :person/friend [ "101" ]}
+///   {:db/id "101"
 ///    :person/name "Bob"}
 /// ]
 /// ```
+///
+/// The ids are tempids: entity ids mean nothing in another store, which may
+/// have given them to other entities or do so later. A ref to an entity that
+/// isn't exported is its ident, or its entity id if it has none.
 #[pg_extern(schema = "mentat")]
 fn export_edn(entity_ids: Vec<i64>) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let mut edn_parts = Vec::new();
+    let cache = crate::cache::get_cache();
+    let mut entities = std::collections::BTreeMap::<i64, Facts>::new();
+    // First what is exported, so that a ref can tell.
+    let exported: std::collections::BTreeSet<i64> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT DISTINCT e FROM mentat.current_datoms WHERE e = ANY($1)",
+                None,
+                &[DatumWithOid::from(entity_ids)],
+            )?
+            .map(|row| Ok(row.get::<i64>(1)?.unwrap_or_default()))
+            .collect::<Result<_, pgrx::spi::SpiError>>()
+    })?;
+    // System entities have the same idents in every store.
+    let entity = |e: i64, exported: bool| match cache.get_ident(e) {
+        Some(ident) if !exported || e < FIRST_USER_ENTID => keyword_value(&ident),
+        _ if exported => Ok(edn::Value::Text(e.to_string())),
+        _ => Ok(edn::Value::Integer(e)),
+    };
+    let query = format!(
+        "SELECT e, a, value_type_tag, \
+                v_ref, v_bool, v_long, v_double, \
+                v_text, v_keyword, \
+                {} AS v_instant_micros, \
+                v_uuid::TEXT, v_bytes \
+         FROM mentat.current_datoms \
+         WHERE e = ANY($1) \
+         ORDER BY e, a",
+        sql_micros_from_instant("v_instant")
+    );
+    Spi::connect(|client| {
+        let ids: Vec<i64> = exported.iter().copied().collect();
+        for row in client.select(&query, None, &[DatumWithOid::from(ids)])? {
+            let missing = |column: &str| MentatError::DataCorruption {
+                message: format!("a current datom has no {column}"),
+            };
+            let e = row.get::<i64>(1)?.ok_or_else(|| missing("entity"))?;
+            let a = row.get::<i64>(2)?.ok_or_else(|| missing("attribute"))?;
+            let tag = row.get::<i16>(3)?.ok_or_else(|| missing("type"))?;
+            let value = match row_value_to_edn(&row, tag, 4)? {
+                edn::Value::Integer(v) if tag == type_tag::REF => entity(v, exported.contains(&v))?,
+                value => value,
+            };
+            let ident = cache
+                .get_ident(a)
+                .ok_or_else(|| MentatError::AttributeNotFound {
+                    attr: format!("entid:{a}"),
+                    available: crate::error::get_available_attributes(),
+                    suggestion: None,
+                })?;
+            let facts = entities.entry(e).or_default();
+            facts.entry(ident).or_default().push(value);
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    })?;
 
-    for entity_id in entity_ids {
-        // Get all facts for this entity
-        let facts = Spi::connect(|client| {
-            let query = format!(
-                "SELECT a, value_type_tag, \
-                        v_ref, v_bool, v_long, v_double, \
-                        v_text, v_keyword, \
-                        {} AS v_instant_micros, \
-                        v_uuid::TEXT, v_bytes \
-                 FROM mentat.current_datoms \
-                 WHERE e = $1 \
-                 ORDER BY a",
-                sql_micros_from_instant("v_instant")
-            );
-
-            let mut entity_facts: Vec<(i64, String)> = Vec::new();
-
-            for row in client.select(&query, None, &[DatumWithOid::from(entity_id)])? {
-                if let (Ok(Some(attr_id)), Ok(Some(tt))) = (row.get::<i64>(1), row.get::<i16>(2)) {
-                    let edn_val = row_value_to_edn(&row, tt, 3)?;
-                    entity_facts.push((attr_id, edn_val));
-                }
+    let mut parts = Vec::with_capacity(entities.len());
+    for (e, facts) in entities {
+        let mut part = format!("{{:db/id {}", entity(e, true)?);
+        for (ident, mut values) in facts {
+            let many = cache
+                .get_attribute_by_ident(&ident)
+                .is_some_and(|attr| attr.cardinality == "many");
+            // `[:some/ident :other/ident]` could be a lookup ref; three values
+            // can't, and repeating one changes nothing.
+            if let [first @ edn::Value::Keyword(_), _] = values.as_slice() {
+                values.push(first.clone());
             }
-
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(entity_facts)
-        })?;
-
-        if facts.is_empty() {
-            continue; // Skip entities with no facts
+            let value = match values.as_slice() {
+                [value] if !many => value.clone(),
+                _ => edn::Value::Vector(values),
+            };
+            part.push_str(&format!("\n   {} {value}", keyword_value(&ident)?));
         }
-
-        // Build EDN map for this entity
-        let mut entity_edn = format!("{{:db/id {}", entity_id);
-
-        for (attr_id, value_edn) in facts {
-            // Resolve attribute ident
-            let attr_ident = crate::cache::get_cache().get_ident(attr_id).ok_or_else(
-                || -> Box<dyn std::error::Error + Send + Sync> {
-                    MentatError::AttributeNotFound {
-                        attr: format!("entid:{}", attr_id),
-                        available: crate::error::get_available_attributes(),
-                        suggestion: None,
-                    }
-                    .into()
-                },
-            )?;
-
-            entity_edn.push_str(&format!("\n   {} {}", attr_ident, value_edn));
-        }
-
-        entity_edn.push('}');
-        edn_parts.push(entity_edn);
+        part.push('}');
+        parts.push(part);
     }
+    Ok(format!("[\n  {}\n]", parts.join("\n  ")))
+}
 
-    // Wrap in vector
-    Ok(format!("[\n  {}\n]", edn_parts.join("\n  ")))
+/// Entity ids below this belong to the attributes and idents every store has;
+/// `mentat.partition_db_seq` starts here.
+const FIRST_USER_ENTID: i64 = 100;
+
+/// The first transaction after the one that made a store's system entities;
+/// `mentat.partition_tx_seq` starts here.
+const FIRST_TX: i64 = 1_000_000_000_000;
+
+/// The keyword that `stored` holds, with or without its colon.
+fn keyword_value(stored: &str) -> Result<edn::Value, MentatError> {
+    match edn::parse::value(&format!(":{}", stored.trim_start_matches(':'))) {
+        Ok(v) if v.inner.is_keyword() || v.inner.is_namespaced_keyword() => Ok(v.without_spans()),
+        _ => Err(MentatError::DataCorruption {
+            message: format!("{stored:?} is not a keyword"),
+        }),
+    }
 }
 
 /// Import entities from EDN format
@@ -374,22 +438,16 @@ fn query_export_edn(
     // Execute query to get entity IDs
     let result = crate::functions::query::mentat_query(query, inputs)?;
 
-    // Extract entity IDs from query results
-    let mut entity_ids = Vec::new();
-
-    if let JsonValue::Object(obj) = result.0 {
-        if let Some(JsonValue::Array(results)) = obj.get("results") {
-            for row in results {
-                if let JsonValue::Array(cols) = row {
-                    if let Some(JsonValue::Number(n)) = cols.get(0) {
-                        if let Some(id) = n.as_i64() {
-                            entity_ids.push(id);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // The first column of a relation, or the values of any other find spec.
+    let rows = result.0.get("results").or_else(|| result.0.get("result"));
+    let entity_ids = match rows {
+        Some(JsonValue::Array(rows)) => rows
+            .iter()
+            .filter_map(|row| row.get(0).unwrap_or(row).as_i64())
+            .collect(),
+        Some(JsonValue::Number(n)) => n.as_i64().into_iter().collect(),
+        _ => Vec::new(),
+    };
 
     // Export entities
     export_edn(entity_ids)
@@ -397,8 +455,12 @@ fn query_export_edn(
 
 /// Export entire database to EDN format
 ///
-/// Exports all entities with their facts as EDN transaction data.
+/// Exports all entities with their facts, the schema included, as EDN
+/// transaction data that `mentat.import_edn` can load into an empty store.
 /// **Warning:** Can be very large for big databases.
+///
+/// Transactions are left out unless they carry facts besides their time or
+/// something refers to them; those are imported as ordinary entities.
 ///
 /// Example:
 /// ```sql
@@ -406,24 +468,31 @@ fn query_export_edn(
 /// ```
 #[pg_extern(schema = "mentat")]
 fn export_all_edn() -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    // Get all distinct entity IDs
     let entity_ids: Vec<i64> = Spi::connect(|client| {
-        let query = "SELECT DISTINCT e FROM mentat.current_datoms ORDER BY e";
-
-        let mut ids = Vec::new();
-        for row in client.select(query, None, &[])? {
-            if let Ok(Some(id)) = row.get::<i64>(1) {
-                ids.push(id);
-            }
-        }
-
-        Ok::<_, pgrx::spi::SpiError>(ids)
+        client
+            .select(
+                "SELECT DISTINCT e FROM mentat.current_datoms \
+                 WHERE a <> (SELECT entid FROM mentat.idents WHERE ident = ':db/txInstant') \
+                   AND NOT (e < $1 AND a < $1 AND tx < $2) \
+                 UNION \
+                 SELECT v FROM mentat.current_ref r \
+                 WHERE store_id = 0 AND EXISTS \
+                     (SELECT FROM mentat.current_instant WHERE store_id = 0 AND e = r.v)",
+                None,
+                &[
+                    DatumWithOid::from(FIRST_USER_ENTID),
+                    DatumWithOid::from(FIRST_TX),
+                ],
+            )?
+            .map(|row| Ok(row.get::<i64>(1)?.unwrap_or_default()))
+            .collect::<Result<_, pgrx::spi::SpiError>>()
     })?;
 
     export_edn(entity_ids)
 }
 
-/// Convert a typed value from an SPI row to EDN string representation.
+/// Convert a typed value from an SPI row to an EDN value (a ref to its entity
+/// id).
 ///
 /// Columns at col_offset:
 ///   +0 = v_ref, +1 = v_bool, +2 = v_long, +3 = v_double,
@@ -432,116 +501,39 @@ fn row_value_to_edn(
     row: &pgrx::spi::SpiHeapTupleData<'_>,
     type_tag: i16,
     col_offset: usize,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    match type_tag {
-        type_tag::REF | type_tag::LONG => {
-            // ref or long - both stored as BIGINT
-            let col = if type_tag == type_tag::REF {
-                col_offset
-            } else {
-                col_offset + 2
-            };
-            let val: i64 = row.get(col)?.ok_or_else(|| MentatError::DataCorruption {
-                message: format!("Missing value for type_tag {}", type_tag),
-            })?;
-            Ok(val.to_string())
-        }
-        type_tag::BOOLEAN => {
-            let b: bool = row
-                .get(col_offset + 1)?
-                .ok_or_else(|| MentatError::DataCorruption {
-                    message: "Missing v_bool".to_string(),
-                })?;
-            Ok(if b { "true" } else { "false" }.to_string())
-        }
-        type_tag::DOUBLE => {
-            let f: f64 = row
-                .get(col_offset + 3)?
-                .ok_or_else(|| MentatError::DataCorruption {
-                    message: "Missing v_double".to_string(),
-                })?;
-            Ok(f.to_string())
+) -> Result<edn::Value, Box<dyn std::error::Error + Send + Sync>> {
+    let missing = || MentatError::DataCorruption {
+        message: format!("Missing value for type_tag {type_tag}"),
+    };
+    let unreadable = |v: &dyn std::fmt::Display| MentatError::DataCorruption {
+        message: format!("{v} is not a value of type_tag {type_tag}"),
+    };
+    Ok(match type_tag {
+        type_tag::REF => edn::Value::Integer(row.get(col_offset)?.ok_or_else(missing)?),
+        type_tag::BOOLEAN => edn::Value::Boolean(row.get(col_offset + 1)?.ok_or_else(missing)?),
+        type_tag::LONG => edn::Value::Integer(row.get(col_offset + 2)?.ok_or_else(missing)?),
+        type_tag::DOUBLE => edn::Value::from_float(row.get(col_offset + 3)?.ok_or_else(missing)?),
+        type_tag::STRING => edn::Value::Text(row.get(col_offset + 4)?.ok_or_else(missing)?),
+        type_tag::KEYWORD => {
+            let k: String = row.get(col_offset + 5)?.ok_or_else(missing)?;
+            keyword_value(&k)?
         }
         type_tag::INSTANT => {
-            let micros: i64 =
-                row.get(col_offset + 6)?
-                    .ok_or_else(|| MentatError::DataCorruption {
-                        message: "Missing v_instant_micros".to_string(),
-                    })?;
-            Ok(format!("#inst {}", micros))
-        }
-        type_tag::STRING => {
-            let s: String =
-                row.get(col_offset + 4)?
-                    .ok_or_else(|| MentatError::DataCorruption {
-                        message: "Missing v_text".to_string(),
-                    })?;
-            Ok(format!("\"{}\"", s.replace('"', "\\\"")))
-        }
-        type_tag::KEYWORD => {
-            let s: String =
-                row.get(col_offset + 5)?
-                    .ok_or_else(|| MentatError::DataCorruption {
-                        message: "Missing v_keyword".to_string(),
-                    })?;
-            Ok(if s.starts_with(':') {
-                s
-            } else {
-                format!(":{}", s)
-            })
+            let micros: i64 = row.get(col_offset + 6)?.ok_or_else(missing)?;
+            edn::Value::Instant(
+                edn::DateTime::from_timestamp_micros(micros).ok_or_else(|| unreadable(&micros))?,
+            )
         }
         type_tag::UUID => {
-            let s: String =
-                row.get(col_offset + 7)?
-                    .ok_or_else(|| MentatError::DataCorruption {
-                        message: "Missing v_uuid".to_string(),
-                    })?;
-            Ok(format!("#uuid \"{}\"", s))
+            let u: String = row.get(col_offset + 7)?.ok_or_else(missing)?;
+            edn::Value::Uuid(edn::Uuid::parse_str(&u).map_err(|_| unreadable(&u))?)
         }
         type_tag::BYTES => {
-            let b: Vec<u8> =
-                row.get(col_offset + 8)?
-                    .ok_or_else(|| MentatError::DataCorruption {
-                        message: "Missing v_bytes".to_string(),
-                    })?;
-            Ok(format!("#bytes \"{}\"", hex::encode(b)))
+            let b: Vec<u8> = row.get(col_offset + 8)?.ok_or_else(missing)?;
+            edn::Value::Bytes(b.into())
         }
-        _ => Err(MentatError::UnsupportedType { type_tag }.into()),
-    }
-}
-
-/// Helper: Convert EDN value to JSON value
-fn edn_to_json(
-    edn_val: &edn::Value,
-) -> Result<JsonValue, Box<dyn std::error::Error + Send + Sync>> {
-    match edn_val {
-        edn::Value::Nil => Ok(JsonValue::Null),
-        edn::Value::Boolean(b) => Ok(json!(*b)),
-        edn::Value::Integer(n) => Ok(json!(*n)),
-        edn::Value::Float(f) => Ok(json!(f.into_inner())),
-        edn::Value::Text(s) => Ok(json!(s)),
-        edn::Value::Keyword(kw) => Ok(json!(kw.to_string())),
-        edn::Value::Vector(v) => {
-            let mut arr = Vec::new();
-            for item in v {
-                arr.push(edn_to_json(item)?);
-            }
-            Ok(JsonValue::Array(arr))
-        }
-        edn::Value::Map(m) => {
-            let mut obj = serde_json::Map::new();
-            for (k, v) in m {
-                let key = match k {
-                    edn::Value::Keyword(kw) => kw.to_string(),
-                    edn::Value::Text(s) => s.clone(),
-                    _ => k.to_string(),
-                };
-                obj.insert(key, edn_to_json(v)?);
-            }
-            Ok(JsonValue::Object(obj))
-        }
-        _ => Ok(json!(edn_val.to_string())),
-    }
+        _ => return Err(MentatError::UnsupportedType { type_tag }.into()),
+    })
 }
 
 /// Pretty-print an EDN string with proper indentation
@@ -615,6 +607,236 @@ mod tests {
         crate::ensure_extension_loaded();
         // Compilation test
         assert!(true);
+    }
+
+    fn setup() {
+        crate::ensure_extension_loaded();
+        Spi::run("SELECT bootstrap_schema()").expect("bootstrap_schema failed");
+        crate::functions::transact::mentat_transact(
+            r#"[{:db/ident :eh/s :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+                 :db/unique :db.unique/identity}
+                {:db/ident :eh/admin :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
+                {:db/ident :eh/tags :db/valueType :db.type/string :db/cardinality :db.cardinality/many}
+                {:db/ident :eh/one :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}
+                {:db/ident :eh/refs :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+                {:db/ident :eh/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                {:db/ident :eh/d :db/valueType :db.type/double :db/cardinality :db.cardinality/many}
+                {:db/ident :eh/t :db/valueType :db.type/instant :db/cardinality :db.cardinality/many}
+                {:db/ident :eh/u :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one}
+                {:db/ident :eh/k :db/valueType :db.type/keyword :db/cardinality :db.cardinality/many}
+                {:db/ident :eh/b :db/valueType :db.type/bytes :db/cardinality :db.cardinality/many}]"#,
+        )
+        .expect("schema");
+    }
+
+    fn q(query: &str) -> JsonValue {
+        crate::functions::query::mentat_query(query, JsonB(json!({})))
+            .unwrap_or_else(|e| panic!("{query}: {e}"))
+            .0["results"]
+            .clone()
+    }
+
+    fn count(query: &str) -> usize {
+        q(query).as_array().map_or(0, Vec::len)
+    }
+
+    /// Strings that end a string, a map or an operation early if the batch is
+    /// pasted together from unescaped text.
+    const HOSTILE: &[&str] = &[
+        r#"x"} {:db/id "evil" :eh/admin true :eh/s "y"#,
+        r#"x"] [:db/add "evil" :eh/admin true] [:db/add "e" :eh/s "y"#,
+        r#"x"}] [:transact [{:eh/admin true}]] [:transact [{:eh/s "y"#,
+        r#"x"]]] [[:transact [[:db/add "e" :eh/admin true"#,
+        r#"\"} {:eh/admin true :eh/s "#,
+        r#"\\"} {:eh/admin true} {:eh/s "a"#,
+        r#"" :eh/admin true :eh/s2 ""#,
+        "\\",
+        "\\\\",
+        "\"",
+        "a\nb} {:eh/admin true}",
+        "; {:eh/admin true}",
+        "#_ {:eh/admin true}",
+        "[[:transact [{:eh/admin true}]]]",
+        ":eh/admin",
+        "nil",
+        "'; SELECT 1; --",
+        "$1",
+        "é\u{2028}",
+        "\u{1}\u{1b}",
+        "",
+    ];
+
+    #[pg_test]
+    fn test_batch_strings_are_data() {
+        setup();
+        for (i, s) in HOSTILE.iter().enumerate() {
+            let text = edn::Value::Text((*s).to_string());
+            let key = edn::Value::Text(format!("{i} {s}"));
+            // In both forms of :transact, next to another item and alone.
+            for ops in [
+                format!("[:transact [{{:db/id \"a\" :eh/s {key} :eh/tags [{text}]}} {{:eh/tags [\"x\"]}}]]"),
+                format!("[:transact {{:eh/s {key} :eh/tags [{text}]}}]"),
+                format!("[:transact [[:db/add [:eh/s {key}] :eh/tags {text}]]]"),
+            ] {
+                batch(&format!("[{ops}]")).unwrap_or_else(|e| panic!("{ops}: {e}"));
+            }
+            let found = batch(&format!(
+                "[[:query [:find ?e :where [?e :eh/s {key}] [?e :eh/tags {text}]]]
+                  [:query [:find ?e :in $ ?s :where [?e :eh/s ?s]] {{:inputs [{key}]}}]]"
+            ))
+            .unwrap_or_else(|e| panic!("{s:?}: {e}"));
+            for i in 0..2 {
+                let rows = found.0[i]["results"]["results"].as_array().map(Vec::len);
+                assert_eq!(rows, Some(1), "{s:?}: {}", found.0);
+            }
+        }
+        assert_eq!(count("[:find ?e :where [?e :eh/admin _]]"), 0);
+        assert_eq!(count("[:find ?e :where [?e :eh/s _]]"), HOSTILE.len());
+    }
+
+    #[pg_test]
+    fn test_batch_documented_forms() {
+        setup();
+        let r = batch(
+            r#"[[:transact [[:db/add "z" :eh/s "list"] {:eh/s "map"}]]
+                [:transact [{:eh/s "one map"}]]
+                [:transact {:eh/s "flat"} [:db/add "q" :eh/s "flat list"]]
+                [:transact []]
+                [:query [:find ?s :where [_ :eh/s ?s]]]
+                [:query :find ?s :where [_ :eh/s ?s]]
+                [:query [:find ?s :where [_ :eh/s ?s]] {"limit" 2}]
+                [:schema]]"#,
+        )
+        .unwrap()
+        .0;
+        let asserted: Vec<_> = (0..4).map(|i| &r[i]["result"]["datoms_asserted"]).collect();
+        assert_eq!(json!(asserted), json!([2, 1, 2, 0]), "{r}");
+        for (i, n) in [(4, 5), (5, 5), (6, 2)] {
+            assert_eq!(
+                r[i]["results"]["results"].as_array().unwrap().len(),
+                n,
+                "{r}"
+            );
+        }
+    }
+
+    /// An operation whose shape asserts nothing is an error, not a success.
+    #[pg_test]
+    fn test_batch_rejects_what_would_do_nothing() {
+        setup();
+        for bad in [
+            "[:transact]",
+            "[:transact \"[{:eh/s 1}]\"]",
+            "[:transact [\"a\" {:eh/s \"b\"}]]",
+            "[:transact [[[:db/add \"z\" :eh/s \"nested\"]]]]",
+            "[:transact [{:eh/s \"a\"}] [{:eh/s \"b\"}]]",
+            "[:transact [(:db/add \"z\" :eh/s \"list\")]]",
+            "[:transact [[\"z\" :eh/s \"no op\"]]]",
+            "[:transact nil]",
+            "[:query]",
+            "[:query [:find ?e :where [?e :eh/s _]] [\"input\"]]",
+            "[:query [:find ?e :where [?e :eh/s _]] {} {}]",
+        ] {
+            assert!(batch(&format!("[{bad}]")).is_err(), "{bad}");
+        }
+        assert_eq!(count("[:find ?e :where [?e :eh/s _]]"), 0);
+    }
+
+    /// What the store holds, with entities named by :eh/s or their ident.
+    fn contents() -> Vec<String> {
+        let names = "(SELECT e, v AS name FROM mentat.current_text t \
+                       JOIN mentat.idents i ON i.entid = t.a AND i.ident = ':eh/s' \
+                      UNION SELECT entid, ident FROM mentat.idents)";
+        Spi::connect(|client| {
+            client
+                .select(
+                    &format!(
+                        "WITH n AS {names} \
+                         SELECT format('%s %s %s %s %s %s %s %s %s %s %s', \
+                             coalesce(ne.name, '?'), a.ident, nv.name, v_bool, v_long, v_double, \
+                             to_json(v_text), v_keyword, v_instant AT TIME ZONE 'UTC', v_uuid, v_bytes) \
+                         FROM mentat.current_datoms d JOIN mentat.idents a ON a.entid = d.a \
+                         LEFT JOIN n ne ON ne.e = d.e LEFT JOIN n nv ON nv.e = v_ref \
+                         WHERE a.ident <> ':db/txInstant' ORDER BY 1"
+                    ),
+                    None,
+                    &[],
+                )
+                .unwrap()
+                .map(|row| row.get::<String>(1).unwrap().unwrap())
+                .collect()
+        })
+    }
+
+    /// A full export loads into an empty store and gives the same data: every
+    /// value type, many-valued attributes, refs in a cycle and to idents,
+    /// facts on a transaction, and the schema.
+    #[pg_test]
+    fn test_export_all_imports_into_an_empty_store() {
+        setup();
+        crate::functions::transact::mentat_transact(
+            r##"[{:db/id 500 :db/ident :eh/low :db/valueType :db.type/long
+                  :db/cardinality :db.cardinality/one}
+                 {:db/id "e" :db/ident :eh.status/active}
+                 {:db/id "datomic.tx" :eh/tags ["about the tx"]}
+                 {:db/id :db/doc :eh/tags ["on a system entity"]}
+                 {:db/id :db/fn :db/doc "a doc on a system entity"}
+                 {:db/id "a" :eh/s "say \"hi\" C:\\new\n" :eh/admin true :eh/n -5
+                  :eh/tags ["one" "two" "\\" "\"" ""] :eh/one "b" :eh/refs ["a" "b" "e" "datomic.tx"]
+                  :eh/d [5.0 -0.5 1e300] :eh/k [:x :y.z/w]
+                  :eh/t [#inst "2020-01-01T00:00:00.000001Z" #inst "1969-12-31T23:59:59.5Z"]
+                  :eh/u #uuid "12345678-1234-5678-1234-567812345678"
+                  :eh/b [#bytes 00ff #bytes ""]}
+                 {:db/id "b" :eh/s "b" :eh/one "a" :eh/refs ["e" [:db/ident :eh/s]]}
+                 {:db/id "c" :eh/s "c" :eh/k [:eh/s :eh/n] :eh/one :db/doc :eh/refs ["e"]}
+                 {:db/id :eh/s :db/doc "a \"doc\""}]"##,
+        )
+        .expect("data");
+        let before = contents();
+        let export = export_all_edn().expect("export");
+        // Only the transaction that has a fact of its own.
+        assert_eq!(export.matches(":db/txInstant").count(), 1, "{export}");
+
+        for table in [
+            "ref", "boolean", "long", "double", "instant", "text", "keyword", "uuid", "bytes",
+        ] {
+            Spi::run(&format!(
+                "DELETE FROM mentat.current_{table} WHERE tx >= 1000000000000"
+            ))
+            .unwrap();
+        }
+        for table in ["schema", "idents"] {
+            Spi::run(&format!("DELETE FROM mentat.{table} WHERE entid >= 100")).unwrap();
+        }
+        crate::cache::invalidate_all_caches();
+        assert_eq!(count("[:find ?e :where [?e :db/ident :eh/s]]"), 0);
+
+        import_edn(&export).unwrap_or_else(|e| panic!("{e}: {export}"));
+        assert_eq!(contents(), before, "{export}");
+    }
+
+    /// A partial export names what it leaves out by ident or entity id.
+    #[pg_test]
+    fn test_export_some() {
+        setup();
+        let r = crate::functions::transact::mentat_transact(
+            r#"[{:db/id "a" :eh/s "a" :eh/one "b" :eh/refs ["a"]} {:db/id "b" :eh/s "b"}]"#,
+        )
+        .unwrap();
+        let ids: JsonValue = serde_json::from_str(&r).unwrap();
+        let (a, b) = (ids["tempids"]["a"].clone(), ids["tempids"]["b"].clone());
+        assert_eq!(
+            export_edn(vec![a.as_i64().unwrap(), 999_999]).unwrap(),
+            format!("[\n  {{:db/id \"{a}\"\n   :eh/one {b}\n   :eh/refs [ \"{a}\" ]\n   :eh/s \"a\"}}\n]")
+        );
+        for query in [
+            "[:find ?e :where [?e :eh/s \"a\"]]",
+            "[:find [?e ...] :where [?e :eh/s \"a\"]]",
+            "[:find ?e . :where [?e :eh/s \"a\"]]",
+        ] {
+            let export = query_export_edn(query, JsonB(json!({}))).unwrap();
+            assert!(export.contains(":eh/s \"a\""), "{query}: {export}");
+        }
     }
 
     #[pg_test]
