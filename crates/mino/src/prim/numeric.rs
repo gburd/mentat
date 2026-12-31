@@ -266,11 +266,11 @@ impl Acc {
                 if x == 0 {
                     return Err(throw_type("division by zero"));
                 }
-                if self.iacc % x == 0 {
+                // None for the smallest long by -1, which doesn't fit in a long.
+                if self.iacc.checked_rem(x) == Some(0) {
                     self.iacc /= x;
                     Ok(())
                 } else {
-                    // Non-exact int/int -> reduced ratio.
                     let r = big::ratio(BigInt::from(self.iacc), BigInt::from(x))?;
                     self.set_from_ratio(r);
                     Ok(())
@@ -1262,6 +1262,11 @@ mod tests {
         assert_eq!(ev(&mut it, "(/ 1 3)"), "1/3");
         assert_eq!(ev(&mut it, "(/ 10 4)"), "5/2");
         assert_eq!(ev(&mut it, "(/ 2)"), "1/2");
+        // Too large for a long.
+        assert_eq!(
+            ev(&mut it, "(/ -9223372036854775808 -1)"),
+            "9223372036854775808N"
+        );
     }
 
     #[test]
