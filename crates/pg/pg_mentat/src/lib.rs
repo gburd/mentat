@@ -1608,6 +1608,61 @@ mod tests {
         assert!(e.contains("could not identify an equality operator"), "{e}");
     }
 
+    /// The upgrade from 1.22.0, where `public.=` was undefined, also works when
+    /// somebody has defined it, and leaves theirs as it is.
+    #[pg_test]
+    fn test_edn_operators_upgrade_keeps_a_users_operator() {
+        setup_test_db();
+        let script = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
+        let start = script.find("-- `=` and `<>` for mentat.edn").unwrap();
+        let section = script[start..].split("\n-- === ").next().unwrap();
+        let section = section.replace("@extschema@", "public");
+        let is = |sql: &str| Spi::get_one::<bool>(sql).unwrap().unwrap();
+        for (function, hashes) in [("", true), ("mentat.edn_eq", true), ("public.same", false)] {
+            // What a 1.22.0 database has.
+            Spi::run(
+                "DO $$ DECLARE o TEXT; BEGIN
+                     FOREACH o IN ARRAY '{mentat.edn_hash_ops USING hash,public.edn_hash_ops USING hash}'::text[] LOOP
+                         BEGIN
+                             EXECUTE 'ALTER EXTENSION pg_mentat DROP OPERATOR CLASS ' || o;
+                         EXCEPTION WHEN OTHERS THEN NULL; END;
+                         EXECUTE 'DROP OPERATOR CLASS IF EXISTS ' || o;
+                     END LOOP;
+                     FOREACH o IN ARRAY '{=,<>}'::text[] LOOP
+                         BEGIN
+                             EXECUTE 'ALTER EXTENSION pg_mentat DROP OPERATOR public.' || o || ' (mentat.edn, mentat.edn)';
+                         EXCEPTION WHEN OTHERS THEN NULL; END;
+                         EXECUTE 'DROP OPERATOR IF EXISTS public.' || o || ' (mentat.edn, mentat.edn)';
+                     END LOOP;
+                 END $$",
+            )
+            .unwrap();
+            if !function.is_empty() {
+                Spi::run(&format!(
+                    "CREATE OR REPLACE FUNCTION public.same(mentat.edn, mentat.edn) RETURNS bool
+                         IMMUTABLE LANGUAGE sql AS 'SELECT true';
+                     CREATE OPERATOR public.= (LEFTARG = mentat.edn, RIGHTARG = mentat.edn, FUNCTION = {function})"
+                ))
+                .unwrap();
+            }
+            Spi::run(&section).unwrap();
+            let used = if function.is_empty() {
+                "mentat.edn_eq"
+            } else {
+                function
+            };
+            assert!(is(&format!(
+                "SELECT oprcode = '{used}'::regproc FROM pg_operator
+                 WHERE oid = 'public.=(mentat.edn,mentat.edn)'::regoperator"
+            )));
+            assert!(is("SELECT '1'::mentat.edn OPERATOR(public.<>) '2'"));
+            let classes = Spi::get_one::<i64>(
+                "SELECT count(*) FROM pg_opclass WHERE opcintype = 'mentat.edn'::regtype",
+            );
+            assert_eq!(classes, Ok(Some(if hashes { 2 } else { 0 })), "{function}");
+        }
+    }
+
     /// ANALYZE, and so autovacuum, doesn't compare the documents of a column with
     /// each other. For this table that took 20 seconds in a debug build.
     #[pg_test]

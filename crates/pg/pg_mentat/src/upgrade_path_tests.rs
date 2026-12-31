@@ -84,10 +84,23 @@ fn the_1_22_0_edge_has_the_fresh_pg_gaps_helpers() {
     assert_eq!(defs(edge), defs(fresh));
 }
 
-/// The 1.22.0 -> 1.23.0 upgrade defines the mentat.edn operators as a fresh
-/// install does.
+/// The 1.22.0 -> 1.23.0 upgrade defines the mentat.edn operators and their
+/// classes as a fresh install does.
 #[test]
 fn the_1_23_0_edge_has_the_fresh_edn_operators() {
     let edge = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
-    assert!(edge.contains(include_str!("../sql/34_edn_operators.sql")));
+    let fresh: Vec<&str> = include_str!("../sql/34_edn_operators.sql")
+        .lines()
+        .filter(|l| !l.starts_with("--"))
+        .collect();
+    let fresh = fresh.join("\n");
+    let statements: Vec<_> = fresh
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(statements.len(), 4);
+    for s in statements {
+        assert!(edge.contains(s), "{s}");
+    }
 }

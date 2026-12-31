@@ -50,6 +50,8 @@ NOT_CALLS = {
     # search path (the parser handles them):
     "coalesce", "nullif", "greatest", "least", "extract", "position",
     "substring", "overlay", "trim", "treat", "xmlelement", "grouping",
+    # OPERATOR(schema.=) names an operator.
+    "operator",
 }
 SET_LOCAL = re.compile(r"\bSET\s+(LOCAL\s+)?search_path\b", re.I)
 # A call: an identifier not preceded by '.', '"' or a word char, followed by '('.
