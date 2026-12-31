@@ -303,14 +303,16 @@ impl Piece {
                 ..Piece::leaf(1, 4, 1)
             },
             Expr::Any { .. } => Piece::leaf(1, 4, 10),
-            Expr::Delegate { inner, .. } => {
+            Expr::Delegate { inner, casei } => {
                 let count = |class: &str| inner.matches(class).count() as u64;
                 let large = count("\\w") + count("\\W") + count("\\p") + count("\\P");
                 let digits = count("\\d") + count("\\D");
-                let states = LARGE_CLASS * large + 30 * digits + inner.len() as u64;
+                let size = LARGE_CLASS * large + 30 * digits + inner.len() as u64;
+                // A class such as `[a-z0-9-]` needs one state: each character is a byte.
+                let bytes = inner.is_ascii() && !inner.contains(['^', '\\', '(']) && !casei;
                 Piece {
-                    ranges: 2 * states + 100 * large,
-                    ..Piece::leaf(1, 4, 10 + states)
+                    ranges: 2 * size + 100 * large,
+                    ..Piece::leaf(1, 4, if bytes { 2 } else { 10 + size })
                 }
             }
             Expr::Literal { .. } => Piece::literal(std::slice::from_ref(expr)),
