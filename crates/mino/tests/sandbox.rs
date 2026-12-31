@@ -438,13 +438,14 @@ fn peak_rss() -> u64 {
         * 1024
 }
 
-/// Run one test of this file in a process of its own with `src` to evaluate, and
-/// return the most memory that process used.
+/// The most memory that a process of its own uses to evaluate `src` in `threads`
+/// threads, one after the other.
 #[cfg(target_os = "linux")]
-fn peak_of(src: &str) -> u64 {
+fn peak_of(src: &str, threads: u32) -> u64 {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "in_a_process_of_its_own", "--nocapture"])
         .env("MINO_TEST_SRC", src)
+        .env("MINO_TEST_THREADS", threads.to_string())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -459,13 +460,20 @@ fn in_a_process_of_its_own() {
     let Ok(src) = std::env::var("MINO_TEST_SRC") else {
         return;
     };
-    let (mut it, _) = limited();
-    // Don't take the machine down when the limit doesn't hold.
-    it.set_check_hook(Box::new(|| match peak_rss() {
-        peak if peak > 1024 * MB => Err(mino_rs::error::throw_str("too much memory")),
-        _ => Ok(()),
-    }));
-    let _ = it.eval_to_string(&src);
+    let threads = std::env::var("MINO_TEST_THREADS").unwrap().parse().unwrap();
+    for _ in 0..threads {
+        let src = src.clone();
+        let eval = move || {
+            let (mut it, _) = limited();
+            // Don't take the machine down when the limit doesn't hold.
+            it.set_check_hook(Box::new(|| match peak_rss() {
+                peak if peak > 1024 * MB => Err(mino_rs::error::throw_str("too much memory")),
+                _ => Ok(()),
+            }));
+            let _ = it.eval_to_string(&src);
+        };
+        std::thread::spawn(eval).join().unwrap();
+    }
     println!("\npeak={}", peak_rss());
 }
 
@@ -491,9 +499,22 @@ fn limited_scripts_use_limited_memory() {
             keep("(+' n i)")
         ),
     ] {
-        let peak = peak_of(&src);
+        let peak = peak_of(&src, 1);
         assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);
     }
+}
+
+/// A thread's interpreters are freed when it ends: 6 MB each.
+#[test]
+#[cfg(target_os = "linux")]
+fn threads_that_end_leave_no_interpreters_behind() {
+    let (one, many) = (peak_of("(+ 1 2)", 1), peak_of("(+ 1 2)", 30));
+    assert!(
+        many < one + 40 * MB,
+        "{} MB, then {} MB",
+        one / MB,
+        many / MB
+    );
 }
 
 /// A long loop doesn't pay for the names the interpreter makes for itself, nor

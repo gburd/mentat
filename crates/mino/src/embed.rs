@@ -265,6 +265,21 @@ impl Default for Interpreter {
 mod tests {
     use super::*;
 
+    /// An interpreter that a panic went through isn't used again.
+    #[test]
+    fn the_pool_takes_only_whole_interpreters() {
+        let pooled = || BOOTED.with(|pool| pool.borrow().len());
+        drop(Interpreter::sandboxed());
+        assert_eq!(pooled(), 1);
+        let caught = std::panic::catch_unwind(|| {
+            let mut it = Interpreter::sandboxed();
+            it.register_prim_fn("host/boom", |_, _| panic!("boom"));
+            it.eval("(host/boom)").is_ok()
+        });
+        assert!(caught.is_err());
+        assert_eq!(pooled(), 0);
+    }
+
     #[test]
     fn eval_to_string_basic() {
         let mut it = Interpreter::new();
