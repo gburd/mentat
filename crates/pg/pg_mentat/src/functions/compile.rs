@@ -187,8 +187,10 @@ pub(crate) struct Compiler<'q> {
     pub(crate) prefix: String,
     pub(crate) store_id: i64,
     pub(crate) store_name: String,
-    /// The store id's placeholder.
-    pub(crate) sid: String,
+    /// The placeholders of the store id and of the query's basis.
+    sid: String,
+    as_of: Option<String>,
+    since: Option<String>,
     cache: &'static SchemaCache,
     rules: &'q [Rule],
     tables: HashMap<String, RuleTable>,
@@ -214,6 +216,8 @@ impl<'q> Compiler<'q> {
     ) -> Self {
         let mut params = Params::default();
         let sid = params.bind(store_id);
+        let as_of = temporal.as_of.map(|t| params.bind(t));
+        let since = temporal.since.map(|t| params.bind(t));
         Compiler {
             params,
             temporal,
@@ -221,6 +225,8 @@ impl<'q> Compiler<'q> {
             store_id,
             store_name: store_name.to_string(),
             sid,
+            as_of,
+            since,
             cache: crate::cache::get_cache_for_store(store_name),
             rules,
             tables: HashMap::new(),
@@ -403,59 +409,59 @@ impl<'q> Compiler<'q> {
     /// basis has them: the current-state tables, or the log with Datomic's
     /// as-of and since meaning.  `history` reads the log itself, assertions
     /// and retractions.
-    pub(crate) fn datoms(&mut self, ty: Ty, attr: Option<i64>, history: bool) -> String {
-        let (prefix, sid, table) = (self.prefix.clone(), self.sid.clone(), ty.table());
-        let a = attr.map(|a| format!(" AND a = {a}")).unwrap_or_default();
-        let since = match self.temporal.since {
-            Some(s) => format!(" AND tx > {}", self.params.bind(s)),
-            None => String::new(),
-        };
-        if self.temporal.as_of.is_none() && !history {
-            return format!(
-                "SELECT e, a, v, tx, true AS added FROM {prefix}current_{table} \
-                 WHERE store_id = {sid}{since}{a}"
-            );
-        }
-        let as_of = self.temporal.as_of.map(|t| self.params.bind(t));
-        let until = |col: &str| match &as_of {
-            Some(p) => format!(" AND {col} <= {p}"),
-            None => String::new(),
-        };
-        let log = format!("{prefix}datoms_{table}_new");
-        if history {
-            return format!(
-                "SELECT e, a, v, tx, added FROM {log} WHERE store_id = {sid}{since}{}{a}",
-                until("tx")
-            );
-        }
-        format!(
-            "SELECT e, a, v, tx, added FROM {log} AS g WHERE store_id = {sid} AND added{since}{} \
-             AND NOT EXISTS (SELECT 1 FROM {log} AS r WHERE r.store_id = {sid} AND r.e = g.e \
-             AND r.a = g.a AND r.v = g.v AND NOT r.added AND r.tx > g.tx{}){a}",
-            until("tx"),
-            until("r.tx")
-        )
+    pub(crate) fn datoms(&self, ty: Ty, attr: Option<i64>, history: bool) -> String {
+        self.scan(ty, attr, history, "g.v")
     }
 
     /// The datoms of every type: `e`, `a`, `tx`, `added` and a mixed value.
-    fn all_datoms(&mut self, attr: Option<i64>, history: bool) -> String {
+    fn all_datoms(&self, attr: Option<i64>, history: bool) -> String {
         let arms: Vec<String> = Ty::ALL
             .into_iter()
-            .map(|ty| {
-                let columns: Vec<String> = Term::One("v".to_string(), ty)
-                    .columns(ColTy::Any)
-                    .into_iter()
-                    .zip(ColTy::Any.columns())
-                    .map(|(x, name)| format!("{x} AS {name}"))
-                    .collect();
-                let datoms = self.datoms(ty, attr, history);
-                format!(
-                    "SELECT e, a, {}, tx, added FROM ({datoms}) AS t",
-                    columns.join(", ")
-                )
+            .enumerate()
+            .map(|(i, ty)| {
+                let mut columns = Term::One("g.v".to_string(), ty).columns(ColTy::Any);
+                // The first arm of a UNION names its columns.
+                if i == 0 {
+                    for (x, name) in columns.iter_mut().zip(ColTy::Any.columns()) {
+                        x.push_str(&format!(" AS {name}"));
+                    }
+                }
+                self.scan(ty, attr, history, &columns.join(", "))
             })
             .collect();
         arms.join(" UNION ALL ")
+    }
+
+    /// [`Compiler::datoms`] with `value` for the value's columns.
+    fn scan(&self, ty: Ty, attr: Option<i64>, history: bool, value: &str) -> String {
+        let (prefix, sid, table) = (&self.prefix, &self.sid, ty.table());
+        let a = attr.map(|a| format!(" AND a = {a}")).unwrap_or_default();
+        let bound = |p: &Option<String>, op: &str, tx: &str| match p {
+            Some(p) => format!(" AND {tx} {op} {p}"),
+            None => String::new(),
+        };
+        let since = bound(&self.since, ">", "g.tx");
+        if self.as_of.is_none() && !history {
+            return format!(
+                "SELECT g.e, g.a, {value}, g.tx, true AS added FROM {prefix}current_{table} AS g \
+                 WHERE g.store_id = {sid}{since}{a}"
+            );
+        }
+        let log = format!("{prefix}datoms_{table}_new");
+        let rows = format!(
+            "SELECT g.e, g.a, {value}, g.tx, g.added FROM {log} AS g \
+             WHERE g.store_id = {sid}{since}{}{a}",
+            bound(&self.as_of, "<=", "g.tx")
+        );
+        if history {
+            return rows;
+        }
+        format!(
+            "{rows} AND g.added AND NOT EXISTS (SELECT 1 FROM {log} AS r \
+             WHERE r.store_id = {sid} AND r.e = g.e AND r.a = g.a AND r.v = g.v AND NOT r.added \
+             AND r.tx > g.tx{})",
+            bound(&self.as_of, "<=", "r.tx")
+        )
     }
 
     // ------------------------------------------------------------------
@@ -660,6 +666,12 @@ impl<'q> Compiler<'q> {
         for (place, col) in [(&p.entity, "e"), (&p.attribute, "a"), (&p.tx, "tx")] {
             let here = Term::One(format!("{d}.{col}"), Ty::Ref);
             match place {
+                // The datoms are read for this attribute only. A second
+                // condition on it would make the planner expect fewer rows.
+                PatternNonValuePlace::Variable(v) if col == "a" && attr.is_some() => {
+                    b.env.entry(v.to_string()).or_insert(here);
+                }
+                _ if col == "a" && attr.is_some() => {}
                 PatternNonValuePlace::Variable(v) => self.unify(b, v.as_str(), here)?,
                 PatternNonValuePlace::Entid(n) => {
                     self.equal_lit(b, here, &Lit::Exact(Scalar::Ref(*n)))?;

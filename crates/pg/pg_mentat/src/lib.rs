@@ -805,6 +805,8 @@ mod ident_upsert_tests;
 #[cfg(any(test, feature = "pg_test"))]
 pub mod infra_extensions_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod input_form_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod input_parameter_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod lookup_ref_tests;
@@ -868,6 +870,8 @@ mod query_join_tests;
 mod query_pattern_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod query_predicate_exhaustive_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod query_scope_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod ref_graph_tests;
 #[cfg(any(test, feature = "pg_test"))]

@@ -158,15 +158,15 @@ mod tests {
     fn test_temp_file_limit_error_names_the_guc() {
         setup();
         install_error_probe();
-        // A tiny work_mem forces the DISTINCT to spill; a 64kB temp limit
-        // then aborts it.
+        // Ordering by a computed value sorts all 6 million pairs, which a tiny
+        // work_mem spills; a 64kB temp limit then aborts it.
         Spi::run("SET LOCAL mentat.temp_file_limit = '64kB'").expect("guc");
         Spi::run("SET LOCAL work_mem = '64kB'").expect("guc");
         Spi::run("SET LOCAL mentat.enable_optimizer_hints = off").expect("guc");
         Spi::run("SET LOCAL max_parallel_workers_per_gather = 0").expect("guc");
-        Spi::run("SET LOCAL enable_hashagg = off").expect("guc");
         let err = error_of(
-            "SELECT edn_q('[:find ?x ?y :where [?a :qr/s ?x] [?b :qr/s ?y]]', '{\"limit\": 1}')",
+            "SELECT edn_q('[:find ?a ?b :where [?a :qr/n ?x] [?b :qr/n ?y] [(+ ?x ?y) ?z] \
+             :order ?z]', '{}')",
         );
         assert!(err.contains("mentat.temp_file_limit = 64kB"), "{err}");
         assert!(

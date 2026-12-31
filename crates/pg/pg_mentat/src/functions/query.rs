@@ -1592,7 +1592,7 @@ mod tests {
                 since,
                 history: false,
             };
-            let mut c = Compiler::new("\"mentat_s\".", "default", 0, &temporal, &[]);
+            let c = Compiler::new("\"mentat_s\".", "default", 0, &temporal, &[]);
             for ty in Ty::ALL {
                 for history in [false, true] {
                     let sql = c.datoms(ty, None, history);
