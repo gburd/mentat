@@ -1478,6 +1478,14 @@ mod tests {
             &format!("[[:db/add {e} :s/other 2] [:db/add {e} :s/n 7]]"),
         );
         assert_eq!(listen(4).0, [1, 2, 1, 5, 6, 5, 5, 7]);
+        // An old snapshot can hide what an attribute is called now, so such a transaction
+        // always notifies.
+        for (level, n) in [("REPEATABLE READ", 4), ("SERIALIZABLE", 5)] {
+            on("cw_a", &format!("BEGIN ISOLATION LEVEL {level}"));
+            r.t("cw_a", &format!("[[:db/add {e} :s/other {n}]]"));
+            on("cw_a", "COMMIT");
+        }
+        assert_eq!(listen(4).0, [1, 2, 1, 5, 6, 5, 5, 7, 7, 7]);
         // But not if a trigger of the user's writes to the store as well.
         on(
             "cw_a",
@@ -1491,7 +1499,7 @@ mod tests {
              FOR EACH STATEMENT EXECUTE FUNCTION mentat_cw_sub.also()",
         );
         r.t("cw_a", &format!("[[:db/add {e} :s/other 3]]"));
-        assert_eq!(listen(2).0, [1, 2, 1, 5, 6, 5, 5, 7, 7]);
+        assert_eq!(listen(2).0, [1, 2, 1, 5, 6, 5, 5, 7, 7, 7, 7]);
         r.finish();
     }
 }

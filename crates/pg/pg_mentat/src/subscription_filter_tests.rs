@@ -232,6 +232,35 @@ mod tests {
             entity("x")
         ));
 
+        // The repairs of the current state. An entity loses its value there. The rebuild
+        // brings it back, or the repair, if it had been retracted once.
+        for (repair, history) in [
+            (
+                "SELECT mentat.rebuild_current_projection(store_id) FROM mentat.stores \
+                  WHERE store_name = 'sf'",
+                &["[{:s/id \"r1\" :s/m 41}]"][..],
+            ),
+            (
+                "SELECT mentat.repair_tx_order('sf', false, 'log')",
+                &[
+                    "[{:s/id \"r2\" :s/m 42}]",
+                    "[[:db/retract [:s/id \"r2\"] :s/m 42]]",
+                    "[[:db/add [:s/id \"r2\"] :s/m 42]]",
+                ],
+            ),
+        ] {
+            for edn in history {
+                c.t(edn);
+            }
+            run("DELETE FROM mentat_sf.current_long WHERE v IN (41, 42)");
+            c.sql("DELETE FROM mentat_sf.datoms WHERE false");
+            let missing = QUERIES.iter().position(|q| q.contains("missing?"));
+            let missing = missing.expect("a query that hears of it");
+            let before = c.changes[missing];
+            c.sql(repair);
+            assert_eq!(c.changes[missing], before + 1, "{repair}");
+        }
+
         for (query, n) in QUERIES.iter().zip(&c.changes) {
             assert!(*n >= 3, "only {n} changes of the result of {query}");
         }
