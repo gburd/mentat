@@ -32,6 +32,8 @@ pub struct Cost {
     pub optimize: bool,
     /// The most instructions that it may have for `fancy-regex`.
     pub instructions: usize,
+    /// The pieces that `fancy-regex` hands to the `regex` crate.
+    pub parts: u64,
     whole: Piece,
 }
 
@@ -59,6 +61,8 @@ impl Cost {
             let mut copies = Copies::default();
             copies.count(expr, &groups.called);
             memory = memory.saturating_add(300 * copies.nodes);
+            // They take up to five times as much while they run.
+            memory = memory.saturating_add(whole.parts.saturating_mul(1 << 16));
         }
         // Rewriting takes time in proportion to the square of the repeats, and
         // makes `A\KB` a plain pattern.
@@ -69,6 +73,7 @@ impl Cost {
             memory: memory.saturating_add(200 * source.len() as u64),
             optimize: source.len() <= 4096 && !expr.has_descendant_or_self(keeps_out),
             instructions: if calls { 1000 } else { 10_000 },
+            parts: whole.parts,
             whole,
         }
     }
@@ -87,7 +92,7 @@ impl Cost {
     /// The `regex` crate has engines that are a thousand times faster than this,
     /// but falls back to one that isn't when the text defeats them.
     pub fn pass(&self, bytes: usize) -> u64 {
-        nanoseconds(self.whole.positions, self.whole.groups, bytes)
+        self.whole.pass().saturating_mul(bytes as u64)
     }
 
     /// The most nanoseconds for one byte of the text if a DFA of a plain pattern
@@ -99,10 +104,9 @@ impl Cost {
     /// The most nanoseconds that backtracking in a text of `bytes` bytes goes on
     /// after one look at it and before the next or the next branch.
     pub fn step(&self, bytes: usize) -> u64 {
-        let far = nanoseconds(self.whole.far, self.whole.groups, bytes);
+        let far = self.whole.far.saturating_mul(bytes as u64);
         // No further than the end of a short text.
-        let all = (2 * bytes as u64 + 8).saturating_mul(self.whole.positions);
-        let near = nanoseconds(self.whole.near.min(all), self.whole.groups, 1);
+        let near = self.whole.near.min(self.pass(2 * bytes + 8));
         // The end of an atomic group looks for each position saved in it among
         // those that it has seen.
         let cut = (self.stack(bytes) / 16).saturating_mul(self.whole.looped / 2);
@@ -136,12 +140,6 @@ impl Cost {
     }
 }
 
-fn nanoseconds(positions: u64, groups: u64, bytes: usize) -> u64 {
-    positions
-        .saturating_mul(20 + 2 * groups)
-        .saturating_mul(bytes as u64)
-}
-
 /// `A` and `B`, for the pattern `A(?=B)` if both are plain. The `regex` crate has
 /// no lookahead, but can run `(A)B`.
 fn hoist<'a>(expr: &'a Expr, groups: &mut Groups) -> Option<(&'a [Expr], &'a Expr)> {
@@ -164,10 +162,15 @@ struct Piece {
     /// Its characters and assertions, with each repeat written out as the
     /// `regex` crate gets it: 8 for `(?:ab{3}){2}`.
     positions: u64,
+    /// The states that the `regex` crate has between the positions, for its groups,
+    /// alternatives and repeats. A pass can go through all of them after each byte.
+    between: u64,
     /// The most bytes from where it starts that decide its match, lookahead
     /// included. `usize::MAX` if there is no bound.
     reach: usize,
     groups: u64,
+    /// See [`Cost::parts`]. Only for a piece that isn't plain.
+    parts: u64,
     /// About how many states the `regex` crate has for it. Compiling takes 500
     /// bytes for each, and as much for a node of a pattern that backtracks.
     states: u64,
@@ -182,9 +185,9 @@ struct Piece {
     /// one time around a loop.
     saves: u64,
     looped: u64,
-    /// The most positions in a plain piece of a pattern that backtracks if the
-    /// piece can go on to the end of the text, and the most positions times
-    /// bytes if it can't.
+    /// The most nanoseconds that a plain piece of a pattern that backtracks takes:
+    /// for each byte if the piece can go on to the end of the text, and for all of
+    /// its reach if it can't.
     far: u64,
     near: u64,
     /// The most steps that backtracking takes in it without a look at the text,
@@ -199,8 +202,10 @@ struct Piece {
 const EMPTY: Piece = Piece {
     plain: true,
     positions: 0,
+    between: 0,
     reach: 0,
     groups: 0,
+    parts: 0,
     states: 1,
     ranges: 0,
     compared: 0,
@@ -221,7 +226,7 @@ const ANY_LENGTH: Piece = Piece {
     positions: 1,
     reach: usize::MAX,
     states: 10,
-    far: 1,
+    far: 20,
     steps: 1,
     ..EMPTY
 };
@@ -237,6 +242,13 @@ impl Piece {
             looks: true,
             ..EMPTY
         }
+    }
+
+    /// The most nanoseconds for each byte that the `regex` crate goes over.
+    fn pass(&self) -> u64 {
+        self.positions
+            .saturating_mul(20 + 2 * self.groups)
+            .saturating_add(self.between.saturating_mul(10))
     }
 
     fn of(expr: &Expr, groups: &mut Groups) -> Piece {
@@ -266,7 +278,7 @@ impl Piece {
                 Piece::leaf(val.len(), 4 * val.len(), states)
             }
             Expr::Concat(_) => Piece::all(pieces, true),
-            Expr::Alt(_) => {
+            Expr::Alt(alternatives) => {
                 let (mut looks, mut empty) = (true, false);
                 let pieces = pieces.inspect(|piece| {
                     looks &= piece.looks;
@@ -274,11 +286,14 @@ impl Piece {
                 });
                 let mut all = Piece::all(pieces, true);
                 (all.looks, all.empty) = (looks, empty);
+                all.between = all.between.saturating_add(alternatives.len() as u64);
+                all.parts += alternatives.len() as u64;
                 all.node(2)
             }
             Expr::Group(_) => {
                 let mut all = Piece::all(pieces, true).node(3);
                 all.groups += 1;
+                all.between = all.between.saturating_add(2);
                 all
             }
             Expr::Repeat { lo, hi, .. } => Piece::all(pieces, true).repeated(*lo, *hi),
@@ -304,7 +319,7 @@ impl Piece {
             | Expr::ContinueFromPreviousMatchEnd
             | Expr::BackrefExistsCondition { .. }
             | Expr::BacktrackingControlVerb(_) => Piece {
-                far: 13,
+                far: 260,
                 saves: 2,
                 fails_unseen: true,
                 ..ANY_LENGTH
@@ -313,7 +328,7 @@ impl Piece {
                 let all = Piece::all(pieces, false).node(4);
                 Piece {
                     reach: usize::MAX,
-                    far: all.far.max(all.positions).max(1),
+                    far: all.far.max(all.pass()).max(20),
                     // Not every branch of a condition does.
                     looks: false,
                     empty: true,
@@ -329,18 +344,26 @@ impl Piece {
         // The `regex` crate gets plain neighbours together.
         let mut together = EMPTY;
         let mut all = Piece { plain, ..EMPTY };
-        let mut last = EMPTY;
+        let mut last = Piece {
+            plain: false,
+            ..EMPTY
+        };
         for piece in pieces {
+            let part = u64::from(piece.plain && !last.plain);
             let compared = last.ranges.saturating_mul(piece.ranges);
             if piece.plain {
                 together.positions = together.positions.saturating_add(piece.positions);
+                together.between = together.between.saturating_add(piece.between);
+                together.groups += piece.groups;
                 together.reach = together.reach.saturating_add(piece.reach);
             }
             all = Piece {
                 plain: all.plain && piece.plain,
                 positions: all.positions.saturating_add(piece.positions),
+                between: all.between.saturating_add(piece.between),
                 reach: all.reach.saturating_add(piece.reach),
                 groups: all.groups + piece.groups,
+                parts: all.parts + piece.parts + part,
                 states: all.states.saturating_add(piece.states),
                 ranges: all.ranges.saturating_add(piece.ranges),
                 compared: (all.compared)
@@ -357,13 +380,16 @@ impl Piece {
             };
             last = piece;
         }
+        if all.plain {
+            all.parts = 0;
+        }
         // `fancy-regex` can turn `X+Y?X+` into `X+(?:YX+|X)`.
-        let positions = together.positions.saturating_mul(2);
+        let pass = together.pass().saturating_mul(2);
         if together.reach == usize::MAX {
-            all.far = all.far.max(positions);
+            all.far = all.far.max(pass);
         } else {
             let bytes = together.reach as u64 + 4;
-            all.near = all.near.max(positions.saturating_mul(bytes));
+            all.near = all.near.max(pass.saturating_mul(bytes));
         }
         all
     }
@@ -380,6 +406,7 @@ impl Piece {
         // An endless repeat is one more loop at the end.
         let times = if hi == usize::MAX { lo } else { hi }.max(1) as u64;
         self.positions = self.positions.saturating_mul(times);
+        self.between = self.between.saturating_add(1).saturating_mul(times);
         self.states = self.states.saturating_mul(times);
         self.reach = match hi {
             usize::MAX => usize::MAX,
@@ -501,7 +528,7 @@ impl<'a> Groups<'a> {
         let mut piece = Piece::of(self.called[group], self).node(4);
         self.depth -= 1;
         piece.plain = false;
-        piece.far = piece.far.max(2 * piece.positions);
+        piece.far = piece.far.max(piece.pass().saturating_mul(2));
         piece.groups = 0;
         self.known[group] = Some(piece);
         piece

@@ -288,6 +288,8 @@ fn a_slow_regex_can_be_cancelled() {
         ("(?:(?:(?:(?>)){255}){255}){20}(a)\\1", a(4)),
         // Each byte needs a new state of the DFA that goes back to the start.
         ("^(?i)(?:\\pL{1,100})*$", "𐐷".repeat(1 << 18)),
+        // Groups that take no text take time.
+        (&format!("(?:{}.)*", "(|)".repeat(300)), a(1 << 19)),
         // It takes long to compile.
         (&"a*".repeat(1 << 16), a(4)),
         // The ranges of all classes are compared.
@@ -449,6 +451,12 @@ fn a_refused_pattern_says_why() {
             "aaaa",
             "more memory than the heap limit",
         ),
+        // Parts that the regex crate runs one by one.
+        (
+            (0..1000).map(|i| format!("(?!a*b{i})")).collect(),
+            "aaaa",
+            "more memory than the heap limit",
+        ),
         // The groups of all times around a loop.
         (
             format!("(?:(?=a){}a{})*$", "(".repeat(20), ")".repeat(20)),
@@ -602,13 +610,14 @@ fn peak_rss() -> u64 {
 }
 
 /// The most memory that a process of its own uses to evaluate `src` in `threads`
-/// threads, one after the other.
+/// threads, one after the other, with `steps` steps each.
 #[cfg(target_os = "linux")]
-fn peak_of(src: &str, threads: u32) -> u64 {
+fn peak_of(src: &str, threads: u32, steps: u64) -> u64 {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "in_a_process_of_its_own", "--nocapture"])
         .env("MINO_TEST_SRC", src)
         .env("MINO_TEST_THREADS", threads.to_string())
+        .env("MINO_TEST_STEPS", steps.to_string())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -624,10 +633,16 @@ fn in_a_process_of_its_own() {
         return;
     };
     let threads = std::env::var("MINO_TEST_THREADS").unwrap().parse().unwrap();
+    let steps = std::env::var("MINO_TEST_STEPS").unwrap().parse().unwrap();
     for _ in 0..threads {
         let src = src.clone();
         let eval = move || {
             let (mut it, _) = limited();
+            it.set_limits(Limits {
+                steps: Some(steps),
+                heap_bytes: Some(64 * MB),
+                depth: Some(500),
+            });
             // Don't take the machine down when the limit doesn't hold.
             it.set_check_hook(Box::new(|| match peak_rss() {
                 peak if peak > 1024 * MB => Err(mino_rs::error::throw_str("too much memory")),
@@ -670,14 +685,22 @@ fn limited_scripts_use_limited_memory() {
            (re-find (re-pattern (str \"(\" (many 20000 \"a\") \")\" (many 100 \"(?!c)\\\\1\"))) \"a\"))"
             .into(),
     ] {
-        let peak = peak_of(&src, 1);
+        let peak = peak_of(&src, 1, 10_000_000);
         assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);
     }
+    // Each part of a pattern that the regex crate runs has a cache of its own. A
+    // debug build needs many times the steps of a release build to fill them.
+    let src = "(let [ab (fn [i] (if (< (mod (* i i i) 16381) 8190) \"a\" \"b\"))
+                     part (fn [i] (str \"(?!(?:a|b)*a(?:a|b){12}[^a-c\" (char (+ 20000 i)) \"])\"))
+                     pattern (str (clojure.string/join (map part (range 450))) \"a\")]
+                 (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))";
+    let peak = peak_of(src, 1, 1_000_000_000);
+    assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);
     // A list that is too large is refused before it is made: here one of the 2.6
     // million characters of a string, which took 490 MB.
     let src = "(let [s (loop [i 0 s \"kkkkk\"] (if (< i 19) (recur (inc i) (str s s)) s))] \
                  (count (rest s)))";
-    let peak = peak_of(src, 1);
+    let peak = peak_of(src, 1, 10_000_000);
     assert!(peak < 100 * MB, "{src}: {} MB", peak / MB);
 }
 
@@ -685,7 +708,7 @@ fn limited_scripts_use_limited_memory() {
 #[test]
 #[cfg(target_os = "linux")]
 fn threads_that_end_leave_no_interpreters_behind() {
-    let (one, many) = (peak_of("(+ 1 2)", 1), peak_of("(+ 1 2)", 30));
+    let (one, many) = (peak_of("(+ 1 2)", 1, 1000), peak_of("(+ 1 2)", 30, 1000));
     assert!(
         many < one + 40 * MB,
         "{} MB, then {} MB",

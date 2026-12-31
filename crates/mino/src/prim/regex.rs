@@ -184,6 +184,8 @@ fn build(source: &str, cost: &Cost, ctx: &str) -> Result<Engine, Throw> {
     let regex = fancy_regex::RegexBuilder::new(source)
         .optimize(cost.optimize)
         .max_prog_size(cost.instructions)
+        // Its default, 2 MB, if that isn't too much for all of them.
+        .delegate_dfa_size_limit((2 << 20).min((32 << 20) / cost.parts.max(1) as usize))
         // Its default, a million, if that isn't too many.
         .backtrack_limit(branches.min(1_000_000))
         .build();
