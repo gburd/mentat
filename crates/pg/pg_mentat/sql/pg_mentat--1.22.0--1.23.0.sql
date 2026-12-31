@@ -73,6 +73,21 @@ CREATE FUNCTION mentat."repair_tx_order"(
 STRICT LANGUAGE c
 AS 'MODULE_PATHNAME', 'repair_tx_order_wrapper';
 
+-- src/functions/subscriptions.rs
+CREATE FUNCTION mentat."restore_triggers"() RETURNS bigint
+STRICT LANGUAGE c
+AS 'MODULE_PATHNAME', 'restore_triggers_wrapper';
+
+-- The function of each subscription is the user's, not the extension's, so this
+-- script can't replace it.
+DO $subs$
+BEGIN
+    IF EXISTS (SELECT 1 FROM mentat.subscriptions) THEN
+        RAISE WARNING 'pg_mentat upgrade: run SELECT mentat.restore_triggers() now. Until then, a subscription can miss a change when several sessions write.';
+    END IF;
+END
+$subs$;
+
 -- sql/23_operational_accessors.sql
 CREATE OR REPLACE FUNCTION mentat.current(p_e BIGINT, p_a BIGINT, p_store BIGINT DEFAULT 0)
 RETURNS TEXT

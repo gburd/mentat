@@ -1,5 +1,7 @@
 use crate::error::MentatError;
-use crate::functions::materialized_views::validate_view_store;
+use crate::functions::materialized_views::{
+    create_datoms_trigger, create_refresh_trigger, validate_view_name, validate_view_store,
+};
 use crate::functions::store_management::{get_schema_for_store, quote_ident};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
@@ -179,6 +181,10 @@ fn dollar_tag(body: &str) -> String {
         .expect("some tag is free")
 }
 
+/// What a token-only subscription's trigger function has where others have
+/// "IF false". `restore_triggers` looks for it.
+const TOKEN_ONLY_TEST: &str = "IF true OR pg_catalog.octet_length(payload)";
+
 /// Generate the SQL for the trigger function that re-evaluates a Datalog query
 /// after a write and issues NOTIFY.
 ///
@@ -211,7 +217,11 @@ fn trigger_function_sql(
     let var_name = format!("mentat.sub_sent_{}", subscription_name);
     let count_name = format!("mentat.sub_count_{}", subscription_name);
 
-    let token_only = if token_only { "true" } else { "false" };
+    let token_only_test = if token_only {
+        TOKEN_ONLY_TEST.to_string()
+    } else {
+        TOKEN_ONLY_TEST.replace("true", "false")
+    };
     let body = format!(
         r"
 DECLARE
@@ -244,7 +254,7 @@ BEGIN
         payload := result_json::TEXT;
         -- PostgreSQL's NOTIFY payload limit (NOTIFY_PAYLOAD_MAX_LENGTH): over
         -- it pg_notify raises, and the write would fail with it (#400).
-        IF {token_only} OR pg_catalog.octet_length(payload) >=
+        {token_only_test} >=
                pg_catalog.current_setting('block_size')::INT
              - pg_catalog.current_setting('max_identifier_length')::INT - 129 - 32 THEN
             -- '<schema>:<tx>' of this transaction's last t() / edn_t()
@@ -284,21 +294,26 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS {tag}{body}{tag};
     )
 }
 
-/// Generate the SQL for the trigger that fires the subscription function.
-fn trigger_sql(schema: &str, subscription_name: &str) -> String {
-    let trigger_name = format!("mentat_sub_trg_{}", subscription_name);
-    let func_name = format!("{}.mentat_sub_{}", schema, subscription_name);
-
-    format!(
-        r"
-CREATE OR REPLACE TRIGGER {trigger_name}
-    AFTER INSERT OR UPDATE OR DELETE ON {schema}.datoms
-    FOR EACH STATEMENT
-    EXECUTE FUNCTION {func_name}();
-",
-        trigger_name = trigger_name,
-        schema = schema,
-        func_name = func_name,
+/// Create a subscription's trigger function and trigger, or renew them.
+fn create_subscription_trigger(
+    store_name: &str,
+    subscription_name: &str,
+    query: &str,
+    token_only: bool,
+) -> Result<(), pgrx::spi::SpiError> {
+    let quoted_schema = quote_ident(&get_schema_for_store(store_name));
+    Spi::run(&trigger_function_sql(
+        &quoted_schema,
+        subscription_name,
+        &channel_name(subscription_name),
+        query,
+        &crate::functions::query::ext_qualified("pg_mentat", "q"),
+        token_only,
+    ))?;
+    create_datoms_trigger(
+        &quoted_schema,
+        &format!("mentat_sub_trg_{subscription_name}"),
+        &format!("mentat_sub_{subscription_name}"),
     )
 }
 
@@ -420,35 +435,14 @@ fn subscribe_impl(
         );
     }
 
-    let schema = get_schema_for_store(store_name);
-    let quoted_schema = quote_ident(&schema);
-    let channel = channel_name(subscription_name);
-
-    // Create the trigger function
-    let q_fn = crate::functions::query::ext_qualified("pg_mentat", "q");
-    let func_sql = trigger_function_sql(
-        &quoted_schema,
-        subscription_name,
-        &channel,
-        query,
-        &q_fn,
-        token_only,
-    );
-    Spi::run(&func_sql)?;
-
-    // Create the trigger on the datoms table.
-    // The datoms table may be partitioned; for the default store the trigger
-    // goes on mentat.datoms (the parent). PostgreSQL propagates statement-level
-    // triggers to partitions automatically when using AFTER ... FOR EACH STATEMENT.
-    let trg_sql = trigger_sql(&quoted_schema, subscription_name);
-    Spi::run(&trg_sql)?;
+    create_subscription_trigger(store_name, subscription_name, query, token_only)?;
 
     // Quoted when it has capitals: an unquoted LISTEN folds to lower case,
     // and pg_notify's channel does not.
     Ok(format!(
         "Subscription '{}' created. LISTEN {} to receive notifications.",
         subscription_name,
-        quote_ident(&channel)
+        quote_ident(&channel_name(subscription_name))
     ))
 }
 
@@ -505,6 +499,98 @@ pub fn unsubscribe(
         "Subscription '{}' removed from store '{}'.",
         subscription_name, store_name
     ))
+}
+
+/// Make the triggers of every subscription and `on_write` view again, and renew
+/// their functions. Returns how many subscriptions and views have theirs.
+///
+/// Run it after restoring a dump: the default store's triggers are on
+/// `mentat.datoms`, which belongs to the extension, so pg_dump leaves them out.
+/// Run it once after an upgrade too, for the functions of this version. It leaves
+/// out, with a WARNING, what it can't restore.
+#[pg_extern(schema = "mentat")]
+fn restore_triggers() -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
+    // With its function's body, the only record of token_only. NULL: it has none.
+    let subscriptions = rows_of(
+        "SELECT s.store_name, s.name, s.query, \
+                (SELECT p.prosrc FROM pg_catalog.pg_proc p \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                   JOIN mentat.stores st ON st.schema_name = n.nspname \
+                  WHERE st.store_name = s.store_name AND p.pronargs = 0 \
+                    AND p.proname = pg_catalog.lower('mentat_sub_' || s.name)::pg_catalog.name) \
+           FROM mentat.subscriptions s ORDER BY s.id",
+    )?;
+    // With the view, NULL if it is gone, and an older view that has the same trigger.
+    let views = rows_of(
+        "SELECT v.store_name, v.view_name, \
+                (SELECT c.relname::text FROM pg_catalog.pg_class c \
+                   JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                   JOIN mentat.stores st ON st.schema_name = n.nspname \
+                  WHERE st.store_name = v.store_name AND c.relname = v.view_name \
+                    AND c.relkind = 'm'), \
+                (SELECT pg_catalog.min(o.view_name) FROM mentat.materialized_views o \
+                  WHERE o.store_name = v.store_name AND o.refresh_policy = 'on_write' \
+                    AND o.id < v.id \
+                    AND pg_catalog.lower('mentat_matview_refresh_' || o.view_name)::pg_catalog.name \
+                      = pg_catalog.lower('mentat_matview_refresh_' || v.view_name)::pg_catalog.name) \
+           FROM mentat.materialized_views v WHERE v.refresh_policy = 'on_write' ORDER BY v.id",
+    )?;
+
+    let mut restored = 0;
+    for [store, name, query, body] in subscriptions {
+        let (store, name) = (store.unwrap_or_default(), name.unwrap_or_default());
+        validate_view_store(&store)?;
+        validate_subscription_name_chars(&name)?;
+        // Without the body, a guess could send results to roles that must not
+        // see them.
+        let Some(body) = body else {
+            warning!(
+                "subscription '{name}' of store '{store}' has no trigger function: run \
+                 unsubscribe('{store}', '{name}'), and subscribe() again"
+            );
+            continue;
+        };
+        // The query is in the body too, before the test.
+        let token_only = body
+            .rfind("OR pg_catalog.octet_length(payload)")
+            .is_some_and(|at| body[..at].ends_with("IF true "));
+        create_subscription_trigger(&store, &name, &query.unwrap_or_default(), token_only)?;
+        restored += 1;
+    }
+    for [store, name, view, same_trigger] in views {
+        let (store, name) = (store.unwrap_or_default(), name.unwrap_or_default());
+        validate_view_store(&store)?;
+        validate_view_name(&name)?;
+        // Its trigger would make every write to the store fail.
+        if view.is_none() {
+            warning!(
+                "materialized view '{name}' of store '{store}' does not exist: run \
+                 drop_matview('{store}', '{name}'), and materialize() again"
+            );
+            continue;
+        }
+        if let Some(other) = same_trigger {
+            warning!(
+                "on_write views '{other}' and '{name}' of store '{store}' share one trigger, \
+                 which refreshes only '{other}': run drop_matview('{store}', '{name}') and \
+                 restore_triggers(), and materialize() it under another name"
+            );
+            continue;
+        }
+        create_refresh_trigger(&quote_ident(&get_schema_for_store(&store)), &name)?;
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+/// The rows of a query with four text columns.
+fn rows_of(sql: &str) -> Result<Vec<[Option<String>; 4]>, pgrx::spi::SpiError> {
+    Spi::connect(|client| {
+        client
+            .select(sql, None, &[])?
+            .map(|r| Ok([r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]))
+            .collect()
+    })
 }
 
 /// List all active subscriptions, optionally filtered by store.
@@ -734,15 +820,6 @@ mod tests {
                 "{sql}"
             );
         }
-    }
-
-    #[test]
-    fn test_trigger_sql_format() {
-        let sql = trigger_sql("mentat", "test_sub");
-        assert!(sql.contains("mentat_sub_trg_test_sub"));
-        assert!(sql.contains("AFTER INSERT OR UPDATE OR DELETE"));
-        assert!(sql.contains("FOR EACH STATEMENT"));
-        assert!(sql.contains("mentat.datoms"));
     }
 
     #[test]

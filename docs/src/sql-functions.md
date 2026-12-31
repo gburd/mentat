@@ -453,6 +453,25 @@ store. The listener re-runs the query itself, with its
 own privileges. The channel name, and so the subscription name, is still
 visible to every listener.
 
+### `mentat.restore_triggers()`
+
+Make the triggers of all subscriptions and `on_write` views again, and renew
+their functions. Returns how many subscriptions and views have theirs, and
+says in a WARNING which ones it can't restore. Since 1.23.0. Run it
+
+- after restoring a dump. The default store's triggers are on `mentat.datoms`,
+  which belongs to the extension, so `pg_dump` leaves them out. Until then its
+  subscriptions send nothing and its `on_write` views keep their old rows;
+- once after `ALTER EXTENSION pg_mentat UPDATE`, for the functions of the new
+  version.
+
+```sql
+SELECT mentat.restore_triggers();
+```
+
+The caller must own the functions (whoever called `subscribe` and
+`materialize`), or be a superuser.
+
 ### `mentat.unsubscribe(store, name)`
 
 Remove a subscription.
@@ -470,7 +489,8 @@ refreshes it, by running the whole query again.
 
 The name of an `on_write` view has at most 40 characters, and can't differ from
 another one of the store only in case (since 1.23.0): two such views shared one
-trigger, so one of them was never refreshed.
+trigger, so one of them was never refreshed. `restore_triggers()` names the
+views from before that do.
 
 ```sql
 SELECT mentat.materialize('default', 'active_users',

@@ -44,7 +44,7 @@ pub(crate) fn validate_view_store(store_name: &str) -> Result<(), MentatError> {
 /// - Must be <= 58 characters
 /// - Must start with a letter or underscore
 /// - Must contain only letters, digits, and underscores
-fn validate_view_name(name: &str) -> Result<(), MentatError> {
+pub(crate) fn validate_view_name(name: &str) -> Result<(), MentatError> {
     if name.is_empty() {
         return Err(MentatError::InvalidQuery {
             message: "View name cannot be empty.".to_string(),
@@ -106,7 +106,8 @@ fn validate_refresh_policy(policy: &str) -> Result<(), MentatError> {
 // ---------------------------------------------------------------------------
 
 /// Refuse an `on_write` view whose trigger another one has already: their names
-/// fold to lower case. Views of 1.22 and before can share one.
+/// fold to lower case. Views of 1.22 and before can share one (`restore_triggers`
+/// says which).
 fn check_on_write_name(store_name: &str, view_name: &str) -> Result<(), BoxErr> {
     let refuse = |message: String| {
         Err(MentatError::InvalidQuery {
@@ -187,36 +188,40 @@ $$;
     )
 }
 
-/// Generate the SQL for the trigger that fires the refresh function.
-fn refresh_trigger_sql(schema: &str, view_name: &str) -> String {
-    let trigger_name = format!("mentat_matview_trg_{}", view_name);
-    let func_name = format!("{}.mentat_matview_refresh_{}", schema, view_name);
-
-    format!(
-        r"
-CREATE OR REPLACE TRIGGER {trigger_name}
-    AFTER INSERT OR UPDATE OR DELETE ON {schema}.datoms
-    FOR EACH STATEMENT
-    EXECUTE FUNCTION {func_name}();
-",
-        trigger_name = trigger_name,
-        schema = schema,
-        func_name = func_name,
-    )
+/// Create the trigger that calls `func_name` after each write to the store in the
+/// (quoted) schema, unless it is there. Names fold to lower case and are cut at 63
+/// characters. Not CREATE OR REPLACE TRIGGER, which needs PostgreSQL 14.
+pub(crate) fn create_datoms_trigger(
+    schema: &str,
+    trigger_name: &str,
+    func_name: &str,
+) -> Result<(), pgrx::spi::SpiError> {
+    let exists: Option<bool> = Spi::get_one_with_args(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
+          WHERE tgrelid = $1::pg_catalog.regclass \
+            AND tgname = pg_catalog.lower($2)::pg_catalog.name)",
+        &[format!("{schema}.datoms").into(), trigger_name.into()],
+    )?;
+    if exists == Some(true) {
+        return Ok(());
+    }
+    Spi::run(&format!(
+        "CREATE TRIGGER {trigger_name} AFTER INSERT OR UPDATE OR DELETE ON {schema}.datoms \
+         FOR EACH STATEMENT EXECUTE FUNCTION {schema}.{func_name}()"
+    ))
 }
 
-/// Create the refresh trigger for a materialized view (on_write policy).
-fn create_refresh_trigger(
+/// Create the refresh function and trigger of an `on_write` view, or renew them.
+pub(crate) fn create_refresh_trigger(
     schema: &str,
     view_name: &str,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let func_sql = refresh_trigger_function_sql(schema, view_name);
-    Spi::run(&func_sql)?;
-
-    let trg_sql = refresh_trigger_sql(schema, view_name);
-    Spi::run(&trg_sql)?;
-
-    Ok(())
+) -> Result<(), pgrx::spi::SpiError> {
+    Spi::run(&refresh_trigger_function_sql(schema, view_name))?;
+    create_datoms_trigger(
+        schema,
+        &format!("mentat_matview_trg_{view_name}"),
+        &format!("mentat_matview_refresh_{view_name}"),
+    )
 }
 
 /// Drop the refresh trigger and function for a materialized view.
@@ -659,15 +664,6 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("EXECUTE pg_catalog.format("), "{sql}");
-    }
-
-    #[test]
-    fn test_refresh_trigger_sql_format() {
-        let sql = refresh_trigger_sql("mentat", "people_cache");
-        assert!(sql.contains("mentat_matview_trg_people_cache"));
-        assert!(sql.contains("AFTER INSERT OR UPDATE OR DELETE"));
-        assert!(sql.contains("FOR EACH STATEMENT"));
-        assert!(sql.contains("mentat.datoms"));
     }
 
     #[test]

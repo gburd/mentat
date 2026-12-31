@@ -1023,7 +1023,6 @@ mod tests {
     // ran edn_q, so a t() on the named store NOTIFYed the default store's
     // result. The trigger keeps the hash of what it sent in a setting
     // until the transaction ends: it must be the hash of the named store's result.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscribe_on_a_named_store_queries_that_store() {
         setup();
@@ -1093,7 +1092,6 @@ mod tests {
     // The subscription trigger baked in the store's name: after rename_store
     // every t() on the store failed with "Store 'sb_a' not found", and
     // unsubscribe could not remove the trigger under either name.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_survives_rename_store() {
         setup();
@@ -1148,7 +1146,6 @@ mod tests {
     // (mentat_<name>) and the hash setting carry no store, so a listener for
     // one store's "names" got the other store's results. A name is now one
     // per database.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_names_are_shared_by_all_stores() {
         setup();
@@ -1172,7 +1169,6 @@ mod tests {
     // subscribe('kb', 'names') both passed, and `LISTEN mentat_Names` (as
     // printed) got kb's results. On one store 'Foo' and 'foo' shared one
     // trigger, so unsubscribe('Foo') dropped foo's.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_names_ignore_case() {
         setup();
@@ -1237,7 +1233,6 @@ mod tests {
     // can't see the other's uncommitted row, so both succeeded and one
     // channel carried both stores' results. Two dblink sessions; everything
     // they do is committed, so the stores are dropped again at the end.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn concurrent_subscribes_of_one_name() {
         crate::ensure_extension_loaded();
@@ -1409,7 +1404,6 @@ mod tests {
     // (mentat_sub_trg_<name>) fits 63. 1.17 took 58: a 57-character name
     // made every t() on its store fail ("channel name too long"), and two
     // names over 48 that start the same way shared one trigger.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_names_are_at_most_48_characters() {
         setup();
@@ -1671,7 +1665,6 @@ mod tests {
     // An on_write materialized view's trigger baked in the store's schema,
     // and its body the store's name: after rename_store every t() on the
     // store failed with `schema "mentat_mv_a" does not exist`.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn on_write_matview_survives_rename_store() {
         setup();
@@ -2055,7 +2048,6 @@ mod tests {
     // or format() in a schema ahead of pg_mentat's (or of pg_catalog, when
     // the path names it) on the writer's path was called instead of
     // pg_mentat's / pg_catalog's (#383).
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn generated_triggers_pin_the_search_path() {
         setup();
@@ -2108,7 +2100,6 @@ mod tests {
     // subscribe() put the query into a $$-quoted function body with only '
     // doubled: a query containing $$ ended the body early, so subscribe
     // failed with a syntax error (or ran the rest as SQL) (#383).
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_query_with_dollar_quotes() {
         setup();
@@ -2138,7 +2129,6 @@ mod tests {
     // the generated pull() / edn_pull() call is qualified (#382, #383). The
     // view on the default store (edn_pull) and on a named store (pull); the
     // subscription on the named store (subscribe refuses 'default').
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn find_pull_triggers_fire_under_the_pinned_path() {
         // Before setup(), as in default_store_view_triggers_fire_after_the_data:
@@ -2184,7 +2174,6 @@ mod tests {
     // ":db.error/invalid-store-name ... 'default' is a reserved name". A
     // default-store subscription fires on edn_t, also a find-pull one under
     // the pinned path (#383).
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscribe_on_the_default_store() {
         // Before setup(): the trigger goes on mentat.datoms (see
@@ -2227,7 +2216,6 @@ mod tests {
     // to it failed with a raw duplicate-key error, and subscribe() said
     // "already exists" (#380). The 1.19.0 upgrade deletes rows of stores that
     // no longer exist; rename_store explains what is in the way.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn upgrade_deletes_rows_of_dropped_stores() {
         setup();
@@ -2419,7 +2407,6 @@ mod tests {
     // result over the NOTIFY limit made pg_notify raise in the trigger, so
     // every t() on the store failed (#400): it is sent as a token with
     // "too_large". Real sessions (dblink): a NOTIFY is delivered on commit.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn subscription_token_payloads() {
         crate::ensure_extension_loaded();
@@ -2668,6 +2655,58 @@ mod tests {
         Spi::run("SELECT drop_store('audit_s')").expect("drop_store");
     }
 
+    // A dump leaves out the triggers on the default store's `datoms`, which
+    // belongs to the extension. restore_triggers() makes them again, with
+    // token_only as it was, and says what it can't restore.
+    #[pg_test]
+    fn restore_triggers_after_a_dump() {
+        // Before setup(): the triggers go on mentat.datoms (see
+        // default_store_view_triggers_fire_after_the_data).
+        Spi::run("LOCK TABLE mentat.datoms IN SHARE ROW EXCLUSIVE MODE").expect("lock");
+        setup();
+        tx("default", SCHEMA_TX);
+        let query = "[:find ?n :where [_ :p/name ?n]]";
+        // Its text looks like the test in a token-only function.
+        let odd = "[:find ?n :where [_ :p/name ?n] [(!= ?n \"IF true OR pg_catalog.octet_length(payload)\")]]";
+        Spi::run(&format!(
+            "SELECT subscribe('default', 'Rt_plain', '{odd}'), \
+                    subscribe('default', 'rt_token', '{query}', true), \
+                    subscribe('default', 'rt_gone', '{query}'), \
+                    materialize('default', 'rt_view', '{query}', 'on_write'), \
+                    materialize('default', 'rt_lost', '{query}', 'on_write'), \
+                    materialize('default', 'rt_manual', '{query}')"
+        ))
+        .expect("subscribe and materialize");
+        let bodies = "SELECT string_agg(prosrc, '' ORDER BY proname) FROM pg_proc \
+                      WHERE proname IN ('mentat_sub_rt_plain', 'mentat_sub_rt_token')";
+        let before = text(bodies);
+        Spi::run(
+            "DO $$ DECLARE t NAME; BEGIN \
+               FOR t IN SELECT tgname FROM pg_trigger WHERE tgrelid = 'mentat.datoms'::regclass \
+                          AND tgname ~ '^mentat_(sub|matview)_trg_rt_' LOOP \
+                 EXECUTE format('DROP TRIGGER %I ON mentat.datoms', t); END LOOP; END $$; \
+             DROP FUNCTION mentat.mentat_sub_rt_gone(); \
+             DROP MATERIALIZED VIEW mentat.rt_lost",
+        )
+        .expect("as after a dump and restore");
+        for _ in 0..2 {
+            let n: Option<i64> = Spi::get_one("SELECT mentat.restore_triggers()").expect("restore");
+            assert_eq!(n, Some(3), "without rt_gone and rt_lost");
+        }
+        assert_eq!(text(bodies), before);
+        tx("default", "[{:p/name \"rt-1\"}]");
+        for sub in ["rt_plain", "rt_token"] {
+            let sent = text(&format!(
+                "SELECT current_setting('mentat.sub_sent_{sub}', true)"
+            ));
+            assert_eq!(sent.len(), 32, "{sub} fired: {sent:?}");
+        }
+        assert_eq!(
+            text("SELECT n FROM mentat.rt_view WHERE n = 'rt-1'"),
+            "rt-1"
+        );
+    }
+
     // The triggers of two on_write views had one name when the views' names
     // differed only in case or after 40 characters: one view was never
     // refreshed, and dropping the other removed the trigger.
@@ -2861,7 +2900,6 @@ mod tests {
 
     // Trigger functions made before 1.19.0 have no pinned search_path (#383),
     // and the upgrade doesn't regenerate them: it names them in a WARNING.
-    #[cfg(not(feature = "pg13"))]
     #[pg_test]
     fn upgrade_names_unpinned_trigger_functions() {
         setup();
