@@ -174,6 +174,7 @@ impl<'a, 'c> InProgress<'a, 'c> {
         let w = InProgressTransactWatcher::new(
             &mut self.tx_observer_watcher,
             self.cache.transact_watcher(),
+            self.tx_observer,
         );
         let (report, next_partition_map, next_schema, _watcher) = transact_terms(
             &self.transaction,
@@ -206,6 +207,7 @@ impl<'a, 'c> InProgress<'a, 'c> {
         let w = InProgressTransactWatcher::new(
             &mut self.tx_observer_watcher,
             self.cache.transact_watcher(),
+            self.tx_observer,
         );
         let (report, next_partition_map, next_schema, _watcher) = transact(
             &self.transaction,
@@ -665,6 +667,8 @@ impl<'a, 'c> HasSchema for InProgress<'a, 'c> {
 struct InProgressTransactWatcher<'a, 'o> {
     cache_watcher: InProgressCacheTransactWatcher<'a>,
     observer_watcher: &'o mut InProgressObserverTransactWatcher,
+    /// Nobody can register an observer while the `InProgress` borrows the `Conn`.
+    has_observers: bool,
     tx_id: Option<Entid>,
 }
 
@@ -672,16 +676,25 @@ impl<'a, 'o> InProgressTransactWatcher<'a, 'o> {
     fn new(
         observer_watcher: &'o mut InProgressObserverTransactWatcher,
         cache_watcher: InProgressCacheTransactWatcher<'a>,
+        observers: &Mutex<TxObservationService>,
     ) -> Self {
         InProgressTransactWatcher {
             cache_watcher,
             observer_watcher,
+            has_observers: observers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_observers(),
             tx_id: None,
         }
     }
 }
 
 impl<'a, 'o> TransactWatcher for InProgressTransactWatcher<'a, 'o> {
+    fn is_active(&self) -> bool {
+        self.has_observers || self.cache_watcher.is_active()
+    }
+
     fn datom(&mut self, op: OpType, e: Entid, a: Entid, v: &TypedValue) {
         self.cache_watcher.datom(op, e, a, v);
         self.observer_watcher.datom(op, e, a, v);

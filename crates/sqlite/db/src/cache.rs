@@ -2005,6 +2005,10 @@ impl<'a> InProgressCacheTransactWatcher<'a> {
 }
 
 impl TransactWatcher for InProgressCacheTransactWatcher<'_> {
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
     fn datom(&mut self, op: OpType, e: Entid, a: Entid, v: &TypedValue) {
         if !self.active {
             return;

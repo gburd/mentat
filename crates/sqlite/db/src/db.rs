@@ -1028,11 +1028,14 @@ pub trait MentatStoring {
     /// as the writes that allocated them.
     fn write_partition_map(&self, partition_map: &PartitionMap) -> Result<()>;
 
-    /// Metadata-related [e a v added] datoms committed in transaction `tx_id`.
+    /// Not called since 1.23.0: the transactor reads `resolved_metadata_assertions`. Here so that
+    /// a store that implements it still compiles.
     fn committed_metadata_assertions(
         &self,
-        tx_id: Entid,
-    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>>;
+        _tx_id: Entid,
+    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
+        self.resolved_metadata_assertions()
+    }
 
     /// Update the idents/schema materialized views (and per-attribute storage
     /// flags) after a transaction changed the schema.
@@ -1063,13 +1066,15 @@ pub trait MentatStoring {
         Ok(None)
     }
 
-    /// After `materialize_mentat_transaction`: the retractions in the last transaction that
-    /// matched no datom, as `(e, a, v)`. The transactor leaves them out of what it tells the
-    /// attribute caches and transaction observers (#362).
+    /// After `materialize_mentat_transaction`: the datoms the last transaction asserted and
+    /// retracted, as `(e, a, v, added)`, which the transactor tells the attribute caches and
+    /// transaction observers.
     ///
-    /// The default reports none, so every retraction is passed on, as before 1.18.0.
-    fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
-        Ok(Vec::new())
+    /// The default (for a store written before 1.23.0) reports `None`: they are then told every
+    /// term of the transaction, whether it changed anything or not.
+    #[allow(clippy::type_complexity)]
+    fn changed_datoms(&self) -> Result<Option<Vec<(Entid, Entid, TypedValue, bool)>>> {
+        Ok(None)
     }
 }
 
@@ -1107,12 +1112,6 @@ impl MentatStoring for rusqlite::Transaction<'_> {
     fn write_partition_map(&self, partition_map: &PartitionMap) -> Result<()> {
         MentatStoring::write_partition_map(&**self, partition_map)
     }
-    fn committed_metadata_assertions(
-        &self,
-        tx_id: Entid,
-    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
-        MentatStoring::committed_metadata_assertions(&**self, tx_id)
-    }
     fn update_metadata(
         &self,
         old_schema: &Schema,
@@ -1133,8 +1132,8 @@ impl MentatStoring for rusqlite::Transaction<'_> {
     fn transaction_datom_counts(&self, tx_id: Entid) -> Result<Option<(usize, usize)>> {
         (**self).transaction_datom_counts(tx_id)
     }
-    fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
-        (**self).unmatched_retractions()
+    fn changed_datoms(&self) -> Result<Option<Vec<(Entid, Entid, TypedValue, bool)>>> {
+        (**self).changed_datoms()
     }
 }
 
@@ -1682,13 +1681,6 @@ impl MentatStoring for rusqlite::Connection {
         write_partition_map(self, partition_map)
     }
 
-    fn committed_metadata_assertions(
-        &self,
-        tx_id: Entid,
-    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
-        committed_metadata_assertions(self, tx_id)
-    }
-
     fn update_metadata(
         &self,
         old_schema: &Schema,
@@ -1752,50 +1744,32 @@ impl MentatStoring for rusqlite::Connection {
         Ok(Some((a as usize, r as usize)))
     }
 
-    fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
-        // A fulltext search value is a fulltext_values rowid; report the text.
+    fn changed_datoms(&self) -> Result<Option<Vec<(Entid, Entid, TypedValue, bool)>>> {
+        // The same conditions `insert_transaction` uses to write the log.  A fulltext value is a
+        // fulltext_values rowid; report the text.
+        let ft = format!(
+            "s.flags0 & {} IS NOT 0",
+            AttributeBitFlags::IndexFulltext as u8
+        );
         let s = format!(
             r#"
-            SELECT s.e0, s.a0, CASE WHEN s.flags0 & {ft} IS NOT 0 THEN f.text ELSE s.v0 END,
-                   s.value_type_tag0
-            FROM temp.search_results AS s
-            LEFT JOIN fulltext_values AS f ON s.flags0 & {ft} IS NOT 0 AND f.rowid = s.v0
-            WHERE s.added0 IS 0 AND s.rid IS NULL"#,
-            ft = AttributeBitFlags::IndexFulltext as u8
+            SELECT s.e0, s.a0, CASE WHEN {ft} THEN f.text ELSE s.v0 END, s.value_type_tag0, 1
+            FROM temp.search_results AS s LEFT JOIN fulltext_values AS f ON {ft} AND f.rowid = s.v0
+            WHERE s.added0 IS 1 AND (s.rid IS NULL OR s.v0 IS NOT s.v)
+
+            UNION ALL
+
+            SELECT DISTINCT s.e0, s.a0, CASE WHEN {ft} THEN f.text ELSE s.v END,
+                            s.value_type_tag0, 0
+            FROM temp.search_results AS s LEFT JOIN fulltext_values AS f ON {ft} AND f.rowid = s.v
+            WHERE s.rid IS NOT NULL AND
+                  (s.added0 IS 0 OR (s.search_type IS ':db.cardinality/one' AND s.v0 IS NOT s.v))"#
         );
-        let mut stmt = self.prepare_cached(&s)?;
-        let rows: Result<Vec<_>> = stmt
-            .query_and_then([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    TypedValue::from_sql_value_pair(row.get(2)?, row.get(3)?)?,
-                ))
-            })?
-            .collect();
-        rows
+        self.prepare_cached(&s)?
+            .query_and_then([], row_to_transaction_assertion)?
+            .collect::<Result<_>>()
+            .map(Some)
     }
-}
-
-/// Extract metadata-related [e a typed_value added] datoms committed in the given transaction.
-pub fn committed_metadata_assertions(
-    conn: &rusqlite::Connection,
-    tx_id: Entid,
-) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
-    let sql_stmt = format!(
-        r#"
-        SELECT e, a, v, value_type_tag, added
-        FROM transactions
-        WHERE tx = ? AND a IN {}
-        ORDER BY e, a, v, value_type_tag, added"#,
-        entids::METADATA_SQL_LIST.as_str()
-    );
-
-    let mut stmt = conn.prepare_cached(&sql_stmt)?;
-    let m: Result<Vec<_>> = stmt
-        .query_and_then([&tx_id as &dyn ToSql], row_to_transaction_assertion)?
-        .collect();
-    m
 }
 
 /// Takes a row, produces a transaction quadruple.

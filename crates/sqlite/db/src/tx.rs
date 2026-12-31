@@ -46,7 +46,7 @@
 //! keep everything straight.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::iter::once;
 
 use crate::db;
@@ -1312,6 +1312,7 @@ where
 
         let tx_instant;
         let datom_counts;
+        let changes: Vec<(Entid, Entid, TypedValue, bool)>;
         {
             // TODO: Don't use this block to scope borrowing the schema; instead, extract a helper function.
 
@@ -1412,40 +1413,26 @@ where
             }
             datom_counts = self.store.transaction_datom_counts(self.tx_id)?;
 
-            // The watchers (attribute caches, observers) see what the transaction did: a
-            // retraction that matched no datom is left out (#362).
-            let has_retractions = [&non_fts_one, &non_fts_many, &fts_one, &fts_many]
-                .iter()
-                .any(|q| q.iter().any(|r| !r.4));
-            let unmatched: HashSet<(Entid, Entid, TypedValue)> = if has_retractions {
-                self.store.unmatched_retractions()?.into_iter().collect()
+            // What to tell the watchers (attribute caches, observers): the datoms the transaction
+            // asserted and retracted, not its terms.  An assertion of a live datom and a
+            // retraction of an absent one change nothing (#362, #377), and a new value of a
+            // cardinality-one attribute also retracts the old one.
+            changes = if !self.watcher.is_active() {
+                vec![]
+            } else if let Some(changed) = self.store.changed_datoms()? {
+                changed
             } else {
-                HashSet::new()
+                [non_fts_one, non_fts_many, fts_one, fts_many]
+                    .into_iter()
+                    .flatten()
+                    .map(|(e, a, _, v, added)| (e, a, v, added))
+                    .collect()
             };
-            for (e, a, _, v, added) in non_fts_one
-                .iter()
-                .chain(&non_fts_many)
-                .chain(&fts_one)
-                .chain(&fts_many)
-            {
-                if *added {
-                    self.watcher.datom(OpType::Add, *e, *a, v);
-                } else if unmatched.is_empty() || !unmatched.contains(&(*e, *a, v.clone())) {
-                    self.watcher.datom(OpType::Retract, *e, *a, v);
-                }
-            }
         }
-
-        self.watcher.done(&self.tx_id, self.schema)?;
 
         if tx_might_update_metadata {
             // Extract changes to metadata from the store.
-            let metadata_assertions = match action {
-                TransactorAction::Materialize => self.store.resolved_metadata_assertions()?,
-                TransactorAction::MaterializeAndCommit => {
-                    self.store.committed_metadata_assertions(self.tx_id)?
-                }
-            };
+            let metadata_assertions = self.store.resolved_metadata_assertions()?;
             let mut new_schema = (*self.schema_for_mutation).clone(); // Clone the underlying Schema for modification.
             let metadata_report = metadata::update_schema_from_entid_quadruples(
                 &mut new_schema,
@@ -1466,6 +1453,13 @@ where
                 )?;
             }
         }
+
+        // Last, so that a transaction that fails tells the watchers nothing.
+        for (e, a, v, added) in &changes {
+            let op = if *added { OpType::Add } else { OpType::Retract };
+            self.watcher.datom(op, *e, *a, v);
+        }
+        self.watcher.done(&self.tx_id, self.schema)?;
 
         Ok(TxReport::new(
             self.tx_id,

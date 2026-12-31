@@ -26,6 +26,11 @@ use edn::entities::OpType;
 use db_traits::errors::Result;
 
 pub trait TransactWatcher {
+    /// False if this watcher ignores everything it is told, so the transactor needn't collect it.
+    fn is_active(&self) -> bool {
+        true
+    }
+
     fn datom(&mut self, op: OpType, e: Entid, a: Entid, v: &TypedValue);
 
     /// Only return an error if you want to interrupt the transact!
@@ -38,6 +43,10 @@ pub trait TransactWatcher {
 pub struct NullWatcher();
 
 impl TransactWatcher for NullWatcher {
+    fn is_active(&self) -> bool {
+        false
+    }
+
     fn datom(&mut self, _op: OpType, _e: Entid, _a: Entid, _v: &TypedValue) {}
 
     fn done(&mut self, _t: &Entid, _schema: &Schema) -> Result<()> {

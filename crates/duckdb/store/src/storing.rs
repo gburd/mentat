@@ -293,20 +293,6 @@ impl MentatStoring for DuckStoring<'_> {
         Ok(())
     }
 
-    fn committed_metadata_assertions(
-        &self,
-        tx_id: Entid,
-    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
-        let s = format!(
-            "SELECT e, a, v, value_type_tag, added FROM transactions \
-             WHERE tx = ? AND a IN {} ORDER BY e, a, value_type_tag, added",
-            entids::METADATA_SQL_LIST.as_str()
-        );
-        Ok(self
-            .conn
-            .query_rows(&s, &[SqlValue::Integer(tx_id)], quad)?)
-    }
-
     fn update_metadata(
         &self,
         _old_schema: &Schema,
