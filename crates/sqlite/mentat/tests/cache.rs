@@ -434,3 +434,41 @@ fn test_pattern_on_a_cached_cardinality_many_attribute() {
         .unwrap();
     assert_eq!(found.into_rel().unwrap().row_count(), 2);
 }
+
+/// `lookup_values` on a cached cardinality-one attribute, and `lookup_value` on a cached
+/// cardinality-many one, found nothing.
+#[test]
+fn test_lookups_agree_with_and_without_a_cache() {
+    let mut store = Store::open("").unwrap();
+    store
+        .transact(
+            "[{:db/ident :t/one :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+              {:db/ident :t/many :db/valueType :db.type/long :db/cardinality :db.cardinality/many}]",
+        )
+        .unwrap();
+    let e = store
+        .transact(r#"[{:db/id "e" :t/one 1 :t/many 2} {:db/id "none" :db/doc "d"}]"#)
+        .unwrap()
+        .tempids;
+    let lookups = |s: &Store| {
+        let mut found = vec![];
+        for e in [e["e"], e["none"]] {
+            for a in [kw!(:t/one), kw!(:t/many)] {
+                found.push((
+                    s.lookup_value_for_attribute(e, &a).unwrap(),
+                    s.lookup_values_for_attribute(e, &a).unwrap(),
+                ));
+            }
+        }
+        found
+    };
+    let before = lookups(&store);
+    assert_eq!(
+        before[0],
+        (Some(TypedValue::Long(1)), vec![TypedValue::Long(1)])
+    );
+    for a in [kw!(:t/one), kw!(:t/many)] {
+        store.cache(&a, CacheDirection::Forward).unwrap();
+    }
+    assert_eq!(lookups(&store), before);
+}
