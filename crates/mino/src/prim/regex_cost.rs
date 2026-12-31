@@ -140,6 +140,13 @@ impl Cost {
     }
 }
 
+/// Three repeats in a row, which `fancy-regex` may rewrite.
+fn three_repeats(exprs: &[Expr]) -> impl Iterator<Item = &[Expr]> {
+    let repeat = |expr: &Expr| matches!(expr, Expr::Repeat { .. });
+    let all = move |exprs: &&[Expr]| exprs.iter().all(repeat);
+    exprs.windows(3).filter(all)
+}
+
 /// `A` and `B`, for the pattern `A(?=B)` if both are plain. The `regex` crate has
 /// no lookahead, but can run `(A)B`.
 fn hoist<'a>(expr: &'a Expr, groups: &mut Groups) -> Option<(&'a [Expr], &'a Expr)> {
@@ -159,8 +166,9 @@ fn hoist<'a>(expr: &'a Expr, groups: &mut Groups) -> Option<(&'a [Expr], &'a Exp
 #[derive(Clone, Copy)]
 struct Piece {
     plain: bool,
-    /// Its characters and assertions, with each repeat written out as the
-    /// `regex` crate gets it: 8 for `(?:ab{3}){2}`.
+    /// The most characters and assertions in it that a pass can be at in one place
+    /// of the text, with each repeat written out as the `regex` crate gets it: 8 for
+    /// `(?:[ab][ac]{3}){2}`.
     positions: u64,
     /// The states that the `regex` crate has between the positions, for its groups,
     /// alternatives and repeats. A pass can go through all of them after each byte.
@@ -244,6 +252,33 @@ impl Piece {
         }
     }
 
+    /// Literals that follow each other.
+    fn literal(exprs: &[Expr]) -> Piece {
+        let (mut text, mut any_case) = (String::new(), false);
+        for expr in exprs {
+            if let Expr::Literal { val, casei } = expr {
+                text.push_str(val);
+                any_case = *casei;
+            }
+        }
+        // The other case of a character can take more bytes.
+        let states = text.len() as u64 * if any_case { 4 } else { 1 };
+        // All places in it that a pass is at have the same byte before them, apart
+        // from the first.
+        let positions = if any_case && !text.is_ascii() {
+            text.len()
+        } else {
+            let mut bytes = text.to_ascii_lowercase().into_bytes();
+            bytes.sort_unstable();
+            let most = bytes.chunk_by(|a, b| a == b).map(<[u8]>::len).max();
+            text.len().min(1 + most.unwrap_or(0))
+        };
+        Piece {
+            steps: text.chars().count() as u64,
+            ..Piece::leaf(positions, 4 * text.len(), states)
+        }
+    }
+
     /// The most nanoseconds for each byte that the `regex` crate goes over.
     fn pass(&self) -> u64 {
         self.positions
@@ -272,12 +307,25 @@ impl Piece {
                     ..Piece::leaf(1, 4, 10 + states)
                 }
             }
-            // The other case of a character can take more bytes.
-            Expr::Literal { val, casei } => {
-                let states = val.len() as u64 * if *casei { 4 } else { 1 };
-                Piece::leaf(val.len(), 4 * val.len(), states)
+            Expr::Literal { .. } => Piece::literal(std::slice::from_ref(expr)),
+            Expr::Concat(exprs) => {
+                // The parser makes a literal of each character.
+                let run = |a: &Expr, b: &Expr| match (a, b) {
+                    (Expr::Literal { casei: a, .. }, Expr::Literal { casei: b, .. }) => a == b,
+                    _ => false,
+                };
+                let pieces = exprs.chunk_by(run).map(|exprs| match exprs {
+                    [Expr::Literal { .. }, ..] => Piece::literal(exprs),
+                    _ => Piece::of(&exprs[0], groups),
+                });
+                let mut all = Piece::all(pieces, true);
+                // `fancy-regex` can turn `X+Y?X+` into `X+(?:YX+|X)`.
+                if three_repeats(exprs).next().is_some() {
+                    all.far = all.far.saturating_mul(2);
+                    all.near = all.near.saturating_mul(2);
+                }
+                all
             }
-            Expr::Concat(_) => Piece::all(pieces, true),
             Expr::Alt(alternatives) => {
                 let (mut looks, mut empty) = (true, false);
                 let pieces = pieces.inspect(|piece| {
@@ -383,8 +431,7 @@ impl Piece {
         if all.plain {
             all.parts = 0;
         }
-        // `fancy-regex` can turn `X+Y?X+` into `X+(?:YX+|X)`.
-        let pass = together.pass().saturating_mul(2);
+        let pass = together.pass();
         if together.reach == usize::MAX {
             all.far = all.far.max(pass);
         } else {

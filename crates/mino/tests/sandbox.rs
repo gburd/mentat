@@ -379,6 +379,11 @@ fn ordinary_patterns_are_not_refused() {
             "nil",
         ),
         (r"zzz(.{1,80})(?=\s|$)", log, "nil"),
+        (
+            r"(?s)^(?!.*(?:password|passphrase|credential|private key|certificate)).*(\d{3})",
+            log,
+            "LAST",
+        ),
         // A word boundary on text that isn't ASCII, and groups in a long match.
         (
             r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})\b",
@@ -407,6 +412,8 @@ fn ordinary_patterns_are_not_refused() {
         let r = it.eval_to_string("(re-find (re-pattern pattern) text)");
         if found == "CSV" {
             assert!(r.is_ok_and(|r| r.ends_with(r#""a" "b" "c" "d" "e" "f"]"#)));
+        } else if found == "LAST" {
+            assert!(r.is_ok_and(|r| r.ends_with(r#"status=500" "500"]"#)));
         } else if found == "GROUPS" {
             let groups = r#"" "user=joe12" "status=500" nil]"#;
             assert!(r.is_ok_and(|r| r.ends_with(groups)));
