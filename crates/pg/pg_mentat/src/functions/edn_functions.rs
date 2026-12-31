@@ -31,36 +31,19 @@ use serde_json::Value as JsonValue;
 #[pg_extern(schema = "mentat", immutable, parallel_safe)]
 fn edn_get_key(map: Edn, key: &str) -> Option<Edn> {
     match map.inner() {
-        edn::Value::Map(m) => {
-            // Try as keyword first (strip leading colon if present)
-            let keyword_key = if let Some(stripped) = key.strip_prefix(':') {
-                stripped
-            } else {
-                key
-            };
-
-            // Try namespaced keyword
-            if let Some(idx) = keyword_key.find('/') {
-                let ns = &keyword_key[..idx];
-                let name = &keyword_key[idx + 1..];
-                let kw = edn::Value::Keyword(edn::symbols::Keyword::namespaced(ns, name));
-                if let Some(v) = m.get(&kw) {
-                    return Some(Edn::new(v.clone()));
-                }
-            }
-
-            // Try plain keyword
-            let kw = edn::Value::Keyword(edn::symbols::Keyword::plain(keyword_key));
-            if let Some(v) = m.get(&kw) {
-                return Some(Edn::new(v.clone()));
-            }
-
-            // Try as text key
-            let text_key = edn::Value::Text(key.to_string());
-            m.get(&text_key).map(|v| Edn::new(v.clone()))
-        }
+        edn::Value::Map(m) => map_keys_for(key)
+            .find_map(|k| m.get(&k))
+            .map(|v| Edn::new(v.clone())),
         _ => None,
     }
+}
+
+/// What `key` can name in a map, in order: the keyword it spells, with or
+/// without its colon, and the string.
+fn map_keys_for(key: &str) -> impl Iterator<Item = edn::Value> {
+    let keyword = edn::Keyword::read(&format!(":{}", key.strip_prefix(':').unwrap_or(key)));
+    let text = edn::Value::Text(key.to_string());
+    keyword.map(edn::Value::Keyword).into_iter().chain([text])
 }
 
 /// Get a value from a vector or list by 0-based index.
@@ -198,33 +181,7 @@ fn edn_typeof(value: Edn) -> &'static str {
 #[pg_extern(schema = "mentat", immutable, parallel_safe)]
 fn edn_exists(value: Edn, key: &str) -> bool {
     match value.inner() {
-        edn::Value::Map(m) => {
-            let keyword_key = if let Some(stripped) = key.strip_prefix(':') {
-                stripped
-            } else {
-                key
-            };
-
-            // Try namespaced keyword
-            if let Some(idx) = keyword_key.find('/') {
-                let ns = &keyword_key[..idx];
-                let name = &keyword_key[idx + 1..];
-                let kw = edn::Value::Keyword(edn::symbols::Keyword::namespaced(ns, name));
-                if m.contains_key(&kw) {
-                    return true;
-                }
-            }
-
-            // Try plain keyword
-            let kw = edn::Value::Keyword(edn::symbols::Keyword::plain(keyword_key));
-            if m.contains_key(&kw) {
-                return true;
-            }
-
-            // Try as text key
-            let text_key = edn::Value::Text(key.to_string());
-            m.contains_key(&text_key)
-        }
+        edn::Value::Map(m) => map_keys_for(key).any(|k| m.contains_key(&k)),
         _ => false,
     }
 }
@@ -286,17 +243,21 @@ fn edn_to_jsonb(value: Edn) -> JsonB {
 /// - null    -> nil
 /// - boolean -> boolean
 /// - number  -> integer (if no fractional part) or float
-/// - string  -> text (or keyword if it starts with ":")
+/// - string  -> keyword if the whole string is one (":ns/name"), else text
 /// - array   -> vector
-/// - object  -> map (string keys become keywords if they start with ":")
+/// - object  -> map (keys become keywords or text as strings do)
 ///
 /// ```sql
-/// SELECT mentat.jsonb_to_edn('{"name": "Alice", "age": 30}'::jsonb);
-/// -- => {:name "Alice" :age 30}
+/// SELECT mentat.jsonb_to_edn('{":name": "Alice", "age": 30}'::jsonb);
+/// -- => { :name "Alice" "age" 30 }
 /// ```
 #[pg_extern(schema = "mentat", immutable, parallel_safe)]
-fn jsonb_to_edn(value: JsonB) -> Edn {
-    Edn::new(json_to_edn_value(&value.0))
+fn jsonb_to_edn(value: JsonB) -> Result<Edn, Box<dyn std::error::Error + Send + Sync>> {
+    // By way of its text, so that the limits of the type's input apply: a value
+    // past them could be stored but not dumped and restored.
+    Ok(crate::types::edn::parse_and_validate(
+        &json_to_edn_value(&value.0).to_string(),
+    )?)
 }
 
 // ---------------------------------------------------------------------------
@@ -360,40 +321,19 @@ fn json_to_edn_value(value: &JsonValue) -> edn::Value {
                 edn::Value::Text(n.to_string())
             }
         }
-        JsonValue::String(s) => {
-            // Strings starting with ":" are converted to keywords
-            if let Some(rest) = s.strip_prefix(':') {
-                if let Some(idx) = rest.find('/') {
-                    let ns = &rest[..idx];
-                    let name = &rest[idx + 1..];
-                    edn::Value::Keyword(edn::symbols::Keyword::namespaced(ns, name))
-                } else {
-                    edn::Value::Keyword(edn::symbols::Keyword::plain(rest))
-                }
-            } else {
-                edn::Value::Text(s.clone())
-            }
-        }
+        JsonValue::String(s) => json_string_to_edn(s),
         JsonValue::Array(arr) => edn::Value::Vector(arr.iter().map(json_to_edn_value).collect()),
-        JsonValue::Object(obj) => {
-            let mut map = std::collections::BTreeMap::new();
-            for (k, v) in obj {
-                let key = if let Some(rest) = k.strip_prefix(':') {
-                    if let Some(idx) = rest.find('/') {
-                        let ns = &rest[..idx];
-                        let name = &rest[idx + 1..];
-                        edn::Value::Keyword(edn::symbols::Keyword::namespaced(ns, name))
-                    } else {
-                        edn::Value::Keyword(edn::symbols::Keyword::plain(rest))
-                    }
-                } else {
-                    edn::Value::Text(k.clone())
-                };
-                map.insert(key, json_to_edn_value(v));
-            }
-            edn::Value::Map(map)
-        }
+        JsonValue::Object(obj) => edn::Value::Map(
+            obj.iter()
+                .map(|(k, v)| (json_string_to_edn(k), json_to_edn_value(v)))
+                .collect(),
+        ),
     }
+}
+
+/// A keyword if all of `s` is one, else text: `":) hi"` is a string.
+fn json_string_to_edn(s: &str) -> edn::Value {
+    edn::Keyword::read(s).map_or_else(|| edn::Value::Text(s.to_string()), edn::Value::Keyword)
 }
 
 #[cfg(any(test, feature = "pg_test"))]
@@ -406,5 +346,60 @@ mod tests {
         crate::ensure_extension_loaded();
         // Compilation test -- verifies all functions are accessible
         assert!(true);
+    }
+
+    /// Strings from outside stay strings, whatever they contain, unless they
+    /// are exactly a keyword.
+    #[pg_test]
+    fn test_jsonb_to_edn_strings_are_data() {
+        crate::ensure_extension_loaded();
+        for (json, edn) in [
+            (r#"":u/name""#, ":u/name"),
+            (r#"":name""#, ":name"),
+            (r#""name""#, r#""name""#),
+            (r#"":) hi""#, r#"":) hi""#),
+            (r#"":a ""#, r#"":a ""#),
+            (r#"":""#, r#"":""#),
+            (r#"":a/b/c""#, r#"":a/b/c""#),
+            (r#"":a ;""#, r#"":a ;""#),
+            (
+                r#"[{":u/n":"e",":u/k":":en} {:u/n \"root\" :u/admin true"}]"#,
+                r#"[ { :u/n "e" :u/k ":en} {:u/n \"root\" :u/admin true" } ]"#,
+            ),
+            (r#"{":a 1} {:b": 2, ":c": 3}"#, r#"{ ":a 1} {:b" 2 :c 3 }"#),
+        ] {
+            let text = Spi::get_one_with_args::<String>(
+                "SELECT mentat.jsonb_to_edn($1::jsonb)::text",
+                &[json.into()],
+            );
+            assert_eq!(text.unwrap().unwrap(), edn, "{json}");
+        }
+        // Neither can a key that isn't a keyword break the lookup.
+        let found = |key: &str| {
+            Spi::get_one_with_args::<bool>(
+                r#"SELECT mentat.edn_exists('{:a/b 1 "" 2 "/x" 3}', $1)"#,
+                &[key.into()],
+            )
+        };
+        for key in ["a/b", ":a/b", "", "/x"] {
+            assert_eq!(found(key).unwrap(), Some(true), "{key}");
+        }
+        assert_eq!(found(":a/b 1").unwrap(), Some(false));
+    }
+
+    /// What `jsonb_to_edn` returns can always be written as text and read again.
+    #[pg_test(
+        error = "EDN nesting depth exceeds maximum of 100 (error at 1:201: expected nesting depth at most 100)"
+    )]
+    fn test_jsonb_to_edn_has_the_limits_of_the_type() {
+        crate::ensure_extension_loaded();
+        let nested = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let is = |sql: &str, n| Spi::get_one_with_args::<bool>(sql, &[nested(n).into()]);
+        let ok = is(
+            "SELECT mentat.jsonb_to_edn($1::jsonb)::text::mentat.edn IS NOT NULL",
+            100,
+        );
+        assert_eq!(ok, Ok(Some(true)));
+        let _ = is("SELECT mentat.jsonb_to_edn($1::jsonb) IS NOT NULL", 101);
     }
 }
