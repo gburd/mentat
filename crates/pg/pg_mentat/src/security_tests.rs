@@ -141,7 +141,9 @@ mod tests {
     /// caller's rights. No write path calls one.
     #[pg_test]
     fn write_paths_call_no_function_of_another_role() {
-        crate::ensure_extension_loaded();
+        // First, as in every test: the tests wait for each other on the bootstrap rows,
+        // and one that holds other locks by then can deadlock.
+        setup();
         Spi::run(
             "CREATE ROLE hj_evil; GRANT USAGE ON SCHEMA mentat TO hj_evil; \
              CREATE SCHEMA hj AUTHORIZATION hj_evil; SET LOCAL ROLE hj_evil; \
