@@ -9,7 +9,9 @@
 // specific language governing permissions and limitations under the License.
 
 //extern crate mentat;
-use mentat::{self, kw, Binding, Entid, HasSchema, Queryable, Schema, Store, TypedValue};
+use mentat::{
+    self, kw, Binding, CacheDirection, Entid, HasSchema, Queryable, Schema, Store, TypedValue,
+};
 use mentat_core::{self, CachedAttributes};
 
 use std::collections::BTreeSet;
@@ -358,4 +360,24 @@ fn test_fetch_attribute_values_for_entid() {
             TypedValue::typed_string("two")
         ]
     );
+}
+
+/// A forward-cached attribute with several values: a pattern on it answers with all of them.
+#[test]
+fn test_pattern_on_a_cached_cardinality_many_attribute() {
+    let mut store = Store::open("").expect("opened");
+    store
+        .transact(
+            "[{:db/ident :c/m :db/valueType :db.type/long :db/cardinality :db.cardinality/many}]",
+        )
+        .expect("schema");
+    let a = store
+        .transact(r#"[{:db/id "a" :c/m [1 2]}]"#)
+        .expect("a")
+        .tempids["a"];
+    store.cache(&kw!(:c/m), CacheDirection::Both).unwrap();
+    let found = store
+        .q_once(&format!("[:find ?v :where [{a} :c/m ?v]]"), None)
+        .unwrap();
+    assert_eq!(found.into_rel().unwrap().row_count(), 2);
 }
