@@ -352,25 +352,30 @@ mod tests {
 
     /// #404: an error inside t() after its schema part (here a trigger on
     /// the narrow table raises) rolls the idents back; the cache drops them.
+    ///
+    /// In a store of its own: CREATE TRIGGER locks the table until the test ends, so
+    /// on a shared store it deadlocks with a test that holds the store's key and is
+    /// about to write the table.
     #[pg_test]
     fn error_after_the_schema_part_leaves_the_cache_clean() {
         setup();
         Spi::run(
-            "CREATE FUNCTION pg_temp.cr_boom() RETURNS trigger LANGUAGE plpgsql AS \
+            "SELECT create_store('cr_b'); \
+             CREATE FUNCTION pg_temp.cr_boom() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN IF NEW.v = 'boom' THEN RAISE EXCEPTION 'boom'; END IF; RETURN NEW; END $$; \
-             CREATE TRIGGER cr_boom BEFORE INSERT ON mentat.datoms_text_new \
+             CREATE TRIGGER cr_boom BEFORE INSERT ON mentat_cr_b.datoms_text_new \
              FOR EACH ROW EXECUTE FUNCTION pg_temp.cr_boom()",
         )
         .expect("trigger");
         let err = error_of(
-            "SELECT edn_t('[{:db/ident :cr/boom :db/valueType :db.type/string \
+            "SELECT t('cr_b', '[{:db/ident :cr/boom :db/valueType :db.type/string \
              :db/cardinality :db.cardinality/one} {:cr/boom \"boom\"}]')",
         );
         assert!(err.contains("boom"), "got: {err:?}");
-        let err = unknown("default", ":cr/boom");
+        let err = unknown("cr_b", ":cr/boom");
         assert!(err.contains(":db.error/unknown-attribute"), "got: {err:?}");
-        Spi::run("DROP TRIGGER cr_boom ON mentat.datoms_text_new").expect("drop trigger");
     }
+
     /// A write that changes no schema keeps the cached query plans, and neither
     /// it nor a schema change reads the store's idents table through: only the
     /// idents a transaction names.
