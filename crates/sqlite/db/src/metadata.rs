@@ -476,24 +476,27 @@ where
 
     let mut idents_altered: BTreeMap<Entid, IdentAlteration> = BTreeMap::new();
 
-    // Asserted, altered, or retracted :db/idents update the relevant entids.
+    // Asserted, altered, or retracted :db/idents update the relevant entids.  Every old ident goes
+    // before any new one arrives: one transaction can move an ident to another entity.
+    for (entid, ident) in &ident_set.retracted {
+        schema.entid_map.remove(entid);
+        schema.ident_map.remove(ident);
+        idents_altered.insert(*entid, IdentAlteration::Ident(ident.clone()));
+    }
+    for (old_ident, _) in ident_set.altered.values() {
+        schema.ident_map.remove(old_ident);
+    }
+
     for (entid, ident) in ident_set.asserted {
         schema.entid_map.insert(entid, ident.clone());
         schema.ident_map.insert(ident.clone(), entid);
         idents_altered.insert(entid, IdentAlteration::Ident(ident.clone()));
     }
 
-    for (entid, (old_ident, new_ident)) in ident_set.altered {
+    for (entid, (_, new_ident)) in ident_set.altered {
         schema.entid_map.insert(entid, new_ident.clone()); // Overwrite existing.
-        schema.ident_map.remove(&old_ident); // Remove old.
-        schema.ident_map.insert(new_ident.clone(), entid); // Insert new.
+        schema.ident_map.insert(new_ident.clone(), entid);
         idents_altered.insert(entid, IdentAlteration::Ident(new_ident.clone()));
-    }
-
-    for (entid, ident) in &ident_set.retracted {
-        schema.entid_map.remove(entid);
-        schema.ident_map.remove(ident);
-        idents_altered.insert(*entid, IdentAlteration::Ident(ident.clone()));
     }
 
     // Component attributes need to change if either:

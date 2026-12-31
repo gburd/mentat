@@ -132,9 +132,11 @@ a write that uses it fails with `ident-not-found`, and a query that uses it
 as a constant matches nothing. Move readers and writers to the new ident
 when you rename.
 
-An ident another entity holds can't be asserted on a second entity in the
-same transaction that retracts it; retract it in one transaction, then
-assert it on the other.
+On the embedded engine and DuckDB one transaction can move an ident to
+another entity, by retracting it from the first and asserting it on the
+second by entid (since 1.23.0; before that both lost it). On pg_mentat that
+is an error: retract the ident in one transaction, then assert it on the
+other.
 
 ### The transaction tempid "datomic.tx"
 
