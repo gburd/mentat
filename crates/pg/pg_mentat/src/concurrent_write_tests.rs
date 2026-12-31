@@ -1149,6 +1149,29 @@ mod tests {
         assert!(err.contains(":db.error/store-not-found"), "{err}");
     }
 
+    /// A writer decides by an attribute's ident whether it notifies a subscription, so
+    /// it waits for a transaction that is renaming the attribute.
+    #[pg_test]
+    fn a_writer_waits_for_the_rename_of_its_attribute() {
+        let Some(r) = Race::new("cw_rename") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/n 1}]"), "e");
+        let a = get(
+            "cw_a",
+            "SELECT entid FROM mentat_cw_rename.schema WHERE ident = ':o/n'",
+        );
+        let raced = r.race(
+            "[{:db/id :o/n :db/ident :o/renamed}]",
+            &format!("[[:db/add {e} {a} 2]]"),
+        );
+        let live = r.live("current_long", e, "o/renamed");
+        r.finish();
+        assert_eq!(raced, (true, String::new()));
+        assert_eq!(live, vec!["2"]);
+    }
+
     /// The advisory locks a transaction holds, by namespace (classid) and mode.
     fn held_locks() -> Vec<(String, String, i64)> {
         Spi::connect(|c| {
