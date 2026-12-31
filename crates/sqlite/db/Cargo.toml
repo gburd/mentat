@@ -13,6 +13,7 @@ sqlcipher = ["rusqlite/sqlcipher"]
 [dependencies]
 indexmap = "~2.14"
 itertools = "~0.15"
+libc = "~0.2"
 lazy_static = "~1.5"
 log = "~0.4"
 ordered-float = "5.3"
