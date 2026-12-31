@@ -25,6 +25,7 @@ use edn::query::{
 pub enum DatomsTable {
     Datoms,          // The non-fulltext datoms table.
     FulltextValues,  // The virtual table mapping IDs to strings.
+    FulltextHistory, // The same, with every string the store ever held.
     FulltextDatoms,  // The fulltext-datoms view.
     AllDatoms,       // Fulltext and non-fulltext datoms.
     Computed(usize), // A computed table, tracked elsewhere in the query.
@@ -51,7 +52,7 @@ impl DatomsTable {
     pub fn name(&self) -> &'static str {
         match *self {
             DatomsTable::Datoms => "datoms",
-            DatomsTable::FulltextValues => "fulltext_values",
+            DatomsTable::FulltextValues | DatomsTable::FulltextHistory => "fulltext_values",
             DatomsTable::FulltextDatoms => "fulltext_datoms",
             DatomsTable::AllDatoms => "all_datoms",
             DatomsTable::Computed(_) => "c",

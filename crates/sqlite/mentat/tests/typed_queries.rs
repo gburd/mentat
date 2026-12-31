@@ -178,6 +178,13 @@ fn fulltext_values_in_the_past() {
     let since = |q: &str, t| rows(s.q_once_since(q, None, t).expect(q).results);
     assert_eq!(since(value, t0), ["goodbye"]);
     assert_eq!(since(value, t1), ["goodbye"]);
+    let search =
+        |word: &str| format!("[:find [?v ...] :where [(fulltext $ :v/ft \"{word}\") [[?e ?v]]]]");
+    assert_eq!(past(&search("hello"), t1), ["hello world"]);
+    assert!(past(&search("goodbye"), t1).is_empty());
+    assert!(past(&search("hello"), t2).is_empty());
+    assert_eq!(since(&search("goodbye"), t1), ["goodbye"]);
+    assert!(since(&search("goodbye"), t2).is_empty());
     let input = QueryInputs::with_value_sequence(vec![(
         var("?v"),
         TypedValue::typed_string("hello world"),

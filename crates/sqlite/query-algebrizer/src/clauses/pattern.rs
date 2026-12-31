@@ -886,7 +886,8 @@ impl ConjoiningClauses {
 
         // Apply any whole-query temporal bound to this transactions alias.
         if let Some(temporal) = self.temporal {
-            self.apply_temporal_bound(temporal, table, &col, &pattern);
+            let history = pattern.added != EvolvedNonValuePlace::Placeholder;
+            self.apply_temporal_bound(temporal, table, &col, history);
             if self.is_known_empty() {
                 return Ok(());
             }
@@ -907,12 +908,12 @@ impl ConjoiningClauses {
     ///     added after S, not the log after S.
     ///   * A *history* pattern (an explicit `added`) gets only the tx bounds:
     ///     the log in that window, retractions included.
-    fn apply_temporal_bound(
+    pub(crate) fn apply_temporal_bound(
         &mut self,
         temporal: crate::clauses::TemporalBound,
         table: DatomsTable,
         col: &crate::types::TableAlias,
-        pattern: &EvolvedPattern,
+        history: bool,
     ) {
         use crate::types::{Column, ComputedTable, Inequality, QueryValue, TransactionsColumn};
         use core_traits::TypedValue;
@@ -941,7 +942,7 @@ impl ConjoiningClauses {
                 right: QueryValue::TypedValue(TypedValue::Ref(t)),
             });
         }
-        if pattern.added != EvolvedNonValuePlace::Placeholder {
+        if history {
             return;
         }
 

@@ -849,14 +849,19 @@ fn qualified_alias_push_sql(out: &mut dyn QueryBuilder, qa: &QualifiedAlias) -> 
 // We don't own SourceAlias or QueryFragment, so we can't implement the trait.
 fn source_alias_push_sql(out: &mut dyn QueryBuilder, sa: &SourceAlias) -> BuildQueryResult {
     let SourceAlias(table, alias) = sa;
-    if out.dialect() == Dialect::DuckDb && *table == DatomsTable::FulltextValues {
+    let texts = match table {
+        DatomsTable::FulltextValues => "datoms WHERE index_fulltext",
+        DatomsTable::FulltextHistory => "transactions WHERE value_type_tag = 10",
+        _ => "",
+    };
+    if out.dialect() == Dialect::DuckDb && !texts.is_empty() {
         // A DuckDB store keeps fulltext values as plain strings in `datoms`:
         // each distinct text is keyed by itself. Read from `datoms` here, not
         // the store's `fulltext_values` view, so a store from before 1.18
         // (an empty table of that name) matches too, even read-only.
-        out.push_sql(
-            "(SELECT DISTINCT a, v_s AS rowid, v_s AS text FROM datoms WHERE index_fulltext)",
-        );
+        out.push_sql(&format!(
+            "(SELECT DISTINCT a, v_s AS rowid, v_s AS text FROM {texts})"
+        ));
         out.push_sql(" AS ");
         return out.push_identifier(alias.as_str());
     }
