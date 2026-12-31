@@ -10,27 +10,58 @@
 -- partition_tx_seq gets CACHE 1.  ALTER SEQUENCE also throws away the ids that
 -- open sessions have cached: the next id is above every id handed out or cached.
 --
--- It needs a lock that conflicts with each transaction that has drawn an id and
--- is still open.  Each try takes all of them under a 1 ms lock_timeout, or lets
--- go of what it got and tries again 50-150 ms later, so the upgrade never waits
--- for a writer while it holds a lock another writer wants.  After 30 s it stops
--- with SQLSTATE 55P03 and has changed nothing.  Once it has them, new writes wait
--- until the upgrade commits, holding what they have read: nothing after this may
--- lock a store's tables.  Add such locks to this block instead.
+-- That needs a lock which conflicts with each transaction that has drawn an id and
+-- is still open.  Each try waits for them a little longer than the one before, but
+-- never as long as deadlock_timeout, and then lets go of everything for 50-150 ms.
+-- So no write waits for more than a quarter of a second, and none is taken for a
+-- deadlock with this script.
+--
+-- A transaction that writes to several stores can hold the sequence of one that
+-- comes later here, and want one that this script has.  So every second try starts
+-- with ACCESS EXCLUSIVE on mentat.stores, which each write reads first: once it is
+-- granted, no such transaction is open.  The other tries get past a long query,
+-- which holds that table but no sequence.
+--
+-- After 30 s it stops with SQLSTATE 55P03 and has changed nothing.  Once it has the
+-- locks, new writes wait until the upgrade commits, holding what they have read:
+-- nothing after this may lock a store's tables.  Add such locks to this block
+-- instead.
 DO $txseq$
 DECLARE
     seq REGCLASS;
     seqs REGCLASS[];
+    tries INT := 0;
+    started TIMESTAMPTZ;
+    patience INT := 1;  -- ms, for one try
+    max_patience INT;
+    -- The first step from 1.18.0 locks the stores' tables, so all their readers and
+    -- writers wait for this transaction already: then there is one try.
+    tables_locked BOOLEAN;
     deadline TIMESTAMPTZ := pg_catalog.clock_timestamp() + INTERVAL '30 seconds';
     old_timeout TEXT := pg_catalog.current_setting('lock_timeout');
     old_path TEXT := pg_catalog.current_setting('search_path');
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
+    SELECT greatest(1, least(250, setting::INT / 2)) INTO max_patience
+      FROM pg_settings WHERE name = 'deadlock_timeout';
+    SELECT EXISTS (SELECT 1 FROM pg_locks
+                    WHERE pid = pg_catalog.pg_backend_pid() AND mode = 'AccessExclusiveLock' AND granted
+                      AND locktype = 'relation' AND relation = 'mentat.schema'::regclass)
+      INTO tables_locked;
+    IF tables_locked THEN
+        patience := max_patience;
+    END IF;
     LOOP
+        tries := tries + 1;
+        started := pg_catalog.clock_timestamp();
         BEGIN
-            PERFORM pg_catalog.set_config('lock_timeout', '1ms', true);
+            PERFORM pg_catalog.set_config('lock_timeout', patience || 'ms', true);
             -- No store is made, dropped or renamed meanwhile.
-            LOCK TABLE mentat.stores IN SHARE MODE;
+            IF tries % 2 = 0 THEN
+                LOCK TABLE mentat.stores IN ACCESS EXCLUSIVE MODE;
+            ELSE
+                LOCK TABLE mentat.stores IN SHARE MODE;
+            END IF;
             SELECT pg_catalog.array_agg(c.oid::regclass ORDER BY s.store_id) INTO seqs
               FROM mentat.stores s
               JOIN pg_namespace n ON n.nspname = s.schema_name
@@ -38,16 +69,21 @@ BEGIN
                              AND c.relkind = 'S'
              WHERE s.schema_name = 'mentat' OR s.schema_name = 'mentat_' || s.store_name;
             FOREACH seq IN ARRAY seqs LOOP
+                -- What is left of this try.
+                PERFORM pg_catalog.set_config('lock_timeout', greatest(1, patience - pg_catalog.date_part(
+                    'epoch', pg_catalog.clock_timestamp() - started) * 1000)::INT || 'ms', true);
                 EXECUTE pg_catalog.format('ALTER SEQUENCE %s CACHE 1', seq);
             END LOOP;
             EXIT;
         EXCEPTION WHEN lock_not_available THEN
-            IF pg_catalog.clock_timestamp() > deadline THEN
+            IF tables_locked OR pg_catalog.clock_timestamp() > deadline THEN
                 RAISE EXCEPTION USING ERRCODE = 'lock_not_available',
-                    MESSAGE = 'pg_mentat upgrade: the stores stayed busy for 30 seconds',
-                    HINT = 'A transaction that wrote to a store is still open. Run ALTER EXTENSION pg_mentat UPDATE again once it has ended.';
+                    MESSAGE = 'pg_mentat upgrade: the stores stayed busy' ||
+                              CASE WHEN tables_locked THEN '' ELSE ' for 30 seconds' END,
+                    HINT = 'Transactions that write to a store are open, one after the other or for long. Run ALTER EXTENSION pg_mentat UPDATE again once they have ended, or stop the writers for it.';
             END IF;
         END;
+        patience := least(2 * patience, max_patience);
         PERFORM pg_catalog.pg_sleep(0.05 + 0.1 * pg_catalog.random());
     END LOOP;
     PERFORM pg_catalog.set_config('lock_timeout', old_timeout, true);

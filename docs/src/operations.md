@@ -816,6 +816,20 @@ Run `ALTER EXTENSION pg_mentat UPDATE` in a session you open after installing th
 new package. One that has used pg_mentat before has the old library loaded, and the
 update fails there with `could not find function "lock_whole_store_wrapper"`.
 
+The update from 1.19.1 or later takes milliseconds once no transaction that wrote to
+a store is open. It waits for such a moment for up to 30 s, and gets it beside
+clients that write without a pause, if their transactions are short: with 16 of them,
+10 ms each, it took half a second. While it tries, a write or a query waits 0.25 s
+for it at most. If a transaction that wrote to a store stays open for the 30 s, the
+update fails with SQLSTATE 55P03, `the stores stayed busy`, and changes nothing. End
+that transaction, or stop the writers, and run it again.
+
+From 1.18.0, stop the writers for the update. The update runs the 1.18.0 to 1.19.1 step first
+([section 9](#9-upgrading-to-1190)), which needs a moment without any reader or writer
+of a store and gives up after 30 s (`could not lock the stores' tables`): four clients
+that write without a pause are enough to keep it out. If a transaction is open that
+wrote to a store and was rolled back to a savepoint, the update fails as well, at once.
+
 Reconnect every session that writes, right after `ALTER EXTENSION pg_mentat
 UPDATE`: restart the application or its connection pool, or end the sessions with
 `pg_terminate_backend`. A session keeps the library it has loaded until it ends,
