@@ -577,8 +577,22 @@ Differences from SQLite:
   mentat calls read and write the database they are made in (1.11 through
   1.17.2 sent every database's calls to the first one's). Still open,
   [#378](https://codeberg.org/gregburd/mentat/issues/378): the pool's
-  connections keep a database open after its client closes it. Opening the
-  same file again in the same process then hangs (Python's
-  `duckdb.connect` spins at 100% CPU), and each closed database's memory and
-  threads stay in use until the process exits. Open the file again in a new
-  process instead.
+  connections keep a database open after its client closes it. Until the
+  process exits,
+  - opening the same file again in that process hangs (Python's
+    `duckdb.connect` spins at 100% CPU), even if the file was deleted first;
+  - no other process can open the file ("Could not set lock on file");
+  - each closed database's memory and threads stay in use.
+
+  To open and close a file many times in one process, attach it to a database
+  that stays open. `DETACH` closes the file:
+
+  ```sql
+  -- in an in-memory database, with mentat loaded into it once
+  ATTACH 'data.duckdb' AS f;
+  SELECT edn_t('f.default', '[{:person/name "Ann"}]');
+  DETACH f;
+  ```
+
+  Or keep one connection open for the life of the process, with a cursor for
+  each task.
