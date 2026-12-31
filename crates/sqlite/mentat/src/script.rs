@@ -50,7 +50,7 @@ use core_traits::{Binding, StructuredMap, TypedValue};
 use edn::entities::EntidOrIdent;
 use mentat_core::{HasSchema, Keyword};
 use mentat_db::debug;
-use mentat_script::{DbRef, ScriptBackend, TxReport};
+use mentat_script::{lookup_ref_query, DbRef, ScriptBackend, TxReport};
 use mentat_transaction::query::{QueryOutput, QueryResults};
 use mentat_transaction::Queryable;
 
@@ -442,11 +442,7 @@ impl ScriptBackend for MentatBackend {
                 .map(|k| k.0)
                 .ok_or_else(|| format!("unknown ident {kw}")),
             edn::Value::Vector(v) if v.len() == 2 => {
-                let (attr, val) = (&v[0], &v[1]);
-                if !matches!(attr, edn::Value::Keyword(_)) {
-                    return Err("lookup-ref attr must be a keyword".into());
-                }
-                let query = format!("[:find ?e . :where [?e {attr} {val}]]");
+                let query = lookup_ref_query(v)?;
                 let out = store.q_once(&query, None).map_err(|e| e.to_string())?;
                 match out.results {
                     QueryResults::Scalar(Some(Binding::Scalar(TypedValue::Ref(e)))) => Ok(e),

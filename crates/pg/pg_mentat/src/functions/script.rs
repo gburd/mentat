@@ -29,7 +29,7 @@ use pgrx::prelude::*;
 
 use serde_json::Value as J;
 
-use mentat_script::{DbRef, ScriptBackend, TxReport};
+use mentat_script::{lookup_ref_query, DbRef, ScriptBackend, TxReport};
 
 /// A fresh sandboxed scripting interpreter with the `mentat.store/*` prims
 /// registered over the [`PgBackend`].
@@ -322,11 +322,7 @@ impl ScriptBackend for PgBackend {
                 .resolve_ident(&kw.to_string())
                 .ok_or_else(|| format!("unknown ident {kw}")),
             edn::Value::Vector(v) if v.len() == 2 => {
-                let (attr, val) = (&v[0], &v[1]);
-                if !matches!(attr, edn::Value::Keyword(_)) {
-                    return Err("lookup-ref attr must be a keyword".into());
-                }
-                let query = format!("[:find ?e . :where [?e {attr} {val}]]");
+                let query = lookup_ref_query(v)?;
                 let out = run_q(self.store(db.conn)?, &query, temporal_inputs(db))?;
                 out.get("result")
                     .and_then(J::as_i64)

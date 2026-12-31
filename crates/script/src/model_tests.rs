@@ -457,6 +457,40 @@ pub fn cas_and_retract_entity(it: &mut Interpreter) {
     assert_eq!(person(it, "Alice"), alice);
 }
 
+/// A lookup ref names an entity by a value. A symbol isn't one: in a query it
+/// would match every value, and a transaction function would act on an entity
+/// that its caller couldn't name.
+pub fn a_lookup_ref_takes_only_a_value(it: &mut Interpreter) {
+    seed_people(it);
+    let alice = person(it, "Alice");
+    let entity = |it: &mut Interpreter, r: &str| {
+        it.eval_to_string(&format!(
+            "(:db/id (mentat.store/entity (mentat.store/db c) {r}))"
+        ))
+    };
+    assert_eq!(entity(it, "[:person/name \"Alice\"]").unwrap(), alice);
+    for value in [
+        "?x", "_", "$", "%", "nil", "(?x ?y)", "[?x]", "{:a 1}", "#{1}",
+    ] {
+        let named = entity(it, &format!("'[:person/name {value}]"));
+        assert!(named.is_err(), "{value} named {named:?}");
+    }
+    it.eval_to_string(
+        "(mentat.store/transact c \
+           [{:db/ident :person/older \
+             :db/fn \"(fn [db who] [[:db/add (:db/id (mentat.store/entity db who)) :person/age 99]])\"}])",
+    )
+    .expect("install :person/older");
+    let older = |it: &mut Interpreter, who: &str| {
+        it.eval_to_string(&format!(
+            "(mentat.store/transact c '[[:person/older {who}]])"
+        ))
+    };
+    older(it, "[:person/name \"Bob\"]").expect("a value");
+    let err = older(it, "[:person/name ?x]").expect_err("a symbol");
+    assert!(err.contains("?x"), "{err}");
+}
+
 /// User-defined transaction functions (issues #325, #333): an ident carrying
 /// `:db/fn` (mino source of `(fn [db & args] ...)` returning tx-data) is
 /// invoked as `[:my/fn arg ...]` inside a transaction, on every backend.

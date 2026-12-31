@@ -29,7 +29,7 @@ use crate::{DuckStore, SqlConn};
 use core_traits::{Binding, StructuredMap, TypedValue};
 use mentat_core::{HasSchema, Keyword};
 use mentat_query_projector::{QueryOutput, QueryResults};
-use mentat_script::{DbRef, ScriptBackend, TxReport};
+use mentat_script::{lookup_ref_query, DbRef, ScriptBackend, TxReport};
 
 const SCRIPT_LIMITS: mino_rs::Limits = mino_rs::Limits {
     steps: Some(10_000_000),
@@ -193,11 +193,7 @@ impl ScriptBackend for DuckBackend {
                 .map(|k| k.0)
                 .ok_or_else(|| format!("unknown ident {kw}")),
             edn::Value::Vector(v) if v.len() == 2 => {
-                let (attr, val) = (&v[0], &v[1]);
-                if !matches!(attr, edn::Value::Keyword(_)) {
-                    return Err("lookup-ref attr must be a keyword".into());
-                }
-                let query = format!("[:find ?e . :where [?e {attr} {val}]]");
+                let query = lookup_ref_query(v)?;
                 match self.query(db, &query, &[])?.results {
                     QueryResults::Scalar(Some(Binding::Scalar(TypedValue::Ref(e)))) => Ok(e),
                     _ => Err(format!("lookup-ref {arg} resolved to no entity")),
