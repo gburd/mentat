@@ -52,6 +52,7 @@ model_test!(retracting_an_absent_value_is_a_no_op);
 model_test!(rename_and_retract_logs_one_retraction);
 model_test!(list_form_ref_vector_is_one_lookup_ref);
 model_test!(transaction_functions);
+model_test!(a_transaction_function_opens_only_its_store);
 model_test!(transaction_function_arguments_are_data);
 model_test!(long_and_double_values_stay_distinct);
 model_test!(untyped_long_and_double_values_stay_distinct);
@@ -61,6 +62,48 @@ model_test!(with_is_speculative_and_does_not_commit);
 fn eval(it: &mut mino_rs::Interpreter, src: &str) -> String {
     it.eval_to_string(src)
         .unwrap_or_else(|e| panic!("{src}: {e}"))
+}
+
+/// A script may open other stores of the same database, and so create them. A
+/// transaction function can't: it neither reads the one nor makes the other.
+#[test]
+fn a_transaction_function_reaches_no_other_store() {
+    let c: &'static Connection = Box::leak(Box::new(Connection::open_in_memory().unwrap()));
+    let conn: &'static dyn SqlConn = Box::leak(Box::new(DuckConn::new(c)));
+    let mut it = script::interpreter(conn, "default");
+    m::seed(&mut it);
+    eval(
+        &mut it,
+        "(def other (mentat.store/open \"other\"))
+         (mentat.store/transact other
+           [{:db/ident :s/v :db/valueType :db.type/string :db/cardinality :db.cardinality/one}])
+         (mentat.store/transact other [{:s/v \"secret\"}])
+         (mentat.store/transact c
+           [{:db/ident :f/read :db/fn \"(fn [db p] (mentat.store/q
+               (mentat.store/db (mentat.store/open p)) '[:find ?v :where [_ :s/v ?v]]) [])\"}
+            {:db/ident :f/make :db/fn \"(fn [db p] (mentat.store/open p) [])\"}])",
+    );
+    let stores = || -> i64 {
+        let sql = "SELECT count(DISTINCT table_schema) FROM information_schema.tables";
+        c.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let before = stores();
+    for call in ["[:f/read \"other\"]", "[:f/make \"other\"]", "[:f/make \"made\"]"] {
+        let err = it.eval_to_string(&format!("(mentat.store/transact c [{call}])"));
+        let err = err.expect_err(call);
+        assert!(err.contains(":db.error/txfn-store-scope"), "{call}: {err}");
+    }
+    assert_eq!(stores(), before);
+    eval(&mut it, "(mentat.store/transact c [[:f/make \"default\"]])");
+    // The same scope on another store, where "default" is the other one.
+    eval(
+        &mut it,
+        "(mentat.store/transact other
+           [{:db/ident :f/make :db/fn \"(fn [db p] (mentat.store/open p) [])\"}])
+         (mentat.store/transact other [[:f/make \"other\"]])",
+    );
+    let err = it.eval_to_string("(mentat.store/transact other [[:f/make \"default\"]])");
+    assert!(err.unwrap_err().contains("runs on ('other')"));
 }
 
 /// `with` on DuckDB rolls its DuckDB transaction back: the speculative tx id

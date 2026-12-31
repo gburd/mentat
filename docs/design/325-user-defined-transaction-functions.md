@@ -126,12 +126,13 @@ tx-fn calls amortizes one interpreter.
   access to the schema — same trust boundary as defining any attribute. (A
   future hardening GUC could gate `:db/fn` installation to a role; noted, not
   built — YAGNI until asked.)
-- A tx-fn reaches only the store being transacted (1.19.0, pg_mentat). It
+- A tx-fn reaches only the store being transacted (pg_mentat since 1.19.0, the
+  embedded and DuckDB stores since 1.23.0). It
   runs its author's code with the invoker's privileges, so if it could open
   other stores, an author with rights on store A could read or change store
   B through any invoker with rights on B. So the fn's backend is pinned:
   `(mentat.store/open)` and `(mentat.store/open "<its store>")` are its
-  store, any other name is `:db.error/txfn-store-scope` (the same error
+  store (an embedded store has no name), any other name is `:db.error/txfn-store-scope` (the same error
   whether or not the name is a store), and handles and db values can name
   no other store. It can't transact or call `with` either
   (`:db.error/txfn-transact`): as in Datomic it returns tx-data. That also

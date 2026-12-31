@@ -660,6 +660,40 @@ pub fn transaction_functions(it: &mut Interpreter) {
     assert!(err.contains("txfn-error"), "{err}");
 }
 
+/// A transaction function runs its author's code with its invoker's rights, so
+/// it opens only the store it runs on. Every other name gets the same error,
+/// whether there is such a store or not.
+pub fn a_transaction_function_opens_only_its_store(it: &mut Interpreter) {
+    seed_people(it);
+    it.eval(
+        r#"(mentat.store/transact c
+             [{:db/ident :person/open :db/fn "(fn [db store] (mentat.store/open store) [])"}
+              {:db/ident :person/count :db/fn "(fn [db age]
+                 [{:person/age age :person/name (str (count (mentat.store/q
+                    (mentat.store/db (mentat.store/open)) '[:find ?n :where [_ :person/name ?n]])))}])"}])"#,
+    )
+    .expect("install");
+    for name in [
+        "acme",
+        ":memory:",
+        "no/such/store.db",
+        "file:acme?mode=memory",
+    ] {
+        let err = it
+            .eval_to_string(&format!(
+                "(mentat.store/transact c [[:person/open {name:?}]])"
+            ))
+            .expect_err(name);
+        assert!(
+            err.contains(":db.error/txfn-store-scope") && err.contains(name),
+            "{name}: {err}"
+        );
+    }
+    it.eval("(mentat.store/transact c [[:person/open nil] [:person/count 7]])")
+        .expect("its own store");
+    person(it, "2").parse::<i64>().expect("counted two names");
+}
+
 /// Strings that end a string, a form or a transaction early if any layer pastes
 /// them into source or EDN text without escaping them.
 const HOSTILE: &[&str] = &[

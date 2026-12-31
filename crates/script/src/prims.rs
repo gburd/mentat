@@ -32,17 +32,7 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
     {
         let b = backend.clone();
         it.register_prim_fn("mentat.store/open", move |_it, args| {
-            let path = match args.first() {
-                None | Some(Value::Nil) => None,
-                Some(Value::Str(s)) => Some(s.as_str().to_string()),
-                Some(other) => {
-                    return Err(throw_str(&format!(
-                        "mentat.store/open: path must be a string, got {}",
-                        print_str(other)
-                    )))
-                }
-            };
-            let id = thr("mentat.store/open", b.borrow_mut().open(path.as_deref()))?;
+            let id = thr("mentat.store/open", b.borrow_mut().open(open_path(args)?))?;
             Ok(Value::Int(id))
         });
     }
@@ -243,8 +233,28 @@ pub fn install(it: &mut mino_rs::Interpreter, backend: Backend) {
 /// the database and return tx-data, so `transact` and `with` are errors. A
 /// function that transacted its own store re-ran itself until the stack
 /// overflowed, and Datomic's transaction functions can't transact either.
-pub fn install_for_tx_fn(it: &mut mino_rs::Interpreter, backend: Backend) {
-    install(it, backend);
+///
+/// A function is its author's code with the rights of whoever invokes it, so it
+/// can open only the store it runs on: without an argument, or by one of
+/// `own_names`. Any other name is refused before the backend sees it, so the
+/// function can't create a store or tell which ones exist.
+pub fn install_for_tx_fn(it: &mut mino_rs::Interpreter, backend: Backend, own_names: &[&str]) {
+    install(it, backend.clone());
+    let own_names: Vec<String> = own_names.iter().map(|s| s.to_string()).collect();
+    it.register_prim_fn("mentat.store/open", move |_it, args| {
+        if let Some(name) = open_path(args)? {
+            if !own_names.iter().any(|own| own == name) {
+                let own = own_names.last().map(|own| format!(" ('{own}')"));
+                return Err(throw_str(&format!(
+                    ":db.error/txfn-store-scope a transaction function can only open the store \
+                     it runs on{}; '{name}' is out of its scope",
+                    own.unwrap_or_default()
+                )));
+            }
+        }
+        let id = thr("mentat.store/open", backend.borrow_mut().open(None))?;
+        Ok(Value::Int(id))
+    });
     for name in ["mentat.store/transact", "mentat.store/with"] {
         it.register_prim_fn(name, |_it, _args| {
             Err(throw_str(
@@ -289,6 +299,19 @@ fn input_json(prim: &str, it: &mut Interp, v: &Value) -> Result<serde_json::Valu
     }
     let v = to_edn(it, v)?;
     json(&v).ok_or_else(|| throw_str(&format!("{prim}: unsupported :in value {v}")))
+}
+
+/// The store that `(mentat.store/open)` or `(mentat.store/open "name")` names,
+/// `None` for the default one.
+fn open_path(args: &[Value]) -> Result<Option<&str>, Throw> {
+    match args.first() {
+        None | Some(Value::Nil) => Ok(None),
+        Some(Value::Str(s)) => Ok(Some(s.as_str())),
+        Some(other) => Err(throw_str(&format!(
+            "mentat.store/open: path must be a string, got {}",
+            print_str(other)
+        ))),
+    }
 }
 
 /// Extract an integer connection handle from a prim argument.

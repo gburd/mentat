@@ -280,8 +280,11 @@ fn expand_tx_fns(
         max_depth,
         |ident| db_fn_source(s, ident),
         |source, args| {
-            let it = interpreter
-                .get_or_insert_with(|| build(conn, store, mentat_script::install_for_tx_fn));
+            let it = interpreter.get_or_insert_with(|| {
+                build(conn, store, |it, backend| {
+                    mentat_script::install_for_tx_fn(it, backend, &[store])
+                })
+            });
             mentat_script::txfn::call(it, source, args)
         },
     )
@@ -318,7 +321,7 @@ pub fn interpreter(conn: &'static dyn SqlConn, store: &str) -> mino_rs::Interpre
 fn build(
     conn: &'static dyn SqlConn,
     store: &str,
-    install: fn(&mut mino_rs::Interpreter, std::rc::Rc<RefCell<dyn ScriptBackend>>),
+    install: impl FnOnce(&mut mino_rs::Interpreter, std::rc::Rc<RefCell<dyn ScriptBackend>>),
 ) -> mino_rs::Interpreter {
     let mut it = mino_rs::Interpreter::sandboxed();
     it.set_limits(SCRIPT_LIMITS);

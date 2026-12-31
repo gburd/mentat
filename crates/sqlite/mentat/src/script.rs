@@ -70,7 +70,8 @@ const SCRIPT_LIMITS: mino_rs::Limits = mino_rs::Limits {
 struct MentatBackend {
     stores: RefCell<HashMap<i64, Store>>,
     next_id: Cell<i64>,
-    /// What a no-arg `(mentat.store/open)` opens; `None` = in-memory (`""`).
+    /// What a no-arg `(mentat.store/open)` opens, and the only file that a
+    /// script can; `None` = in-memory (`""`).
     default_path: Option<String>,
     /// The store being transacted, for transaction functions: handle
     /// [`PINNED`], which a no-arg `(mentat.store/open)` returns. Set only
@@ -167,7 +168,7 @@ pub(crate) fn expand_tx_fns(store: &Store, edn_tx: &str) -> Result<String, Strin
                 it.set_limits(SCRIPT_LIMITS);
                 let backend = MentatBackend::new(None);
                 let pin = Pin::new(&backend, store);
-                mentat_script::install_for_tx_fn(&mut it, Rc::new(RefCell::new(backend)));
+                mentat_script::install_for_tx_fn(&mut it, Rc::new(RefCell::new(backend)), &[]);
                 (it, pin)
             });
             mentat_script::txfn::call(it, source, args)
@@ -187,15 +188,17 @@ pub struct Interpreter {
 
 impl Interpreter {
     /// A fresh scripting interpreter with the `mentat.store/*` prims registered
-    /// over a private table of live SQLite stores.
+    /// over a private table of in-memory stores. Its scripts can't open a file:
+    /// see [`Interpreter::with_default_path`].
     pub fn new() -> Self {
         Self::build(None)
     }
 
     /// Like [`Interpreter::new`], but a no-arg `(mentat.store/open)` opens the
-    /// store at `path` instead of a fresh in-memory one. Hosts that own a
-    /// database (e.g. the DuckDB extension's `edn_eval(db_path, script)`) use
-    /// this so scripts act on that database without naming a path themselves.
+    /// store at `path` instead of a fresh in-memory one, and creates it if it
+    /// doesn't exist. This is the only file that a script can open. It may also
+    /// name it, by exactly the text of `path`. The SQLite extension's
+    /// `edn_eval(db_path, script)` works this way.
     pub fn with_default_path(path: &str) -> Self {
         Self::build(Some(path.to_string()))
     }
@@ -241,10 +244,23 @@ impl Default for Interpreter {
 
 impl ScriptBackend for MentatBackend {
     fn open(&mut self, path: Option<&str>) -> Result<i64, String> {
-        if path.is_none() && self.pinned.get().is_some() {
+        if self.pinned.get().is_some() {
             return Ok(PINNED);
         }
-        let path = path.or(self.default_path.as_deref()).unwrap_or("");
+        let default = self.default_path.as_deref();
+        // Compared as text: looking at the file would tell a script which files
+        // exist.
+        let path = match path {
+            None => default.unwrap_or(""),
+            Some("" | ":memory:") => "",
+            Some(path) if Some(path) == default => path,
+            Some(path) => {
+                return Err(format!(
+                    "a script can't open {path:?}: it can open the store it was started with, \
+                     (mentat.store/open), and new in-memory ones, (mentat.store/open \"\")"
+                ))
+            }
+        };
         let store = Store::open(path).map_err(|e| e.to_string())?;
         let id = self.next_id.get();
         self.next_id.set(id + 1);

@@ -474,10 +474,13 @@ because the interpreter is **sandboxed** and **resource-limited**:
   that would turn it into a privilege escalation.
 
 The SQLite and DuckDB extensions build the same sandboxed interpreter with fixed
-limits (10M steps, 64 MiB heap, depth 1000). They run inside your own process, so the sandbox mainly stops a script
-from reaching the host filesystem; the script can read and write only mentat
-stores (the SQLite extension's store file, or the DuckDB extension's stores in
-the current database).
+limits (10M steps, 64 MiB heap, depth 1000). They run inside your own process,
+so the sandbox mainly stops a script from reaching the host filesystem.  In the
+SQLite extension a script can open the store file you passed and new in-memory
+stores (`(mentat.store/open "")`), and no other path.  In the DuckDB extension
+it can open every mentat store of the current database, and creates one by
+opening a new name.  A transaction function can open only the store it runs on,
+on every backend.
 
 ---
 

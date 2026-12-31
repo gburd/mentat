@@ -90,6 +90,7 @@ SELECT 'pull_attrs=' || json_extract(edn_pull('$DB', '[:person/age]', alice), '\
 SELECT 'eval=' || edn_eval('$DB', '(def c (mentat.store/open))
   (mentat.store/transact c [{:person/name "Carol"}])
   (count (mentat.store/q (mentat.store/db c) (quote [:find ?n :where [_ :person/name ?n]])))');
+SELECT 'open=' || edn_eval('$DB', '(try (mentat.store/open "$DB.made") (catch e "refused"))');
 SELECT 'after_eval=' || group_concat(value, ',') FROM (SELECT value FROM
   json_each(edn_q('$DB', '[:find [?n ...] :where [_ :person/name ?n]]', ''), '\$.result') ORDER BY value);
 
@@ -124,6 +125,8 @@ expect "pull=1"
 expect "pull_id=1"
 expect "pull_attrs=31"
 expect "eval=3"
+expect 'open="refused"'
+[ ! -e "$DB.made" ] || { echo "FAIL: a script created a file"; exit 1; }
 expect "after_eval=Alice,Bob,Carol"
 expect "null=1"
 expect "other=1"

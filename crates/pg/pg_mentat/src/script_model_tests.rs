@@ -88,6 +88,7 @@ mod tests {
     model_pg_test!(rename_and_retract_logs_one_retraction);
     model_pg_test!(list_form_ref_vector_is_one_lookup_ref);
     model_pg_test!(transaction_functions);
+    model_pg_test!(a_transaction_function_opens_only_its_store);
     model_pg_test!(transaction_function_arguments_are_data);
     model_pg_test!(long_and_double_values_stay_distinct);
     // untyped_long_and_double_values_stay_distinct: pg's (sum ?v) over a

@@ -155,8 +155,11 @@ allocated on disk until the store is evicted or the host exits.
 `edn_eval` builds a `mentat::script::Interpreter::with_default_path(db_path)`.
 With that interpreter, calling `(mentat.store/open)` with no arguments opens
 `db_path`. The interpreter is **sandboxed** (`mino_rs::Interpreter::sandboxed()`),
-so `slurp`, `spit`, and the other filesystem prims are unbound. Each eval is
-also limited to 10M steps, a 64 MiB heap, and a call depth of 1000.
+so `slurp`, `spit`, and the other filesystem prims are unbound.
+`(mentat.store/open "")` makes a new in-memory store. `db_path` is the only file
+a script can open: any other path is an error, and nothing is opened or
+created. Each eval is also limited to 10M steps, a 64 MiB heap, and a call depth
+of 1000.
 
 ```sql
 SELECT edn_eval('/tmp/people.db',

@@ -159,6 +159,91 @@ fn with_default_path_makes_no_arg_open_use_that_file() {
     assert!(!r.contains("Zed"), "in-memory store leaked: {r}");
 }
 
+/// A script reaches the store its host gave it and in-memory ones. No other
+/// file is opened, created or told apart from one that doesn't exist, however
+/// its path is written.
+#[test]
+fn a_script_opens_no_file_but_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).display().to_string();
+    let (main, other) = (path("main.db"), path("other.db"));
+    let mut store = mentat::Store::open(&other).unwrap();
+    store
+        .transact(
+            "[{:db/ident :s/v :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        )
+        .unwrap();
+    store.transact("[{:s/v 4711}]").unwrap();
+    drop(store);
+    std::fs::create_dir(path("sub")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&other, path("link.db")).unwrap();
+    let files = || {
+        let names = std::fs::read_dir(dir.path()).unwrap();
+        let mut names: Vec<_> = names.map(|f| f.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let before = files();
+
+    let paths = [
+        other.clone(),
+        path("made.db"),
+        path("link.db"),
+        path("sub/../main.db"),
+        path("sub/../other.db"),
+        format!("{main} "),
+        format!("file:{other}"),
+        format!("file:{}?mode=rwc", path("made.db")),
+        format!("file://{other}?immutable=1"),
+        "file::memory:?cache=shared".into(),
+        "other.db".into(),
+        "./made.db".into(),
+        ".".into(),
+        " ".into(),
+    ];
+    for mut it in [Interpreter::new(), Interpreter::with_default_path(&main)] {
+        for path in &paths {
+            let err = it
+                .eval_to_string(&format!("(mentat.store/open {path:?})"))
+                .expect_err(path);
+            assert!(err.contains("a script can't open"), "{path}: {err}");
+        }
+    }
+    let err = Interpreter::new().eval(&format!("(mentat.store/open {main:?})"));
+    assert!(err.is_err(), "new() has no file of its own");
+    assert_eq!(files(), before);
+
+    // Its own store by name, and in-memory ones.
+    let mut it = Interpreter::with_default_path(&main);
+    let n = it.eval_to_string(&format!(
+        "(def named (mentat.store/open {main:?}))
+         (mentat.store/transact named
+           [{{:db/ident :o/v :db/valueType :db.type/long :db/cardinality :db.cardinality/one}}])
+         (mentat.store/transact named [{{:o/v 1}}])
+         (map (fn [c] (count (mentat.store/entities (mentat.store/db c) :db/ident)))
+              [(mentat.store/open \"\") (mentat.store/open \":memory:\")])
+         (count (mentat.store/entities (mentat.store/db (mentat.store/open)) :o/v))"
+    ));
+    assert_eq!(n.unwrap(), "1");
+
+    // A transaction function has less: only the store it runs on.
+    let mut store = mentat::Store::open(&main).unwrap();
+    store
+        .transact(r#"[{:db/ident :f/open :db/fn "(fn [db p] (mentat.store/open p) [])"}]"#)
+        .unwrap();
+    let before = files();
+    for path in paths.iter().chain([&main, &String::new()]) {
+        let err = store.transact(&format!("[[:f/open {path:?}]]"));
+        let err = err.expect_err(path).to_string();
+        assert!(
+            err.contains(":db.error/txfn-store-scope"),
+            "{path:?}: {err}"
+        );
+    }
+    assert_eq!(files(), before);
+}
+
 /// A transaction that fails while its functions are looked up leaves the store
 /// alone. The store used to be swapped for an empty in-memory one meanwhile,
 /// and stayed swapped when the parser panicked: later writes returned `Ok` and

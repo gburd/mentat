@@ -65,10 +65,9 @@ pub fn build_interpreter_for(store: &str, pinned: bool) -> mino_rs::Interpreter 
     let backend: std::rc::Rc<std::cell::RefCell<dyn ScriptBackend>> =
         std::rc::Rc::new(std::cell::RefCell::new(PgBackend {
             stores: vec![store.to_string()],
-            pinned,
         }));
     if pinned {
-        mentat_script::install_for_tx_fn(&mut it, backend);
+        mentat_script::install_for_tx_fn(&mut it, backend, &["", store]);
     } else {
         mentat_script::install(&mut it, backend);
     }
@@ -130,9 +129,6 @@ COMMENT ON FUNCTION public.mentat_eval(TEXT) IS 'Deprecated since 1.9.0: use edn
 /// `stores[n - 1]`; conn 1 is the store a no-argument `open` returns.
 struct PgBackend {
     stores: Vec<String>,
-    /// A transaction function's backend: `stores` stays `[its store]`, so
-    /// every handle and db value reaches that store or none.
-    pinned: bool,
 }
 
 impl PgBackend {
@@ -156,14 +152,6 @@ impl ScriptBackend for PgBackend {
         };
         if let Some(i) = self.stores.iter().position(|s| s == name) {
             return Ok(i as i64 + 1);
-        }
-        // Before any lookup, so a tx-fn can't tell which names are stores.
-        if self.pinned {
-            return Err(format!(
-                ":db.error/txfn-store-scope a transaction function can only open the store \
-                 it runs on ('{}'); '{name}' is out of its scope",
-                self.stores[0]
-            ));
         }
         if name != "default" {
             validate_store_name(name).map_err(|e| e.to_string())?;
