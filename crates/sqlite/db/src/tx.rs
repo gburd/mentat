@@ -1340,6 +1340,15 @@ where
                 ));
             }
 
+            if let Some((e, a)) = tx_checking::not_a_number(&aev_trie) {
+                bail!(DbErrorKind::NotANumber(
+                    e,
+                    self.schema
+                        .get_ident(a)
+                        .map_or_else(|| a.to_string(), |k| k.to_string())
+                ));
+            }
+
             let errors = tx_checking::cardinality_conflicts(&aev_trie);
             if !errors.is_empty() {
                 bail!(DbErrorKind::SchemaConstraintViolation(

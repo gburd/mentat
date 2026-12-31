@@ -254,6 +254,9 @@ pub enum DbErrorKind {
     #[error("cannot reverse-cache non-unique attribute: {0}")]
     CannotCacheNonUniqueAttributeInReverse(Entid),
 
+    #[error("the value of {1} on entity {0} is NaN, which can't be stored")]
+    NotANumber(Entid, String),
+
     #[error("schema alteration failed: {0}")]
     SchemaAlterationFailed(String),
 

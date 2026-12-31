@@ -105,6 +105,25 @@ fn negative_integers_can_be_bound() {
     );
 }
 
+/// Infinities can be stored and looked for; NaN can't.
+#[test]
+fn numbers_that_are_not_finite() {
+    let mut s = setup();
+    s.transact(r#"[{:v/id "inf" :v/d #f +Infinity} {:v/id "-inf" :v/d #f -Infinity}]"#)
+        .unwrap();
+    let id = |v: &str| format!("[:find [?i ...] :where [?e :v/d {v}] [?e :v/id ?i]]");
+    expect(&s, &id("#f +Infinity"), &["inf"]);
+    expect(&s, &id("#f -Infinity"), &["-inf"]);
+    expect(
+        &s,
+        "[:find [?i ...] :where [?e :v/d ?d] [(< ?d #f +Infinity)] [?e :v/id ?i]]",
+        &["-inf", "one"],
+    );
+    let e = s.transact(r#"[{:v/id "nan" :v/d #f NaN}]"#).unwrap_err();
+    assert!(e.to_string().contains("NaN"), "{e}");
+    expect(&s, &id("#f NaN"), &[]);
+}
+
 /// The nil UUID is a UUID: storing one made every query that returned it fail.
 #[test]
 fn the_nil_uuid_can_be_read() {
