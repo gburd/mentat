@@ -405,9 +405,11 @@ SELECT mentat.enable_multi_tenant_rls(true);
 ALTER SYSTEM SET mentat.enable_multi_tenant_rls = on;
 SELECT pg_reload_conf();
 
--- Two tenants
+-- Two tenants. Their data is in the shared tables of schema mentat. A row here
+-- only reserves an id and a name, and schema_name must be unique.
 INSERT INTO mentat.stores (store_name, schema_name)
-VALUES ('alice', 'mentat'), ('bob', 'mentat');
+VALUES ('alice', 'shared:alice'), ('bob', 'shared:bob')
+RETURNING store_id, store_name;              -- 1 | alice, 2 | bob
 
 -- One role per tenant, each pinned to its store_id via ALTER ROLE
 CREATE ROLE tenant_alice LOGIN PASSWORD 'redacted' NOSUPERUSER NOBYPASSRLS;
