@@ -104,3 +104,20 @@ fn negative_integers_can_be_bound() {
         &["five -1", "one 1"],
     );
 }
+
+/// The nil UUID is a UUID: storing one made every query that returned it fail.
+#[test]
+fn the_nil_uuid_can_be_read() {
+    let mut s = Store::open("").unwrap();
+    s.transact(
+        "[{:db/ident :v/u :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one}]",
+    )
+    .unwrap();
+    s.transact(r#"[{:v/u #uuid "00000000-0000-0000-0000-000000000000"}]"#)
+        .unwrap();
+    let found = s.q_once("[:find ?u . :where [_ :v/u ?u]]", None).unwrap();
+    assert_eq!(
+        found.into_scalar().unwrap(),
+        Some(TypedValue::Uuid(mentat::Uuid::nil()).into())
+    );
+}

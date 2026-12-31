@@ -829,13 +829,6 @@ impl TypedSQLValue for TypedValue {
                         value_type_tag
                     )),
                 };
-                if u.is_nil() {
-                    // Rather than exposing Uuid's ParseError…
-                    bail!(DbErrorKind::BadSQLValuePair(
-                        SqlValue::Blob(x),
-                        value_type_tag
-                    ));
-                }
                 Ok(TypedValue::Uuid(u))
             }
             (13, SqlValue::Text(x)) => crate::to_keyword(&x).map(|k| k.into()),
