@@ -22,7 +22,7 @@ pg_mentat provides Datomic-compatible schema, transactions, and Datalog queries 
 | Lookup refs | Yes | Yes | **Complete** -- `[:unique/attr v]` (or `(lookup-ref a v)`) in entity position, `:db/id`, and as the value of a ref attribute; in map form, for a cardinality-many ref, `[[:a/id 1] [:a/id 2]]` is a list of lookup refs (see [Lookup refs in a list of values](#lookup-refs-in-a-list-of-values)). The embedded engine and DuckDB accept the vector form since 1.18.0 |
 | Upsert (unique/identity) | Yes | Yes | **Complete** |
 | Tx metadata (:db/txInstant) | Yes | Yes | **Complete** -- annotate the transaction with `"datomic.tx"` (1.19.0) |
-| Negative tempids | Yes | No | N/A -- use string tempids; a negative entity id is an error (since 1.23.0) |
+| Negative tempids | Yes | No | N/A -- use string tempids. Since 1.23.0 a negative entity id is an error in an assertion; before, data was stored on it, which `:db/retract`, `:db/retractEntity`, and `mentat_excise` still remove |
 | Unknown or malformed items | Error | Error | Since 1.23.0 an item that isn't one of the forms below is an error. Before, pg_mentat skipped a list `(...)`, a scalar, or a vector without an operation, ignored extra arguments, and took `:any-ns/add` for `:db/add` |
 | `:db/fn` (database functions) | Yes (Clojure) | Yes (mino) | pg_mentat 1.14.0 (`script` builds); embedded SQLite (`mino` feature) and the DuckDB extension in 1.15.0 -- sandboxed mino `(fn [db & args] ...)` returning tx-data; see [Transaction functions](#transaction-functions) |
 

@@ -20,6 +20,12 @@ pub(super) fn lookup_placeholder(i: usize) -> i64 {
     TX_PENDING + 1 + i as i64
 }
 
+/// Is it a `lookup_placeholder` or `TX_PENDING`? A transaction's text is at most
+/// 1 GB, so it has fewer lookup refs than this leaves room for.
+pub(super) fn is_placeholder(e: i64) -> bool {
+    e < TX_PENDING + (1 << 32)
+}
+
 /// One operation of the transaction, its idents and tempids resolved.
 pub(super) enum Op {
     Write(PendingDatom),
@@ -288,8 +294,7 @@ fn lock_known(
         match op {
             Op::Write(d) => {
                 locks.want_attr(d.a);
-                let to_resolve =
-                    matches!(d.v, TypedValue::Ref(r) if r < 0 || req.fresh.contains(&r));
+                let to_resolve = matches!(d.v, TypedValue::Ref(r) if is_placeholder(r) || req.fresh.contains(&r));
                 if d.added && attrs.get(d.a)?.unique_constraint.is_some() && !to_resolve {
                     locks.want_unique(d.a, d.v.type_tag(), &typed_value_key_bytes(&d.v));
                 }

@@ -14,7 +14,7 @@ mod rows;
 mod tx_order;
 
 use crate::error::TX_PENDING;
-use plan::{lookup_placeholder, Change, Op, Plan, Request, Stop};
+use plan::{is_placeholder, lookup_placeholder, Change, Op, Plan, Request, Stop};
 use rows::{by_index, Datom, Rows};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
@@ -1170,7 +1170,7 @@ fn parse_ops(entities: &[edn::Value], names: &mut Names<'_>) -> Result<Vec<Op>, 
     for item in entities {
         match read_form(item)? {
             Form::RetractEntity(e) => {
-                let e = resolve_entity_place(e, names)?;
+                let e = resolve_retracted(e, names)?;
                 if e == TX_PENDING {
                     return Err(MentatError::InvalidTransaction {
                         message: ":db/retractEntity cannot retract the transaction being committed"
@@ -1186,17 +1186,22 @@ fn parse_ops(entities: &[edn::Value], names: &mut Names<'_>) -> Result<Vec<Op>, 
                 ops.extend(cas_ops(e, a, old, new, names)?);
             }
             Form::Write { added, e, a, v } => {
-                let e = resolve_entity_place(e, names)?;
+                let resolve = if added {
+                    resolve_entity_place
+                } else {
+                    resolve_retracted
+                };
+                let e = resolve(e, names)?;
                 let a = resolve_attribute(a)?;
                 // List form takes one value (Datomic's grammar), so on a ref attribute a
                 // vector is a lookup ref under any :db/unique attribute, never a list (#152).
-                let values = if lookup_value_type(a).as_deref() == Some("ref") {
-                    vec![v]
-                } else {
-                    exploded_values(a, v)
-                };
-                for value in values {
-                    let v = encode_attr_value(a, value, names)?;
+                if lookup_value_type(a).as_deref() == Some("ref") {
+                    let v = TypedValue::Ref(resolve(v, names)?);
+                    ops.push(Op::Write(PendingDatom { e, a, v, added }));
+                    continue;
+                }
+                for value in exploded_values(a, v) {
+                    let v = encode_value(value)?;
                     ops.push(Op::Write(PendingDatom { e, a, v, added }));
                 }
             }
@@ -1930,6 +1935,16 @@ fn install_schema_attributes(
         store_cache().invalidate();
     }
     Ok(())
+}
+
+/// The entity place of a retraction. It can be any entid, also one that an assertion
+/// can't name: up to 1.22.0 negative ones were stored, and ones in the transaction
+/// partition that no transaction had.
+fn resolve_retracted(value: &edn::Value, names: &mut Names<'_>) -> Result<i64, BoxErr> {
+    match value {
+        edn::Value::Integer(i) if !is_placeholder(*i) => Ok(*i),
+        _ => resolve_entity_place(value, names),
+    }
 }
 
 /// Resolve entity place (entid, tempid, ident, or lookup ref)

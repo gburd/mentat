@@ -69,7 +69,7 @@ fn excise_internal(
     // Check each entity: reject schema entities and verify partition allows excision
     for &eid in entity_ids {
         // Reject schema entities (db.part/db partition: entid < 10000)
-        if eid < 10000 {
+        if (0..10000).contains(&eid) {
             return Err(format!(
                 ":db.error/excision-denied Cannot excise schema entity {}. \
                  Schema entities (entid < 10000) are protected from excision.",
@@ -78,12 +78,14 @@ fn excise_internal(
             .into());
         }
 
-        // Verify partition allows excision for this entity
+        // Verify partition allows excision for this entity. A negative entid (up to
+        // 1.22.0 a transaction could write one) is in none, and counts as the user's.
         let allowed = Spi::get_one_with_args::<bool>(
             &format!(
                 "SELECT COALESCE( \
                     (SELECT allow_excision FROM {schema_prefix}partitions \
-                     WHERE start_entid <= $1 AND end_entid > $1), FALSE)"
+                     WHERE (start_entid <= $1 AND end_entid > $1) \
+                        OR ($1 < 0 AND name = 'db.part/user')), FALSE)"
             ),
             &[pgrx::datum::DatumWithOid::from(eid)],
         )
