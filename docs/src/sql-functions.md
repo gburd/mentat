@@ -478,7 +478,11 @@ the result changed or not, and one that changed the schema or a `:db/ident`. So 
 `mentat_excise`, `mentat.rebuild_current_projection`, and a real run of
 `mentat.repair_tx_order`. Other repairs, and statements of your own on the store's
 tables, don't: run `DELETE FROM mentat.datoms WHERE false` after them (the view in
-the store's schema), which notifies every subscription of the store. Since
+the store's schema), which notifies every subscription of the store. A trigger of your
+own that writes to the store with `t()`, or through its `datoms` view, notifies. One
+that writes to its `datoms_<type>_new` or `current_<type>` tables directly doesn't,
+unless the transaction that fired it notifies anyway (before 1.23.0 each one did): let
+it run that `DELETE` after its write. Since
 1.23.0 a transaction that changed only other attributes sends nothing. It isn't
 known which attributes a query reads if it has a pull, a variable or an entity id
 in the place of an attribute, or a search function other than `fulltext`; then every
