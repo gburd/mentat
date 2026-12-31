@@ -55,6 +55,17 @@ fn another_applications_database_is_refused_untouched() {
             "another application's database",
         );
     }
+    // Without any table.
+    for (name, sql, why) in [
+        (
+            "view",
+            "CREATE VIEW v AS SELECT 1 AS x;",
+            "(it has a view \"v\")",
+        ),
+        ("id", "PRAGMA application_id = 77;", "(application_id 77)"),
+    ] {
+        refused(&sqlite_file(dir.path(), name, sql), why);
+    }
     let text = dir.path().join("text.db");
     std::fs::write(&text, "x".repeat(5000)).unwrap();
     refused(&text, "not a database");
@@ -77,6 +88,10 @@ fn stores_this_version_cannot_read_are_refused_untouched() {
     c.execute_batch("PRAGMA user_version = 1000").unwrap();
     drop(c);
     refused(&newer, "newer mentat (store version 1000");
+    let c = rusqlite::Connection::open(&newer).unwrap();
+    c.execute_batch("PRAGMA user_version = -1").unwrap();
+    drop(c);
+    refused(&newer, "user_version -1, which no mentat store has");
 }
 
 /// An SQL dump leaves the store version out; the error says how to put it back.

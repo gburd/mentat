@@ -149,15 +149,24 @@ fn use_wal(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
 fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     // One statement, so one snapshot: another connection may be creating the store right now.
     let mut version = 0;
+    let mut application: i32 = 0;
     let mut tables: HashSet<String> = HashSet::new();
+    let mut views: Vec<String> = vec![];
     let mut stmt = conn.prepare(
-        "SELECT v.user_version, t.name FROM pragma_user_version AS v LEFT JOIN sqlite_master AS t
-         ON t.type = 'table' AND t.name NOT GLOB 'sqlite_*'",
+        "SELECT v.user_version, a.application_id, t.type = 'table', t.name
+         FROM pragma_user_version AS v, pragma_application_id AS a LEFT JOIN sqlite_master AS t
+         ON t.type IN ('table', 'view') AND t.name NOT GLOB 'sqlite_*'",
     )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         version = row.get(0)?;
-        tables.extend(row.get::<_, Option<String>>(1)?);
+        application = row.get(1)?;
+        match (row.get(2)?, row.get::<_, Option<String>>(3)?) {
+            (Some(true), Some(name)) => {
+                tables.insert(name);
+            }
+            (_, name) => views.extend(name),
+        }
     }
     let has = |name: &str| tables.contains(name);
     let path = conn.path().unwrap_or_default();
@@ -169,15 +178,26 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
              restored from an SQL dump does: set it to the version of the store that was dumped"
         ))
     } else if version == 0 {
-        tables.iter().min().map(|table| {
+        let sign = if let Some(table) = tables.iter().min() {
+            Some(format!("it has a table \"{table}\""))
+        } else if let Some(view) = views.iter().min() {
+            Some(format!("it has a view \"{view}\""))
+        } else {
+            (application != 0).then(|| format!("application_id {application}"))
+        };
+        sign.map(|sign| {
             format!(
-                "{path} is another application's database (it has a table \"{table}\"), and mentat \
+                "{path} is another application's database ({sign}), and mentat \
                  doesn't add a store to one: give the store a file of its own"
             )
         })
     } else if !has("datoms") {
         Some(format!(
             "{path} is another application's database (user_version {version}, no mentat tables)"
+        ))
+    } else if version < 0 {
+        Some(format!(
+            "{path} has user_version {version}, which no mentat store has"
         ))
     } else if version > CURRENT_VERSION {
         Some(format!(
