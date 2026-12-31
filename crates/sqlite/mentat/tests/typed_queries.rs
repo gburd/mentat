@@ -399,6 +399,37 @@ fn not_without_conditions() {
     }
 }
 
+/// The body of a `not` that the known types and values decide is no condition in SQL, and was
+/// taken for no condition at all.
+#[test]
+fn not_with_a_body_that_is_always_true() {
+    let s = setup();
+    for (query, want) in [
+        (
+            "[:find ?v :where [_ :v/l ?v] (not [(type ?v :db.type/long)])]",
+            vec![],
+        ),
+        (
+            "[:find ?v :where [_ :v/l ?v] (not [(type ?v :db.type/string)])]",
+            vec!["1", "5"],
+        ),
+        (
+            "[:find ?v :where [_ :v/l ?v] (not (not [_ :v/l \"a string\"]))]",
+            vec![],
+        ),
+        (
+            "[:find ?v :where [(ground 7) ?v] (not [(ground 7) ?v])]",
+            vec![],
+        ),
+        (
+            "[:find ?v :where [(ground 7) ?v] (not [(ground 8) ?v])]",
+            vec!["7"],
+        ),
+    ] {
+        expect(&s, query, &want);
+    }
+}
+
 /// A constant in :find is still something to group by.
 #[test]
 fn aggregates_over_a_constant() {
