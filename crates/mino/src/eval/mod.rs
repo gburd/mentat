@@ -7,7 +7,7 @@ use crate::embed::Limits;
 use crate::env::Env;
 use crate::error::{throw_str, Throw};
 use crate::prim::stateful::{AtomState, DelayCell, DelayState};
-use crate::reader::read_all;
+use crate::reader::read_all_paused;
 use crate::symbol::Symbol;
 use crate::value::{PrimClosure, Value};
 use crate::work;
@@ -539,7 +539,8 @@ impl Interp {
     }
 
     fn eval_forms(&mut self, src: &str) -> Result<Value, Throw> {
-        let forms = read_all(src).map_err(|e| throw_str(&format!("read error: {e:?}")))?;
+        let forms = read_all_paused(src, &mut || self.settle_pending())
+            .map_err(|e| throw_str(&format!("read error: {e:?}")))?;
         let mut last = Value::Nil;
         let env = self.root.clone();
         for form in &forms {

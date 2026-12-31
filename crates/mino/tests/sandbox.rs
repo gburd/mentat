@@ -365,6 +365,67 @@ fn many_matches_are_cheap() {
     }
 }
 
+/// The host can stop a primitive in the middle of building a big collection. A
+/// set of a vector of a million took more than 30 seconds in one native call.
+#[test]
+fn building_big_collections_can_be_cancelled() {
+    use mino_rs::{collections::vector::PVec, Value};
+    let numbers = |step: i64| {
+        let numbers = (0..200_000).map(|i| Value::Int(i * step)).collect::<PVec>();
+        Value::Vector(gc::Gc::new(numbers))
+    };
+    let mut setup = Interpreter::sandboxed();
+    setup.def_global("v", numbers(7));
+    setup.def_global("w", numbers(14));
+    let mut eval = |src: &str| setup.eval(src).unwrap_or_else(|e| panic!("{src}: {e}"));
+    let globals = [
+        ("v", numbers(7)),
+        ("m", eval("(apply hash-map v)")),
+        ("n", eval("(apply hash-map w)")),
+        ("s", eval("(set v)")),
+        ("set-text", eval("(str (set v))")),
+        ("map-text", eval("(str (apply hash-map v))")),
+    ];
+    for src in [
+        "(set v)",
+        "(into #{} v)",
+        "(into {} m)",
+        "(apply hash-map v)",
+        "(apply hash-set v)",
+        "(apply assoc {} v)",
+        "(apply conj #{} v)",
+        "(merge m n)",
+        "(merge-with + m n)",
+        "(conj m n)",
+        "(dissoc m 0 14)",
+        "(disj s 0 7)",
+        "(zipmap v v)",
+        "(select-keys m v)",
+        "(distinct v)",
+        "(read-string set-text)",
+        "(read-string map-text)",
+    ] {
+        let mut it = Interpreter::sandboxed();
+        for (name, value) in &globals {
+            it.def_global(name, value.clone());
+        }
+        // Stop at the second call after the primitive has begun. If it doesn't
+        // let the hook run until it is done, there are no more calls.
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let c = calls.clone();
+        it.set_check_hook(Box::new(move || {
+            c.set(c.get() + 1);
+            match c.get() {
+                0..=3 => Ok(()),
+                _ => Err(mino_rs::error::throw_str("cancelled")),
+            }
+        }));
+        let e = err_of(&mut it, &format!("(do {src} 1)"));
+        assert!(e.contains("cancelled"), "{src}: {e}");
+        assert_eq!(calls.get(), 4, "{src}");
+    }
+}
+
 /// The most memory this process ever used, in bytes. Linux only.
 fn peak_rss() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();

@@ -4,9 +4,11 @@
 //! macros (`'` `` ` `` `~` `~@` `@`) expand to `(sym form)` cons lists,
 //! matching mino.
 
+use crate::collections::map::{PMap, PSet};
 use crate::prim::big;
 use crate::symbol::Symbol;
 use crate::value::Value;
+use crate::work::Pause;
 use gc::Gc;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,13 +61,12 @@ impl std::error::Error for ReadError {}
 /// Read one form. Returns the value and the number of bytes consumed
 /// (leading whitespace/comments up to and including the form).
 pub fn read_one(src: &str) -> Result<(Value, usize), ReadError> {
-    let mut r = Reader {
-        src,
-        s: src.as_bytes(),
-        i: 0,
-        qq: Vec::new(),
-        depth: 0,
-    };
+    read_one_paused(src, &mut crate::work::go_on)
+}
+
+/// [`read_one`] that calls `pause` for each form in the text.
+pub fn read_one_paused(src: &str, pause: Pause) -> Result<(Value, usize), ReadError> {
+    let mut r = Reader::new(src, 0, pause);
     r.skip_ws();
     let v = r.read_form();
     // Forms are paid for one by one; this is for the bytes in them and between.
@@ -77,13 +78,12 @@ pub fn read_one(src: &str) -> Result<(Value, usize), ReadError> {
 
 /// Read every form in `src`.
 pub fn read_all(src: &str) -> Result<Vec<Value>, ReadError> {
-    let mut r = Reader {
-        src,
-        s: src.as_bytes(),
-        i: 0,
-        qq: Vec::new(),
-        depth: 0,
-    };
+    read_all_paused(src, &mut crate::work::go_on)
+}
+
+/// [`read_all`] that calls `pause` for each form in the text.
+pub fn read_all_paused(src: &str, pause: Pause) -> Result<Vec<Value>, ReadError> {
+    let mut r = Reader::new(src, 0, pause);
     let mut out = Vec::new();
     loop {
         r.skip_ws();
@@ -104,29 +104,18 @@ pub fn read_all_resilient(src: &str) -> Vec<Result<Value, ReadError>> {
     let bytes = src.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut pause = crate::work::go_on;
     loop {
         // Skip inter-form whitespace/commas/comments.
         {
-            let mut r = Reader {
-                src,
-                s: bytes,
-                i,
-                qq: Vec::new(),
-                depth: 0,
-            };
+            let mut r = Reader::new(src, i, &mut pause);
             r.skip_ws();
             i = r.i;
         }
         if i >= bytes.len() {
             return out;
         }
-        let mut r = Reader {
-            src,
-            s: bytes,
-            i,
-            qq: Vec::new(),
-            depth: 0,
-        };
+        let mut r = Reader::new(src, i, &mut pause);
         match r.read_form() {
             Ok(v) => {
                 i = r.i;
@@ -198,7 +187,7 @@ fn skip_top_form(b: &[u8], mut i: usize) -> usize {
     }
 }
 
-struct Reader<'a> {
+struct Reader<'a, 'b> {
     src: &'a str,
     s: &'a [u8],
     i: usize,
@@ -207,6 +196,9 @@ struct Reader<'a> {
     // Current nesting, capped at MAX_DATA_DEPTH so untrusted input cannot
     // overflow the Rust stack via `read_form` -> `read_seq`/`read_map`.
     depth: usize,
+    // Called for each form. An error, which the interpreter has kept, ends the
+    // read.
+    pause: Pause<'b>,
 }
 
 // read.c is_ws: space, tab, newline, CR, and comma-as-whitespace.
@@ -237,7 +229,18 @@ pub(crate) fn is_symbol(text: &str) -> bool {
     }
 }
 
-impl<'a> Reader<'a> {
+impl<'a, 'b> Reader<'a, 'b> {
+    fn new(src: &'a str, i: usize, pause: Pause<'b>) -> Self {
+        Reader {
+            src,
+            s: src.as_bytes(),
+            i,
+            qq: Vec::new(),
+            depth: 0,
+            pause,
+        }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
@@ -267,6 +270,7 @@ impl<'a> Reader<'a> {
         if !crate::work::spend(150, std::mem::size_of::<Value>() as u64) {
             return Err(ReadError::Limit);
         }
+        (self.pause)().map_err(|_| ReadError::Limit)?;
         // Cap nesting so untrusted input can't overflow the stack: everything
         // that reads another form inside this one, prefixes (`'x`) included.
         let opens = matches!(
@@ -377,14 +381,12 @@ impl<'a> Reader<'a> {
                 // mino: a set *literal* with a duplicate element is a read
                 // error (verified against the binary: MRE008). `set`/`conj`
                 // dedup, but the reader rejects `#{1 1 2}`.
-                let mut set = crate::collections::map::PSet::empty();
-                for e in items {
-                    if set.contains(&e) {
-                        return Err(ReadError::Malformed(
-                            "set literal contains duplicate element".into(),
-                        ));
-                    }
-                    set = set.conj(e);
+                let len = items.len();
+                let set = PSet::build(items, self.pause).map_err(|_| ReadError::Limit)?;
+                if set.count() < len {
+                    return Err(ReadError::Malformed(
+                        "set literal contains duplicate element".into(),
+                    ));
                 }
                 Ok(Value::Set(Gc::new(set)))
             }
@@ -581,13 +583,14 @@ impl<'a> Reader<'a> {
     // last-write-wins via PMap.assoc, first-insertion order preserved.
     fn read_map(&mut self) -> Result<Value, ReadError> {
         self.i += 1; // consume '{'
-        let mut map = crate::collections::map::PMap::empty();
+        let mut entries = Vec::new();
         loop {
             self.skip_ws();
             match self.peek() {
                 None => return Err(ReadError::Unterminated("map")),
                 Some(b'}') => {
                     self.i += 1;
+                    let map = PMap::build(entries, self.pause).map_err(|_| ReadError::Limit)?;
                     return Ok(Value::Map(Gc::new(map)));
                 }
                 _ => {
@@ -599,7 +602,7 @@ impl<'a> Reader<'a> {
                         ));
                     }
                     let v = self.read_form()?;
-                    map = map.assoc(k, v);
+                    entries.push((k, v));
                 }
             }
         }
@@ -819,7 +822,6 @@ fn cons(car: Value, cdr: Value) -> Value {
 // meta is dropped — real symbol/var meta is Phase 4). Ports read.c's meta
 // attach step (attach-to-heap-object) for the collection cases.
 fn attach_reader_meta(target: Value, meta_form: Value) -> Value {
-    use crate::collections::map::PMap;
     let mp: PMap = match &meta_form {
         Value::Map(m) => (*m).clone_shallow_pub(),
         Value::Keyword(_) => PMap::empty().assoc(meta_form.clone(), Value::Bool(true)),

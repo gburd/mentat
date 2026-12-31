@@ -272,7 +272,7 @@ pub fn split(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         pat @ Value::Regex(_) => return regex_split(it, s, pat, limit),
         _ => return Err(throw_str("split: separator must be a string or regex")),
     };
-    work::afford(2 * s.len() as u64, 0)?;
+    work::afford(2 * (s.len() + sep.len()) as u64, 0)?;
     let most = match sep {
         "" => s.len(),
         _ => s.matches(sep).count() + 1,
@@ -321,9 +321,9 @@ fn str_replace(it: &mut Interp, args: &[Value], first_only: bool) -> Result<Valu
         }
     };
     if m.is_empty() {
-        return Ok(Value::Str(Gc::new(s.to_string())));
+        return Ok(args[0].clone());
     }
-    work::afford(4 * s.len() as u64, 0)?;
+    work::afford(4 * (s.len() + m.len()) as u64, 0)?;
     // Output size is known exactly: charge it before building.
     let hits = if first_only {
         s.contains(m) as u64

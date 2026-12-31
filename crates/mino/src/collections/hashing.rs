@@ -308,13 +308,20 @@ fn Gc_ptr_eq_fn(
 // Push the element pairs of two sequentials (cons list or vector) onto the
 // worklist in lockstep. Returns `false` immediately if the lengths differ;
 // otherwise defers element comparison to the worklist.
-fn push_sequential<'a>(a: &'a Value, b: &'a Value, work: &mut Vec<(&'a Value, &'a Value)>) -> bool {
+fn push_sequential<'a>(
+    a: &'a Value,
+    b: &'a Value,
+    pairs: &mut Vec<(&'a Value, &'a Value)>,
+) -> bool {
     let mut ia = SeqCursor::new(a);
     let mut ib = SeqCursor::new(b);
     loop {
+        if !work::spend(10, 0) {
+            return false;
+        }
         match (ia.next(), ib.next()) {
             (None, None) => return true,
-            (Some(x), Some(y)) => work.push((x, y)),
+            (Some(x), Some(y)) => pairs.push((x, y)),
             _ => return false,
         }
     }

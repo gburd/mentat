@@ -90,7 +90,23 @@ pub(crate) fn seq_count(v: &Value) -> usize {
 /// [`to_vec`] for bulk producers: charge the output size to the step/heap
 /// budget BEFORE allocating it.
 fn to_vec_charged(it: &mut Interp, v: &Value) -> Result<Vec<Value>, Throw> {
-    it.charge_values(seq_count(v))?;
+    let n = seq_count(v);
+    it.charge_values(n)?;
+    // The entries of a map become vectors.
+    if let Value::Map(m) = v {
+        let mut out = Vec::with_capacity(n);
+        for (k, v) in m.entries() {
+            work::afford(800, 0)?;
+            it.settle_pending()?;
+            out.push(Value::Vector(Gc::new(PVec::from_vec(vec![
+                k.clone(),
+                v.clone(),
+            ]))));
+        }
+        return Ok(out);
+    }
+    work::afford(100 * n as u64, 0)?;
+    it.settle_pending()?;
     to_vec(v)
 }
 
@@ -132,9 +148,33 @@ impl SeqIter {
     }
 }
 
-/// Charge for building a map or set out of `n` entries that already exist.
-fn afford_rebuild(n: usize) -> Result<(), Throw> {
-    work::afford(600 * n as u64, 0)
+/// The entries that conj of `x` adds to a map: those of another map, a `[k v]`
+/// vector or 2-list, or none for nil.
+fn new_entries(it: &mut Interp, x: &Value) -> Result<Vec<(Value, Value)>, Throw> {
+    match x {
+        Value::Nil => return Ok(Vec::new()),
+        Value::Map(m) => return entries(it, m),
+        _ => {}
+    }
+    let pair = match seq_count(x) {
+        0..=2 => to_vec(x)?,
+        _ => Vec::new(),
+    };
+    match <[Value; 2]>::try_from(pair) {
+        Ok([k, v]) => Ok(vec![(k, v)]),
+        Err(_) => Err(throw_str("conj on a map requires a [k v] pair")),
+    }
+}
+
+/// Copies of a map's entries.
+fn entries(it: &mut Interp, m: &PMap) -> Result<Vec<(Value, Value)>, Throw> {
+    work::fits(32 * m.count() as u64)?;
+    let mut out = Vec::with_capacity(m.count());
+    for (k, v) in m.entries() {
+        it.settle_pending()?;
+        out.push((k.clone(), v.clone()));
+    }
+    Ok(out)
 }
 
 fn first_arg<'a>(args: &'a [Value], name: &str) -> Result<&'a Value, Throw> {
@@ -282,18 +322,43 @@ pub fn nth(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 
 /// `(conj coll x ...)` polymorphic: list prepends, vector appends, set adds,
 /// map takes `[k v]` pairs, nil -> list. Confirmed against the binary.
-pub fn conj(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    if args.is_empty() {
-        return Ok(Value::Vector(Gc::new(PVec::empty())));
+pub fn conj(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+    match args {
+        [] => Ok(Value::Vector(Gc::new(PVec::empty()))),
+        [coll, x] => conj1(it, coll, x),
+        [coll, items @ ..] => conj_all(it, coll, items.to_vec()),
     }
-    let mut coll = args[0].clone();
-    for x in &args[1..] {
-        coll = conj1(&coll, x)?;
+}
+
+/// [`conj1`] of each item in turn.
+fn conj_all(it: &mut Interp, coll: &Value, items: Vec<Value>) -> Result<Value, Throw> {
+    let mut coll = coll.clone();
+    match &coll {
+        Value::Map(m) => {
+            let mut new = Vec::new();
+            for x in &items {
+                work::afford(100, 0)?;
+                it.settle_pending()?;
+                new.append(&mut new_entries(it, x)?);
+            }
+            let m = m.with_entries(new, &mut || it.settle_pending())?;
+            return Ok(Value::Map(Gc::new(m)));
+        }
+        Value::Set(s) => {
+            let s = s.with_items(items, &mut || it.settle_pending())?;
+            return Ok(Value::Set(Gc::new(s)));
+        }
+        _ => {}
+    }
+    for x in items {
+        work::afford(300, 0)?;
+        it.settle_pending()?;
+        coll = conj1(it, &coll, &x)?;
     }
     Ok(coll)
 }
 
-fn conj1(coll: &Value, x: &Value) -> Result<Value, Throw> {
+fn conj1(it: &mut Interp, coll: &Value, x: &Value) -> Result<Value, Throw> {
     match coll {
         // nil conj -> a one-element list; empty-list conj -> prepend.
         Value::Nil | Value::EmptyList => Ok(Value::Cons(Gc::new((x.clone(), Value::EmptyList)))),
@@ -301,34 +366,9 @@ fn conj1(coll: &Value, x: &Value) -> Result<Value, Throw> {
         Value::Vector(v) => Ok(Value::Vector(Gc::new(v.conj(x.clone())))),
         Value::Set(s) => Ok(Value::Set(Gc::new(s.conj(x.clone())))),
         Value::Map(m) => {
-            // Clojure conj on a map accepts: another map (merge), a [k v]
-            // vector/2-list (add), or nil (no-op).
-            match x {
-                Value::Nil => Ok(Value::Map(m.clone())),
-                Value::Map(other) => {
-                    afford_rebuild(m.count() + other.count())?;
-                    let mut out = crate::collections::map::PMap::empty();
-                    for (k, v) in m.entries() {
-                        out = out.assoc(k.clone(), v.clone());
-                    }
-                    for (k, v) in other.entries() {
-                        out = out.assoc(k.clone(), v.clone());
-                    }
-                    Ok(Value::Map(Gc::new(out)))
-                }
-                _ => {
-                    let pair = match seq_count(x) {
-                        0..=2 => to_vec(x)?,
-                        _ => Vec::new(),
-                    };
-                    if pair.len() != 2 {
-                        return Err(throw_str("conj on a map requires a [k v] pair"));
-                    }
-                    Ok(Value::Map(Gc::new(
-                        m.assoc(pair[0].clone(), pair[1].clone()),
-                    )))
-                }
-            }
+            let new = new_entries(it, x)?;
+            let m = m.with_entries(new, &mut || it.settle_pending())?;
+            Ok(Value::Map(Gc::new(m)))
         }
         other => Err(throw_str(&format!(
             "cannot conj onto: {}",
@@ -586,11 +626,8 @@ pub fn into(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if args.len() != 2 {
         return Err(throw_str("into requires exactly 2 arguments"));
     }
-    let mut to = args[0].clone();
-    for x in to_vec_charged(it, &args[1])? {
-        to = conj1(&to, &x)?;
-    }
-    Ok(to)
+    let from = to_vec_charged(it, &args[1])?;
+    conj_all(it, &args[0], from)
 }
 
 pub fn mapv(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
@@ -692,31 +729,23 @@ pub fn set_prim(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     } else {
         to_vec_charged(it, &args[0])?
     };
-    let mut s = PSet::empty();
-    for x in items {
-        s = s.conj(x);
-    }
+    let s = PSet::build(items, &mut || it.settle_pending())?;
     Ok(Value::Set(Gc::new(s)))
 }
 
 /// `(hash-map k v k v ...)`.
-pub fn hash_map(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn hash_map(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if !args.len().is_multiple_of(2) {
         return Err(throw_str("hash-map requires an even number of arguments"));
     }
-    let mut m = PMap::empty();
-    for kv in args.chunks(2) {
-        m = m.assoc(kv[0].clone(), kv[1].clone());
-    }
+    let entries = args.chunks(2).map(|kv| (kv[0].clone(), kv[1].clone()));
+    let m = PMap::build(entries.collect(), &mut || it.settle_pending())?;
     Ok(Value::Map(Gc::new(m)))
 }
 
 /// `(hash-set x ...)`.
-pub fn hash_set(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    let mut s = PSet::empty();
-    for x in args {
-        s = s.conj(x.clone());
-    }
+pub fn hash_set(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+    let s = PSet::build(args.to_vec(), &mut || it.settle_pending())?;
     Ok(Value::Set(Gc::new(s)))
 }
 
@@ -869,6 +898,7 @@ fn sort_indices(
             let (mut left, mut right) = pair.split_at(run.min(pair.len()));
             while let (Some(&l), Some(&r)) = (left.first(), right.first()) {
                 it.steps += 1;
+                it.settle_pending()?;
                 // The right one goes first only if it sorts before the left.
                 let right_first = match cmp {
                     Some(f) => apply(it, f, &[keys[r].clone(), keys[l].clone()])?.is_truthy(),
@@ -900,38 +930,40 @@ pub fn concat(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 }
 
 /// `(assoc coll k v k v ...)`: map or vector.
-pub fn assoc(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn assoc(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if args.len() < 3 || !(args.len() - 1).is_multiple_of(2) {
         return Err(throw_str("assoc requires a coll and key/value pairs"));
     }
-    let mut coll = args[0].clone();
-    for kv in args[1..].chunks(2) {
-        coll = match &coll {
-            Value::Nil => Value::Map(Gc::new(PMap::empty().assoc(kv[0].clone(), kv[1].clone()))),
-            Value::Map(m) => Value::Map(Gc::new(m.assoc(kv[0].clone(), kv[1].clone()))),
-            Value::Vector(v) => {
-                let i = as_int(&kv[0], "assoc")?;
-                if i < 0 {
-                    return Err(throw_str("assoc index out of range"));
-                }
-                match v.assoc(i as usize, kv[1].clone()) {
-                    Some(nv) => Value::Vector(Gc::new(nv)),
-                    None => return Err(throw_str("assoc index out of range")),
-                }
+    let pairs = args[1..].chunks(2);
+    match &args[0] {
+        Value::Nil | Value::Map(_) => {
+            let new = pairs.map(|kv| (kv[0].clone(), kv[1].clone())).collect();
+            let mut pause = || it.settle_pending();
+            Ok(Value::Map(Gc::new(match &args[0] {
+                Value::Map(m) => m.with_entries(new, &mut pause)?,
+                _ => PMap::build(new, &mut pause)?,
+            })))
+        }
+        Value::Vector(v) => {
+            let mut v = (**v).clone();
+            for kv in pairs {
+                work::afford(300, 0)?;
+                it.settle_pending()?;
+                let i = usize::try_from(as_int(&kv[0], "assoc")?).ok();
+                let new = i.and_then(|i| v.assoc(i, kv[1].clone()));
+                v = new.ok_or_else(|| throw_str("assoc index out of range"))?;
             }
-            other => {
-                return Err(throw_str(&format!(
-                    "cannot assoc onto: {}",
-                    crate::printer::print_str(other)
-                )))
-            }
-        };
+            Ok(Value::Vector(Gc::new(v)))
+        }
+        other => Err(throw_str(&format!(
+            "cannot assoc onto: {}",
+            crate::printer::print_str(other)
+        ))),
     }
-    Ok(coll)
 }
 
 /// `(dissoc map k ...)`.
-pub fn dissoc(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn dissoc(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if args.is_empty() {
         return Err(throw_str("dissoc requires a map"));
     }
@@ -941,12 +973,13 @@ pub fn dissoc(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             if args.len() == 1 {
                 return Ok(args[0].clone());
             }
-            afford_rebuild(m.count().saturating_mul(args.len() - 1))?;
-            let mut cur = m.dissoc(&args[1]);
-            for k in &args[2..] {
-                cur = cur.dissoc(k);
+            let mut pause = || it.settle_pending();
+            let gone = PSet::build(args[1..].to_vec(), &mut pause)?;
+            if !gone.iter().any(|k| m.contains(k)) {
+                return Ok(args[0].clone());
             }
-            Ok(Value::Map(Gc::new(cur)))
+            let left = m.without(|k| gone.contains(k), &mut pause)?;
+            Ok(Value::Map(Gc::new(left)))
         }
         other => Err(throw_str(&format!(
             "cannot dissoc from: {}",
@@ -956,19 +989,20 @@ pub fn dissoc(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 }
 
 /// `(disj set x ...)`.
-pub fn disj(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn disj(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if args.len() < 2 {
         return Err(throw_str("disj requires a set and at least one key"));
     }
     match &args[0] {
         Value::Nil => Ok(Value::Nil),
         Value::Set(s) => {
-            afford_rebuild(s.count().saturating_mul(args.len() - 1))?;
-            let mut cur = s.disj(&args[1]);
-            for x in &args[2..] {
-                cur = cur.disj(x);
+            let mut pause = || it.settle_pending();
+            let gone = PSet::build(args[1..].to_vec(), &mut pause)?;
+            if !gone.iter().any(|x| s.contains(x)) {
+                return Ok(args[0].clone());
             }
-            Ok(Value::Set(Gc::new(cur)))
+            let left = s.without(|x| gone.contains(x), &mut pause)?;
+            Ok(Value::Set(Gc::new(left)))
         }
         other => Err(throw_str(&format!(
             "cannot disj from: {}",
@@ -1004,7 +1038,7 @@ pub fn keys(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             if m.is_empty() {
                 Ok(Value::Nil)
             } else {
-                afford_rebuild(m.count())?;
+                work::afford(200 * m.count() as u64, 0)?;
                 Ok(list_of(&m.keys().cloned().collect::<Vec<_>>()))
             }
         }
@@ -1023,7 +1057,7 @@ pub fn vals(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             if m.is_empty() {
                 Ok(Value::Nil)
             } else {
-                afford_rebuild(m.count())?;
+                work::afford(200 * m.count() as u64, 0)?;
                 Ok(list_of(&m.vals().cloned().collect::<Vec<_>>()))
             }
         }
@@ -1035,7 +1069,7 @@ pub fn vals(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 }
 
 /// `(merge m1 m2 ...)`: later maps win; nil args skipped; all-nil -> nil.
-pub fn merge(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn merge(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let mut acc: Option<PMap> = None;
     for a in args {
         match a {
@@ -1044,12 +1078,9 @@ pub fn merge(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
                 // Seed from the FIRST map (cloning its payload) so its metadata
                 // survives. Matches mino: (merge x y) keeps x's meta.
                 None => acc = Some((**m).clone_shallow_pub()),
-                Some(mut cur) => {
-                    afford_rebuild(m.count())?;
-                    for (k, v) in m.entries() {
-                        cur = cur.assoc(k.clone(), v.clone());
-                    }
-                    acc = Some(cur);
+                Some(cur) => {
+                    let new = entries(it, m)?;
+                    acc = Some(cur.with_entries(new, &mut || it.settle_pending())?);
                 }
             },
             other => {
@@ -1081,8 +1112,9 @@ pub fn merge_with(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
                 // Seed from the first map's payload so its metadata survives.
                 None => acc = Some((**m).clone_shallow_pub()),
                 Some(mut cur) => {
-                    afford_rebuild(m.count())?;
                     for (k, v) in m.entries() {
+                        work::afford(2000, 0)?;
+                        it.settle_pending()?;
                         let next = match cur.get(k) {
                             Some(existing) => apply(it, f, &[existing.clone(), v.clone()])?,
                             None => v.clone(),

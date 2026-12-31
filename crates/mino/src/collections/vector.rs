@@ -242,25 +242,33 @@ impl PVec {
         (0..self.count).map(move |i| self.nth(i).unwrap())
     }
 
-    /// Build from a flat Vec, consuming it. vec.c does an O(n) bulk build;
-    /// ponytail: repeated conj is O(n log32 n) but simple and correct — swap
-    /// in the bulk builder if construction ever shows up in a profile.
-    pub fn from_vec(items: Vec<Value>) -> PVec {
-        let mut v = PVec::empty();
-        for item in items {
-            v = v.conj(item);
+    /// Build from a flat Vec, consuming it: the vector that conj of each item in
+    /// turn makes. Ports vec.c's O(n) bulk build.
+    pub fn from_vec(mut items: Vec<Value>) -> PVec {
+        let count = items.len();
+        // The tail is never empty, unless the vector is.
+        let tail = items.split_off(count.saturating_sub(1) / WIDTH * WIDTH);
+        let leaves = items.chunks(WIDTH).map(|c| Node::Leaf(c.to_vec()));
+        let mut level: Vec<Gc<Node>> = leaves.map(Gc::new).collect();
+        let mut shift = 0;
+        while level.len() > 1 {
+            let branches = level.chunks(WIDTH).map(|c| Node::Branch(c.to_vec()));
+            level = branches.map(Gc::new).collect();
+            shift += B;
         }
-        v
+        PVec {
+            root: level.pop(),
+            tail,
+            shift,
+            count,
+            meta: None,
+        }
     }
 }
 
 impl FromIterator<Value> for PVec {
     fn from_iter<I: IntoIterator<Item = Value>>(iter: I) -> PVec {
-        let mut v = PVec::empty();
-        for item in iter {
-            v = v.conj(item);
-        }
-        v
+        PVec::from_vec(iter.into_iter().collect())
     }
 }
 
@@ -348,6 +356,37 @@ mod tests {
     use super::*;
     use crate::printer::print_str;
     use crate::reader::read_one;
+
+    /// A vector built in one go has the shape that conj of each item makes, or
+    /// adding to it and popping it would go wrong.
+    #[test]
+    fn building_in_bulk_is_adding_one_by_one() {
+        for n in [
+            0, 1, 31, 32, 33, 64, 65, 1024, 1055, 1056, 1057, 1088, 32800, 33000, 34000,
+        ] {
+            let items: Vec<Value> = (0..n).map(Value::Int).collect();
+            let conjed = items.iter().fold(PVec::empty(), |v, x| v.conj(x.clone()));
+            let built = PVec::from_vec(items);
+            assert_eq!(
+                (built.shift, built.tail.len()),
+                (conjed.shift, conjed.tail.len()),
+                "{n}"
+            );
+            let ints = |v: &PVec| -> Vec<i64> {
+                v.iter()
+                    .map(|x| match x {
+                        Value::Int(i) => *i,
+                        _ => panic!("not an int"),
+                    })
+                    .collect()
+            };
+            assert_eq!(ints(&built), (0..n).collect::<Vec<_>>());
+            let grow = |v: &PVec| (0..70).fold(v.clone(), |v, i| v.conj(Value::Int(i)));
+            assert_eq!(ints(&grow(&built)), ints(&grow(&conjed)), "{n}");
+            let shrink = |v: &PVec| (0..70.min(n)).fold(v.clone(), |v, _| v.pop().unwrap());
+            assert_eq!(ints(&shrink(&built)), ints(&shrink(&conjed)), "{n}");
+        }
+    }
 
     #[test]
     fn conj_grows_past_32_and_1024() {

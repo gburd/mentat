@@ -132,6 +132,17 @@ pub fn afford(ns: u64, bytes: u64) -> Result<(), Throw> {
     }
 }
 
+/// What long native work calls between its parts, after it has spent for one.
+/// The interpreter bills the part then and runs the host's hook when it is due,
+/// so that the work as a whole may take longer than [`ONE_OPERATION`].
+pub type Pause<'a> = &'a mut dyn FnMut() -> Result<(), Throw>;
+
+/// The [`Pause`] for work that no interpreter is at hand for: it goes on while
+/// the budget lasts.
+pub fn go_on() -> Result<(), Throw> {
+    afford(0, 0)
+}
+
 /// The error for a budget that has run out.
 #[cold]
 pub fn exhausted() -> Throw {

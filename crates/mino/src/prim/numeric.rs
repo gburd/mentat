@@ -932,7 +932,7 @@ pub fn bigint(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let v = one_arg(args, "bigint")?;
     let b = match v {
         Value::Int(n) => BigInt::from(*n),
-        Value::BigInt(b) => b.0.clone(),
+        Value::BigInt(_) => return Ok(v.clone()),
         Value::Ratio(r) => big::div_rem(r.0.numer(), r.0.denom())?.0,
         Value::Float(_) | Value::Float32(_) => {
             let d = match v {
@@ -1033,12 +1033,7 @@ fn unchecked_long_lenient(v: &Value, op: &str) -> Result<i64, Throw> {
         Value::Float32(d) => Ok(trunc_to_long(*d as f64)),
         Value::BigInt(b) => Ok(b.0.to_i64().unwrap_or_else(|| {
             // Wrap: take low 64 bits as two's-complement.
-            let (_sign, bytes) = b.0.to_bytes_le();
-            let mut buf = [0u8; 8];
-            for (i, byte) in bytes.iter().take(8).enumerate() {
-                buf[i] = *byte;
-            }
-            let mag = u64::from_le_bytes(buf);
+            let mag = b.0.iter_u64_digits().next().unwrap_or(0);
             let v = if b.0.is_negative() {
                 mag.wrapping_neg()
             } else {

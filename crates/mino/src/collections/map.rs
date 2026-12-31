@@ -12,12 +12,14 @@
 //!
 //! ponytail: `dissoc` rebuilds the HAMT from the surviving keys rather than
 //! porting a structural `hamt_dissoc` -- mino's persistent `mino_map_dissoc1`
-//! does exactly this (rebuild from key_order minus the key). O(n log n) per
-//! dissoc; add a structural node-collapse if dissoc-heavy workloads appear.
+//! does exactly this (rebuild from key_order minus the key). O(n) per dissoc;
+//! add a structural node-collapse if dissoc-heavy workloads appear.
 
 use crate::collections::hashing::{eq_val, hash_val};
 use crate::collections::vector::PVec;
+use crate::error::Throw;
 use crate::value::Value;
+use crate::work::{self, Pause};
 use gc::{Finalize, Gc, Trace};
 
 const B: u32 = 5;
@@ -216,6 +218,117 @@ fn hamt_assoc(
     }
 }
 
+/// The nanoseconds that [`bulk`] takes for each entry, and adding one to a large
+/// map.
+const BUILD: u64 = 600;
+const ADD: u64 = 2000;
+
+/// The memory that [`bulk`] takes for each entry while it works.
+const SCRATCH: u64 = 64;
+
+/// The digits of a hash with the first one, which picks the slot at the root, in
+/// the highest bits: hashes in this order go through the trie from left to right.
+fn root_first(hash: u32) -> u32 {
+    (0..32).step_by(B as usize).fold(0, |acc, shift| {
+        let bits = B.min(32 - shift);
+        (acc << bits) | digit(hash, shift)
+    })
+}
+
+/// A trie being built out of all its entries at once.
+struct Bulk<'a, 'b> {
+    entries: &'a [(Value, Value)],
+    /// For each entry whether its key is equal to an earlier one's.
+    repeated: Vec<bool>,
+    pause: Pause<'b>,
+}
+
+impl Bulk<'_, '_> {
+    /// The subtree at level `shift` for the entries that `order` names. It isn't
+    /// empty, and each element is the hash in `root_first` form and the place of
+    /// one entry, sorted. Of equal keys the first stays, with the last value.
+    fn subtree(&mut self, order: &[u64], shift: u32) -> Result<Slot, Throw> {
+        let hash = |o: &u64| (o >> 32) as u32;
+        if hash(&order[0]) != hash(&order[order.len() - 1]) {
+            let (mut bitmap, mut subnode_mask, mut slots) = (0, 0, Vec::new());
+            // The digit of this level, and how far down it is.
+            let below = 32u32.saturating_sub(shift + B);
+            let digit = |o: &u64| (hash(o) >> below) & (MASK >> (B - B.min(32 - shift)));
+            for part in order.chunk_by(|a, b| digit(a) == digit(b)) {
+                let slot = self.subtree(part, shift + B)?;
+                bitmap |= 1 << digit(&part[0]);
+                if matches!(slot, Slot::Child(_)) {
+                    subnode_mask |= 1 << digit(&part[0]);
+                }
+                slots.push(slot);
+            }
+            return Ok(Slot::Child(Gc::new(Node::Bitmap {
+                bitmap,
+                subnode_mask,
+                slots,
+            })));
+        }
+        let mut entries: Vec<Entry> = Vec::with_capacity(1);
+        for o in order {
+            work::spend(BUILD / 2, 0);
+            (self.pause)()?;
+            let place = *o as u32 as usize;
+            let (key, val) = self.entries[place].clone();
+            match entries.iter_mut().find(|e| eq_val(&e.key, &key)) {
+                Some(e) => {
+                    e.val = val;
+                    self.repeated[place] = true;
+                }
+                None => entries.push(Entry { key, val }),
+            }
+        }
+        if let [entry] = entries.as_slice() {
+            return Ok(Slot::Leaf(entry.clone()));
+        }
+        let hash = hash_val(&entries[0].key) as u32;
+        Ok(Slot::Child(Gc::new(Node::Collision { hash, entries })))
+    }
+}
+
+/// The trie of `entries`, and their distinct keys in the order in which they
+/// first appear. Adding one entry at a time copies a path each time, and the
+/// garbage collector then spends seconds on the copies for a large map.
+fn bulk(entries: Vec<(Value, Value)>, pause: Pause) -> Result<(Option<Gc<Node>>, PVec), Throw> {
+    if entries.is_empty() {
+        return Ok((None, PVec::empty()));
+    }
+    work::fits(SCRATCH * entries.len() as u64)?;
+    let mut order = Vec::with_capacity(entries.len());
+    for (place, (key, _)) in entries.iter().enumerate() {
+        work::spend(BUILD / 2, 0);
+        pause()?;
+        let hash = root_first(hash_val(key) as u32);
+        order.push(u64::from(hash) << 32 | place as u64);
+    }
+    order.sort_unstable();
+    let mut bulk = Bulk {
+        entries: &entries,
+        repeated: vec![false; entries.len()],
+        pause,
+    };
+    let root = match &bulk.subtree(&order, 0)? {
+        Slot::Child(node) => node.clone(),
+        Slot::Leaf(entry) => {
+            let hash = hash_val(&entry.key) as u32;
+            hamt_assoc(None, entry.clone(), hash, 0, &mut false)
+        }
+    };
+    let repeated = bulk.repeated;
+    let keys = entries.into_iter().zip(repeated);
+    let keys = keys.filter_map(|((key, _), repeated)| (!repeated).then_some(key));
+    Ok((Some(root), keys.collect()))
+}
+
+/// Whether to add `more` entries to a map of `len` one by one.
+fn one_by_one(len: usize, more: usize) -> bool {
+    more <= 1 || more < len / 16
+}
+
 // Look up a key; None if absent.
 fn hamt_get<'a>(
     mut node: Option<&'a Gc<Node>>,
@@ -283,6 +396,64 @@ impl PMap {
         }
     }
 
+    /// The map that `assoc` of each entry in turn makes. When the budget for
+    /// native work runs out, it is empty.
+    pub fn from_entries(entries: Vec<(Value, Value)>) -> PMap {
+        PMap::build(entries, &mut work::go_on).unwrap_or_else(|_| PMap::empty())
+    }
+
+    /// [`PMap::from_entries`] that calls `pause` for each entry.
+    pub fn build(entries: Vec<(Value, Value)>, pause: Pause) -> Result<PMap, Throw> {
+        let (root, key_order) = bulk(entries, pause)?;
+        Ok(PMap {
+            root,
+            len: key_order.len(),
+            key_order,
+            meta: None,
+        })
+    }
+
+    /// Copies of the entries with a key that `keep` is true for.
+    fn copy_entries(
+        &self,
+        keep: impl Fn(&Value) -> bool,
+        pause: Pause,
+    ) -> Result<Vec<(Value, Value)>, Throw> {
+        work::fits(SCRATCH * self.len as u64)?;
+        let mut out = Vec::with_capacity(self.len);
+        for (k, v) in self.entries() {
+            pause()?;
+            if keep(k) {
+                out.push((k.clone(), v.clone()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `assoc` of each entry in turn.
+    pub fn with_entries(&self, more: Vec<(Value, Value)>, pause: Pause) -> Result<PMap, Throw> {
+        if !one_by_one(self.len, more.len()) {
+            let mut all = self.copy_entries(|_| true, pause)?;
+            all.extend(more);
+            return Ok(PMap::build(all, pause)?.with_meta(self.meta.clone()));
+        }
+        let mut out = self.clone_shallow();
+        // A script takes steps of its own for each call that adds one entry.
+        let cost = if more.len() > 1 { ADD } else { 0 };
+        for (k, v) in more {
+            out = out.assoc(k, v);
+            work::spend(cost, 0);
+            pause()?;
+        }
+        Ok(out)
+    }
+
+    /// `dissoc` of each key for which `gone` is true.
+    pub fn without(&self, gone: impl Fn(&Value) -> bool, pause: Pause) -> Result<PMap, Throw> {
+        let left = self.copy_entries(|k| !gone(k), pause)?;
+        Ok(PMap::build(left, pause)?.with_meta(self.meta.clone()))
+    }
+
     /// A copy carrying `meta` (None clears it). Ports `with-meta` on a map.
     pub fn with_meta(&self, meta: Option<Gc<PMap>>) -> PMap {
         PMap {
@@ -344,14 +515,8 @@ impl PMap {
         if self.len == 0 || !self.contains(key) {
             return self.clone_shallow();
         }
-        let mut out = PMap::empty();
-        for (k, v) in self.entries() {
-            if !eq_val(k, key) {
-                out = out.assoc(k.clone(), v.clone());
-            }
-        }
-        out.meta = self.meta.clone();
-        out
+        let left = self.without(|k| eq_val(k, key), &mut work::go_on);
+        left.unwrap_or_else(|_| self.clone_shallow())
     }
 
     // Cheap structural clone (shares the trie + key_order via Gc/PVec clone).
@@ -410,6 +575,53 @@ impl PSet {
             len: 0,
             meta: None,
         }
+    }
+
+    /// The set that `conj` of each item in turn makes. When the budget for native
+    /// work runs out, it is empty.
+    pub fn from_items(items: Vec<Value>) -> PSet {
+        PSet::build(items, &mut work::go_on).unwrap_or_else(|_| PSet::empty())
+    }
+
+    /// [`PSet::from_items`] that calls `pause` for each item.
+    pub fn build(items: Vec<Value>, pause: Pause) -> Result<PSet, Throw> {
+        work::fits(SCRATCH * items.len() as u64)?;
+        let entries = items.into_iter().map(|x| (x, Value::Bool(true)));
+        let (root, order) = bulk(entries.collect(), pause)?;
+        Ok(PSet {
+            root,
+            len: order.len(),
+            order,
+            meta: None,
+        })
+    }
+
+    /// `conj` of each item in turn.
+    pub fn with_items(&self, more: Vec<Value>, pause: Pause) -> Result<PSet, Throw> {
+        if !one_by_one(self.len, more.len()) {
+            let all = self.iter().cloned().chain(more).collect();
+            return Ok(PSet::build(all, pause)?.with_meta(self.meta.clone()));
+        }
+        let mut out = self.with_meta(self.meta.clone());
+        let cost = if more.len() > 1 { ADD } else { 0 };
+        for x in more {
+            out = out.conj(x);
+            work::spend(cost, 0);
+            pause()?;
+        }
+        Ok(out)
+    }
+
+    /// `disj` of each element for which `gone` is true.
+    pub fn without(&self, gone: impl Fn(&Value) -> bool, pause: Pause) -> Result<PSet, Throw> {
+        let mut left = Vec::new();
+        for x in self.iter() {
+            pause()?;
+            if !gone(x) {
+                left.push(x.clone());
+            }
+        }
+        Ok(PSet::build(left, pause)?.with_meta(self.meta.clone()))
     }
 
     /// A copy carrying `meta` (None clears it). Ports `with-meta` on a set.
@@ -476,14 +688,8 @@ impl PSet {
                 meta: self.meta.clone(),
             };
         }
-        let mut out = PSet::empty();
-        for e in self.iter() {
-            if !eq_val(e, elem) {
-                out = out.conj(e.clone());
-            }
-        }
-        out.meta = self.meta.clone();
-        out
+        let left = self.without(|x| eq_val(x, elem), &mut work::go_on);
+        left.unwrap_or_else(|_| self.with_meta(self.meta.clone()))
     }
 
     /// Iterate elements in insertion order.
@@ -500,6 +706,78 @@ mod tests {
 
     fn kw(name: &str) -> Value {
         Value::Keyword(crate::symbol::Symbol::plain(name))
+    }
+
+    /// A collection built in one go is the one that adding its entries in turn
+    /// makes: the same order, first keys, last values, and still a base for more.
+    #[test]
+    fn building_in_bulk_is_adding_one_by_one() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut pick = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..400 {
+            let (n, range) = (pick(200), 1 + pick(300));
+            // `1` and `1.0` hash the same but aren't equal; so do small and
+            // integral floats of any size.
+            let mut entries: Vec<(Value, Value)> = Vec::new();
+            for i in 0..n {
+                let k = pick(range) as i64;
+                let key = match pick(3) {
+                    0 => Value::Int(k),
+                    1 => Value::Float(k as f64),
+                    _ => kw(&format!("k{k}")),
+                };
+                entries.push((key, Value::Int(i as i64)));
+            }
+            let one_by_one = |base: &PMap, more: &[(Value, Value)]| {
+                more.iter().fold(base.clone_shallow_pub(), |m, (k, v)| {
+                    m.assoc(k.clone(), v.clone())
+                })
+            };
+            let print = |m: PMap| print_str(&Value::Map(Gc::new(m)));
+            let split = pick(n + 1) as usize;
+            let base = one_by_one(&PMap::empty(), &entries[..split]);
+            let all = one_by_one(&base, &entries[split..]);
+            let built = PMap::from_entries(entries.clone());
+            assert_eq!(built.count(), all.count(), "{round}");
+            for (k, v) in all.entries() {
+                assert!(eq_val(built.get(k).unwrap(), v), "{round}");
+            }
+            assert_eq!(
+                print(built.assoc(kw("x"), Value::Nil)),
+                print(all.assoc(kw("x"), Value::Nil))
+            );
+            assert_eq!(
+                print(
+                    base.with_entries(entries[split..].to_vec(), &mut work::go_on)
+                        .unwrap()
+                ),
+                print(all)
+            );
+
+            let items: Vec<Value> = entries.iter().map(|(k, _)| k.clone()).collect();
+            let set = items.iter().fold(PSet::empty(), |s, x| s.conj(x.clone()));
+            let print = |s: PSet| print_str(&Value::Set(Gc::new(s)));
+            let gone = Value::Int(pick(range) as i64);
+            assert_eq!(
+                print(PSet::from_items(items.clone()).disj(&gone)),
+                print(set.disj(&gone))
+            );
+            let base = items[..split]
+                .iter()
+                .fold(PSet::empty(), |s, x| s.conj(x.clone()));
+            assert_eq!(
+                print(
+                    base.with_items(items[split..].to_vec(), &mut work::go_on)
+                        .unwrap()
+                ),
+                print(set)
+            );
+        }
     }
 
     #[test]

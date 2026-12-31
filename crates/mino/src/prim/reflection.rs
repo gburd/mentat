@@ -408,7 +408,7 @@ pub fn read_string(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             ))
         }
     };
-    match crate::reader::read_one(s) {
+    match crate::reader::read_one_paused(s, &mut || it.settle_pending()) {
         Ok((v, _)) => {
             // Run the `#inst` data-reader expansion so the literal reads to its
             // value (an instant map), matching read-time data-reader semantics.

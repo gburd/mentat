@@ -180,17 +180,11 @@ pub fn from_edn(v: &edn::Value) -> Result<Value, String> {
             .into_iter()
             .rev()
             .fold(Value::EmptyList, |tail, x| Value::Cons(Gc::new((x, tail)))),
-        E::Set(items) => Value::Set(Gc::new(
-            all(&mut items.iter())?
-                .into_iter()
-                .fold(PSet::empty(), |s, x| s.conj(x)),
-        )),
+        E::Set(items) => Value::Set(Gc::new(PSet::from_items(all(&mut items.iter())?))),
         E::Map(entries) => {
-            let mut m = PMap::empty();
-            for (k, v) in entries {
-                m = m.assoc(from_edn(k)?, from_edn(v)?);
-            }
-            Value::Map(Gc::new(m))
+            let entry = |(k, v)| Ok((from_edn(k)?, from_edn(v)?));
+            let entries = entries.iter().map(entry).collect::<Result<_, String>>()?;
+            Value::Map(Gc::new(PMap::from_entries(entries)))
         }
         E::Bytes(_) => return Err(format!("{v}: scripts have no bytes type")),
     })
