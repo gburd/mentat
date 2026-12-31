@@ -105,7 +105,13 @@ assertion, so the value was left on no entity.)
 
 Two explicit entities asserting one new unique value in one transaction is
 a conflict too; two tempids asserting one `:db.unique/identity` value are
-one entity.
+one entity. If one of them upserts, through that value or another, both are
+the entity it names (since 1.23.0 on the embedded engine and DuckDB; before
+that the value was dropped):
+
+```clojure
+[{:person/handle "jdoe" :person/email "j@x"} {:person/email "j@x" :person/age 7}]
+```
 
 ### Re-asserting and renaming an ident
 
