@@ -819,40 +819,34 @@ fn is_exact_as_double(c: &ColumnOrExpression) -> bool {
 
 /// `left op right` on DuckDB for the numbers that two values hold, where `op` isn't `=`.
 ///
-/// They are compared as DOUBLEs. That rounds a long past 2^53, which can make two numbers equal
-/// but never swaps them, so for equal DOUBLEs the exact integers decide. (A double that large is
-/// an integer; one past HUGEINT is NULL as an integer, and equals no long.) The first condition
-/// stays outside the `OR`, where DuckDB can use it to join.
+/// They are compared as DOUBLEs.  That rounds a long past 2^53, which can make two numbers equal
+/// but never swaps them, so for equal DOUBLEs the exact integers decide.  (A double that large is
+/// an integer; one past HUGEINT is NULL as an integer, and equals no long.)  A row of the two
+/// compares in that order, and DuckDB can join on it.
+///
+/// Both sides must be known to be numbers, or checked for it: in a row, a NULL is greater than
+/// any number.
 fn push_duckdb_number_comparison(
     out: &mut dyn QueryBuilder,
     op: &str,
     left: &ColumnOrExpression,
     right: &ColumnOrExpression,
 ) -> BuildQueryResult {
-    let compare = |out: &mut dyn QueryBuilder, op: &str, exact: bool| -> BuildQueryResult {
-        push_duckdb_number(out, left, exact)?;
-        out.push_sql(&format!(" {op} "));
-        push_duckdb_number(out, right, exact)
+    let as_doubles = is_exact_as_double(left) || is_exact_as_double(right);
+    let push_side = |out: &mut dyn QueryBuilder, side| -> BuildQueryResult {
+        if as_doubles {
+            return push_duckdb_number(out, side, false);
+        }
+        out.push_sql("row(");
+        push_duckdb_number(out, side, false)?;
+        out.push_sql(", ");
+        push_duckdb_number(out, side, true)?;
+        out.push_sql(")");
+        Ok(())
     };
-    if is_exact_as_double(left) || is_exact_as_double(right) {
-        return compare(out, op, false);
-    }
-    out.push_sql("(");
-    if op != "<>" {
-        compare(out, if op.starts_with('<') { "<=" } else { ">=" }, false)?;
-        out.push_sql(" AND (");
-    }
-    compare(out, op.trim_end_matches('='), false)?;
-    out.push_sql(" OR coalesce(");
-    compare(out, op, true)?;
-    // Equal DOUBLEs that aren't both integers in range are equal.
-    out.push_sql(if op.ends_with('=') {
-        ", true)"
-    } else {
-        ", false)"
-    });
-    out.push_sql(if op == "<>" { ")" } else { "))" });
-    Ok(())
+    push_side(out, left)?;
+    out.push_sql(&format!(" {op} "));
+    push_side(out, right)
 }
 
 /// The number in a value on DuckDB, as a DOUBLE or as an `exact` HUGEINT.
