@@ -23,7 +23,6 @@ pg_mentat provides a native PostgreSQL `edn` type for storing and manipulating [
 The `edn` type is a first-class PostgreSQL type implemented via pgrx. It supports:
 
 - Text I/O: Parse EDN text on input, print EDN text on output
-- Binary I/O: Efficient binary serialization for COPY and replication
 - Equality comparison: `=` and `<>` operators, with hashing for joins, `GROUP BY`, and `SELECT DISTINCT`
 - Collection access: `edn_get`, `edn_nth`, `edn_count`
 - Type checking: `edn_is_nil`, `edn_is_map`, etc.
@@ -80,14 +79,12 @@ SELECT '{:person {:name "Alice" :hobbies ["reading" "chess"]}}'::edn;
 
 ## I/O Functions
 
-These functions handle conversion between text/binary representations and the internal `edn` type. They are called implicitly by PostgreSQL during casts and COPY operations.
+These functions convert between text and the internal form of the `edn` type. PostgreSQL calls them for casts and for `COPY`. There is no binary format, so `COPY ... (FORMAT binary)` is an error for a table with an `edn` column.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `edn_in` | `(text) -> edn` | Parse EDN text into an edn value |
 | `edn_out` | `(edn) -> text` | Convert edn value to EDN text |
-| `edn_send` | `(edn) -> bytea` | Serialize edn value for binary transmission |
-| `edn_recv` | `(bytea) -> edn` | Deserialize edn value from binary data |
 
 ```sql
 -- Explicit parse
@@ -300,17 +297,13 @@ SELECT key FROM config WHERE edn_is_vector(value);
 
 ### Indexing EDN columns
 
-Since `edn` supports equality, you can create B-tree indexes for exact-match lookups:
+A B-tree index needs an ordering, which `edn` doesn't have. Index the text of the value, or of a part of it, and compare text in the query:
 
 ```sql
-CREATE INDEX idx_config_value ON config (value);
-```
+CREATE INDEX idx_config_value ON config ((value::text));
 
-For filtered queries based on EDN functions, use expression indexes:
-
-```sql
--- Index on a specific key extraction
-CREATE INDEX idx_config_host ON config (edn_get(value, ':host'::edn))
+-- Index on a specific key
+CREATE INDEX idx_config_host ON config ((edn_get(value, ':host')::text))
   WHERE edn_is_map(value);
 ```
 
@@ -377,8 +370,6 @@ SELECT ('[' || repeat('[', 101) || repeat(']', 101) || ']')::edn;
 |----------|-----------|-------------|
 | `edn_in` | `(text) -> edn` | Parse EDN text |
 | `edn_out` | `(edn) -> text` | Render EDN text |
-| `edn_send` | `(edn) -> bytea` | Binary serialize |
-| `edn_recv` | `(bytea) -> edn` | Binary deserialize |
 | `edn_get` | `(edn, edn) -> edn` | Map key lookup |
 | `edn_nth` | `(edn, bigint) -> edn` | Vector index access |
 | `edn_count` | `(edn) -> bigint` | Collection size |
