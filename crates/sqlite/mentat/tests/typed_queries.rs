@@ -505,6 +505,19 @@ fn not_with_a_body_that_is_always_true() {
     }
 }
 
+/// A query that finds only constants looked at none of the tables.
+#[test]
+fn constants_with_an_or_that_matches_nothing() {
+    let s = setup();
+    for (or, want) in [
+        ("(or [_ :v/s \"none\"] (and [_ :v/l 1] [_ :v/l 2]))", vec![]),
+        ("(or [_ :v/s \"1\"] (and [_ :v/l 1] [_ :v/l 2]))", vec!["7"]),
+    ] {
+        let query = format!("[:find ?v :where [(ground 7) ?v] {or}]");
+        expect(&s, &query, &want);
+    }
+}
+
 /// A constant in :find is still something to group by.
 #[test]
 fn aggregates_over_a_constant() {
