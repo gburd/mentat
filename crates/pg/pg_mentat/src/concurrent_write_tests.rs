@@ -944,7 +944,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let (ns, h) = crate::functions::write_locks::store_key(0);
-        assert_eq!(held, format!("{ns:x} {h:x} RowShareLock"));
+        assert_eq!(held, format!("{ns:x} {h:x} RowExclusiveLock"));
         // The repair's computation, from the function's source.
         let src = include_str!("../sql/32_moved_idents.sql");
         let a = src.find("        h := 2166136261;").unwrap();
@@ -981,6 +981,29 @@ mod tests {
                 "store_id {sid}"
             );
         }
+    }
+
+    /// A session that loaded the library of 1.22.0 before an upgrade keeps it. It
+    /// holds the store's key SHARE while it writes, and takes none of the keys of
+    /// this version for what it writes, so a writer waits for it.
+    #[pg_test]
+    fn a_writer_waits_for_a_session_with_the_old_library() {
+        let Some(r) = Race::new("cw_old_lib") else {
+            return;
+        };
+        let id: i64 = get(
+            "cw_a",
+            "SELECT store_id FROM mentat.stores WHERE store_name = 'cw_old_lib'",
+        )
+        .parse()
+        .expect("store_id");
+        let (ns, h) = crate::functions::write_locks::store_key(id);
+        let (waited, err) = r.race_sql(
+            &format!("pg_advisory_xact_lock_shared({}, {})", ns as i32, h as i32),
+            "t('cw_old_lib', '[{:db/doc \"new\"}]')",
+        );
+        r.finish();
+        assert_eq!((waited, err.as_str()), (true, ""));
     }
 
     /// The advisory locks a transaction holds, by namespace (classid) and mode.
@@ -1040,7 +1063,7 @@ mod tests {
         assert_eq!(
             gained(&before),
             vec![
-                "4d6e7430 RowShareLock +1",
+                "4d6e7430 RowExclusiveLock +1",
                 "4d6e7431 RowExclusiveLock +2",
                 "4d6e7432 ExclusiveLock +1",
                 "4d6e7433 ExclusiveLock +2"

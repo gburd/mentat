@@ -40,14 +40,17 @@
 //! What a call takes:
 //!
 //! * [`NS_STORE`] (store_id), before it resolves any ident or reads the schema
-//!   cache, in the mode [`StoreUse`] says. ROW SHARE for a plain write: these
-//!   never conflict. SHARE UPDATE EXCLUSIVE for a schema change: these conflict
-//!   with each other, not with plain writes. EXCLUSIVE, which conflicts with
+//!   cache, in the mode [`StoreUse`] says. ROW EXCLUSIVE for a plain write:
+//!   these never conflict. SHARE UPDATE EXCLUSIVE for a schema change: these
+//!   conflict with each other, not with plain writes. EXCLUSIVE, which conflicts with
 //!   all of them, if the call invokes a transaction function, which may read
 //!   anything, or retracts a `:db/ident`, which any other call may be resolving;
 //!   then it needs no other key. `mentat_excise`, `drop_store`, `rename_store`,
 //!   `mentat.repair_moved_idents` and the projection's repair functions take it
-//!   EXCLUSIVE too (the SQL ones compute the same key in plpgsql).
+//!   EXCLUSIVE too (the SQL ones compute the same key in plpgsql). The library
+//!   of 1.22.0 and before takes it SHARE, which conflicts with all three: a
+//!   session that has it loaded still, after an upgrade, takes other keys for
+//!   what it writes, so it and the sessions of this version write in turns.
 //! * [`NS_ATTR`] (store_id, a): ROW EXCLUSIVE for every attribute it writes,
 //!   ROW SHARE for one it only reads through a lookup ref: these never
 //!   conflict. EXCLUSIVE for an attribute it alters from many to one or makes
@@ -190,7 +193,7 @@ pub enum StoreUse {
 impl StoreUse {
     fn mode(self) -> Mode {
         match self {
-            StoreUse::Write => pg_sys::RowShareLock,
+            StoreUse::Write => pg_sys::RowExclusiveLock,
             StoreUse::Schema => pg_sys::ShareUpdateExclusiveLock,
             StoreUse::Whole => pg_sys::ExclusiveLock,
         }

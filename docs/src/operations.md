@@ -773,3 +773,30 @@ foreign key pointing at it, a column type of its own, or an index, CHECK
 constraint or statistics object that uses a non-superuser's function,
 operator or type. For a skipped store, run `mentat_excise` again on the
 ids `mentat.excision_log` lists after the upgrade.
+
+## 10. Upgrading to 1.23.0
+
+Run `ALTER EXTENSION pg_mentat UPDATE` in a session you open after installing the
+new package. One that has used pg_mentat before has the old library loaded, and the
+update fails there with `could not find function "lock_whole_store_wrapper"`.
+
+Reconnect every session that writes, right after `ALTER EXTENSION pg_mentat
+UPDATE`: restart the application or its connection pool, or end the sessions with
+`pg_terminate_backend`. A session keeps the library it has loaded until it ends,
+also when the file on disk is a new one. The library of 1.22.0 and before draws
+transaction ids too early, so two sessions that have it can go on writing history
+out of order (see [above](#transaction-ids-out-of-order-before-1230)), however long
+ago the upgrade was. A server restart after installing the new package does it too.
+
+Until then an old and a new session write to one store in turns: each waits for the
+other's transaction to end, whatever the two write. That keeps their history right,
+but it is slow, and two such sessions that write to the same two stores in opposite
+order, in one transaction each, can deadlock. This lists the sessions to reconnect,
+on Linux, for a superuser:
+
+```sql
+SELECT a.pid, a.usename, a.application_name, a.backend_start
+  FROM pg_stat_activity a
+ WHERE a.datname = current_database() AND a.backend_type = 'client backend'
+   AND pg_read_file('/proc/' || a.pid || '/maps') ~ 'pg_mentat\.so \(deleted\)';
+```
