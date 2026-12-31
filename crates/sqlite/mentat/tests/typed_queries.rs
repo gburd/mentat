@@ -331,6 +331,20 @@ fn or_join_with_an_arm_of_the_wrong_type() {
     );
 }
 
+/// An `or-join` arm that finds values of any type reads the type from its own table, also if the
+/// query around it knows a column with the type.
+#[test]
+fn or_join_arms_have_their_own_types() {
+    let s = setup();
+    let values = |clauses: &str| {
+        let q = format!("[:find (count ?v) . :where {clauses}]");
+        rows(s.q_once(&q, None).expect(&q).results)
+    };
+    let all = values("[_ _ ?v]");
+    assert_ne!(all, ["0"]);
+    assert_eq!(values("[_ _ ?v] (or-join [?v] [?f _ ?v] [_ _ ?v])"), all);
+}
+
 /// Panicked.
 #[test]
 fn or_without_variables() {

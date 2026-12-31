@@ -105,6 +105,31 @@ fn test_many_lookup_refs_in_one_tx() {
     assert_eq!(count(&store, "[:find (count ?e) . :where [?e :u/n _]]"), n);
 }
 
+/// Checking the unique values of a transaction took time in the square of their number: 32,000 of
+/// them 20 s.  Compared with the same transaction on an attribute that isn't unique.
+#[test]
+fn test_many_unique_values_in_one_tx() {
+    let mut store = Store::open("").expect("open");
+    store
+        .transact(
+            r#"[{:db/ident :u/id :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                 :db/unique :db.unique/value :db/index true}
+                {:db/ident :u/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                 :db/index true}]"#,
+        )
+        .expect("schema");
+    let mut time = |attribute: &str| {
+        let tx: String = (0..15_000)
+            .map(|i| format!("{{{attribute} {i}}}"))
+            .collect();
+        let start = std::time::Instant::now();
+        store.transact(&format!("[{tx}]")).expect(attribute);
+        start.elapsed()
+    };
+    let (plain, unique) = (time(":u/n"), time(":u/id"));
+    assert!(unique < 8 * plain, "{plain:?}, unique: {unique:?}");
+}
+
 /// Bug 2: an interrupted query used to panic in the projector
 /// (`rows.next().unwrap()`) and poison the Store's metadata mutex, so every
 /// later call failed. It must return an error and leave the Store usable.

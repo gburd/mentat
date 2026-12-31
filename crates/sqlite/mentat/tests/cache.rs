@@ -415,6 +415,42 @@ fn test_cache_follows_transactions() {
     assert_eq!(values(&store, &live), 2);
 }
 
+/// A cached attribute whose uniqueness or cardinality changes is read again, and the values it had
+/// before don't come back, in an `InProgress` or after it.
+#[test]
+fn test_cache_follows_schema_changes() {
+    let mut store = Store::open("").expect("opened");
+    store
+        .transact(
+            "[{:db/ident :c/s :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/index true}]",
+        )
+        .expect("schema");
+    let a = store
+        .transact(r#"[{:db/id "a" :c/s "x"}]"#)
+        .expect("a")
+        .tempids["a"];
+    store.cache(&kw!(:c/s), CacheDirection::Both).unwrap();
+    fn found(q: &impl Queryable) -> usize {
+        let query = r#"[:find ?e :where [?e :c/s "x"]]"#;
+        let rows = q.q_once(query, None).expect(query).into_rel();
+        rows.unwrap().row_count()
+    }
+    store
+        .transact("[[:db/add :c/s :db/unique :db.unique/value]]")
+        .unwrap();
+    assert_eq!(found(&store), 1);
+
+    let mut ip = store.begin_transaction().unwrap();
+    ip.transact(format!(r#"[[:db/retract {a} :c/s "x"]]"#))
+        .unwrap();
+    ip.transact("[[:db/add :c/s :db/cardinality :db.cardinality/many]]")
+        .unwrap();
+    assert_eq!(found(&ip), 0);
+    ip.commit().unwrap();
+    assert_eq!(found(&store), 0);
+}
+
 /// A forward-cached attribute with several values: a pattern on it answers with all of them.
 #[test]
 fn test_pattern_on_a_cached_cardinality_many_attribute() {
