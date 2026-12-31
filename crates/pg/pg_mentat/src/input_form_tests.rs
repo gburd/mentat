@@ -153,6 +153,45 @@ mod tests {
         }
     }
 
+    /// An input that one branch of an or reads as an entity, a uuid or a
+    /// double, and another only passes on, is one value.
+    #[pg_test]
+    fn one_value_in_every_branch() {
+        let y = setup();
+        for (value, reads) in [
+            (json!(y), "[?v :i/id _]"),
+            (json!(UUID), "[?e :i/uuid ?v]"),
+            (json!(5.5), "[?e :i/double ?v]"),
+            (json!(y), "[_ :i/ref ?v] (not [?v :i/id \"no\"])"),
+        ] {
+            for (form, input) in [
+                ("?v", value.clone()),
+                ("[?v _]", json!([value, 1])),
+                ("[?v ...]", json!([value])),
+                ("[[?v _]]", json!([[value, 1]])),
+            ] {
+                let or = format!("(or-join [?e ?v] (and {reads} [?e :i/id _]) [?e :i/id _])");
+                let query =
+                    |find: &str| format!("[:find {find} :in {form} :where [?e :i/id _] {or}]");
+                for (find, want) in [
+                    ("?v", json!([[value]])),
+                    ("(count ?v) .", json!(1)),
+                    ("(count-distinct ?v) .", json!(1)),
+                ] {
+                    let got = run(&query(find), json!({"inputs": [input.clone()]}));
+                    assert_eq!(got, Ok(want), "{} {input}", query(find));
+                }
+            }
+        }
+        // 5 for a double is 5.0 everywhere.
+        let query = "[:find ?v :in ?v :where [?e :i/id _]
+                      (or-join [?e ?v] [?e :i/double ?v] [?e :i/id _])]";
+        assert_eq!(run(query, json!({"inputs": [5]})), Ok(json!([[5.0]])));
+        // As a constant too.
+        let query = format!("[:find ?v :where [(ground {y}) ?v] (or [?v :i/id _] [_ :i/long 5])]");
+        assert_eq!(run(&query, json!({})), Ok(json!([[y]])), "{query}");
+    }
+
     /// Several relations, an attribute, a variable no pattern binds, empty
     /// collections, and a tuple of the wrong size.
     #[pg_test]

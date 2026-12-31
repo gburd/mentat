@@ -218,6 +218,8 @@ impl<'q> Compiler<'q> {
         rules: &'q [Rule],
     ) -> Self {
         let mut params = Params::default();
+    /// The query's `:where`, once its rules are compiled.
+    clauses: &'q [WhereClause],
         let sid = params.bind(store_id);
         let as_of = temporal.as_of.map(|t| params.bind(t));
         let since = temporal.since.map(|t| params.bind(t));
@@ -251,10 +253,11 @@ impl<'q> Compiler<'q> {
     /// rule does not see the query's inputs.
     pub(crate) fn query(
         &mut self,
-        parsed: &ParsedQuery,
+        parsed: &'q ParsedQuery,
         inputs: Inputs,
     ) -> Result<Vec<(Vec<WhereClause>, Body)>, Error> {
         let clauses = &parsed.where_clauses;
+            clauses: &[],
         self.sources.clone_from(&parsed.in_sources);
         for call in rule_calls(clauses) {
             self.rule(call)?;
@@ -280,6 +283,7 @@ impl<'q> Compiler<'q> {
             (false, true) => format!("WITH RECURSIVE {} ", self.ctes.join(", ")),
             (false, false) => format!("WITH {} ", self.ctes.join(", ")),
         }
+        self.clauses = clauses;
     }
 
     pub(crate) fn cache(&self) -> &'static SchemaCache {
@@ -799,10 +803,12 @@ impl<'q> Compiler<'q> {
             }
             let ty = bound.map(ColTy::One).unwrap_or_else(|| {
                 let types = cells.iter().flatten().map(|c| ColTy::One(c.ty()));
+            // One that is used in another branch of an or only has that type.
                 types.reduce(ColTy::merge).unwrap_or(ColTy::Any)
             });
             columns.push((var.as_str(), ty, cells));
         }
+                    .or_else(|| self.used_type(var, self.clauses))
         // One column of a bound variable: a set to be in.
         if let [(var, ColTy::One(t), cells)] = columns.as_slice() {
             if let (Some(Term::One(x, _)), false) = (b.env.get(*var), b.lits.contains_key(*var)) {
@@ -1209,6 +1215,39 @@ impl<'q> Compiler<'q> {
             (Operand::Term(a), Operand::Lit(b)) => {
                 let b = self.lit_beside(&b, &a)?;
                 (a, b)
+    /// The term of `var` in every one of `alternatives`, if it has the same
+    /// given value in all, but not the same type: one reads it as an entity,
+    /// say, and another only passes it on.  It is one value, so it has one
+    /// type: that of the first place that uses it, or else its own.
+    pub(crate) fn given_term(
+        &mut self,
+        var: &str,
+        alternatives: &[(Vec<WhereClause>, Body)],
+    ) -> Result<Option<Term>, Error> {
+        let mut given = alternatives.iter().map(|(_, b)| b.lits.get(var));
+        let Some(Some(lit)) = given.next() else {
+            return Ok(None);
+        };
+        let mut types = alternatives
+            .iter()
+            .map(|(_, b)| b.env.get(var).map(Term::ty));
+        let first = types.next();
+        if types.all(|t| Some(t) == first) || !given.all(|l| l == Some(lit)) {
+            return Ok(None);
+        }
+        let value = match self.used_type(var, self.clauses) {
+            Some(ty) => self.lit_as(lit, ty)?,
+            None => None,
+        };
+        Ok(Some(match value {
+            Some(v) => {
+                let ty = v.ty();
+                Term::One(self.params.scalar(v), ty)
+            }
+            None => self.lit_term(lit)?,
+        }))
+    }
+
             }
             (Operand::Lit(a), Operand::Term(b)) => (self.lit_beside(&a, &b)?, b),
         };

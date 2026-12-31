@@ -275,7 +275,7 @@ fn parse_instant(s: &str) -> Option<i64> {
 }
 
 /// A value the query or its inputs spell out.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Lit {
     /// An EDN constant, or a tagged JSON input: a value of this type only.
     Exact(Scalar),

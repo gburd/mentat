@@ -206,6 +206,13 @@ pub(crate) fn find(
         }
         tuples.push(terms);
     }
+    for (i, v) in tuple.0.iter().enumerate() {
+        if let Some(term) = c.given_term(v, alternatives)? {
+            for terms in &mut tuples {
+                terms[i] = term.clone();
+            }
+        }
+    }
     let types: Vec<ColTy> = (0..tuple.0.len())
         .map(|i| {
             tuples
