@@ -197,3 +197,79 @@ fn an_upserting_entity_keeps_its_other_identity_values() {
     assert_eq!(r.tempids["x"], a);
     assert_eq!(holders(&s, ":mv/mail", "a2@x"), vec![a]);
 }
+
+/// Tempids that assert one identity value are one entity, also when only some of them name an
+/// entity that exists, and through a chain of such values, in any order.
+#[test]
+fn tempids_that_share_a_new_identity_value_are_one_entity() {
+    let mut s = Store::open("").expect("opened");
+    s.transact(
+        "[{:db/ident :mv/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/mail :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/nr :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/key :db/valueType :db.type/ref :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+    )
+    .unwrap();
+    let r = s
+        .transact(r#"[{:db/id "a" :mv/id "ann"} {:db/id "b" :mv/id "bob"} {:db/id "k" :mv/n 0}]"#)
+        .unwrap();
+    let (a, k) = (r.tempids["a"], r.tempids["k"]);
+    let chain = [
+        r#"{:db/id "x" :mv/id "ann" :mv/mail "a@x"}"#,
+        r#"{:db/id "y" :mv/mail "a@x" :mv/nr 7}"#,
+        r#"{:db/id "z" :mv/nr 7 :mv/n 1}"#,
+    ];
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        let tx = format!("[{}]", order.map(|i| chain[i]).join(" "));
+        // The second time every value is known.
+        for _ in 0..2 {
+            let r = s.transact(&tx).unwrap_or_else(|e| panic!("{tx}: {e}"));
+            assert_eq!(["x", "y", "z"].map(|t| r.tempids[t]), [a; 3], "{tx}");
+        }
+        assert_eq!(holders(&s, ":mv/mail", "a@x"), vec![a]);
+        s.transact(&format!(
+            r#"[[:db/retract {a} :mv/mail "a@x"] [:db/retract {a} :mv/nr 7]]"#
+        ))
+        .unwrap();
+    }
+    // Identity refs: to an entity that exists, by entid and by tempid, and to a new one.
+    for tx in [
+        format!(r#"[{{:db/id "x" :mv/id "ann" :mv/key {k}}} {{:db/id "y" :mv/key {k} :mv/n 2}}]"#),
+        r#"[{:db/id "x" :mv/id "ann" :mv/key "new"} {:db/id "y" :mv/key "new" :mv/n 3}
+            {:db/id "new" :mv/n 4}]"#
+            .to_string(),
+        r#"[{:db/id "x" :mv/id "ann" :mv/key "r"} {:db/id "y" :mv/key "r" :mv/n 5}
+            {:db/id "r" :mv/id "bob"}]"#
+            .to_string(),
+    ] {
+        let r = s.transact(&tx).unwrap_or_else(|e| panic!("{tx}: {e}"));
+        assert_eq!([r.tempids["x"], r.tempids["y"]], [a, a], "{tx}");
+    }
+    // "p" is "q", as both are "new2", so "y" has the key of "x".  And three that have the last
+    // one as their key, the last one itself among them.
+    for (tx, one) in [
+        (
+            r#"[{:db/id "x" :mv/id "ann" :mv/key "p"} {:db/id "y" :mv/key "q" :mv/n 6}
+                {:db/id "p" :mv/mail "new2"} {:db/id "q" :mv/mail "new2"}]"#,
+            ["x", "y", "y"],
+        ),
+        (
+            r#"[{:db/id "x" :mv/key "y"} {:db/id "y" :mv/key "z"} {:db/id "z" :mv/key "z"}]"#,
+            ["x", "y", "z"],
+        ),
+    ] {
+        let r = s.transact(tx).unwrap_or_else(|e| panic!("{tx}: {e}"));
+        let [x, y, z] = one.map(|t| r.tempids[t]);
+        assert!(x == y && y == z, "{tx}: {:?}", r.tempids);
+    }
+    // Two entities that exist can't share one.
+    conflict(
+        &mut s,
+        r#"[{:mv/id "ann" :mv/mail "m"} {:mv/id "bob" :mv/mail "m"}]"#,
+    );
+}

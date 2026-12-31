@@ -1109,6 +1109,28 @@ fn identity_values_are_never_dropped() {
     );
 }
 
+/// Tempids that assert one identity value are one entity, also when only one of them names an
+/// entity that exists, as on SQLite (crates/sqlite/mentat/tests/unique_move.rs).
+#[test]
+fn tempids_that_share_a_new_identity_value_are_one_entity() {
+    let c = Connection::open_in_memory().unwrap();
+    let s = seeded(&c);
+    s.transact(
+        "[{:db/ident :person/mail :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}]",
+    )
+    .unwrap();
+    let r = s
+        .transact(
+            r#"[{:db/id "y" :person/mail "a@x" :person/age 7}
+                {:db/id "x" :person/name "Alice" :person/mail "a@x"}]"#,
+        )
+        .unwrap();
+    let alice = q(&s, r#"[:find ?e :where [?e :person/name "Alice"] [?e :person/age 7]]"#);
+    assert_eq!(alice, vec![vec![r.tempids["y"].to_string()]]);
+    assert_eq!(r.tempids["x"], r.tempids["y"]);
+}
+
 /// A transaction that fails after its datoms are written (a unique attribute needs :db/index)
 /// leaves nothing, and its id goes to the next one.
 #[test]

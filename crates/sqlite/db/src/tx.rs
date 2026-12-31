@@ -71,7 +71,7 @@ use crate::metadata;
 use crate::schema::SchemaBuilding;
 use crate::tx_checking;
 use crate::types::{AVMap, AVPair, PartitionMap, TransactableValue};
-use crate::upsert_resolution::{FinalPopulations, Generation};
+use crate::upsert_resolution::{tempids_of_one_entity, FinalPopulations, Generation};
 use crate::watcher::TransactWatcher;
 use edn::entities as entmod;
 use edn::entities::{AttributePlace, BuiltinTxFn, Entity, OpType, TempId, ValuePlace, TX_TEMPID};
@@ -1220,6 +1220,8 @@ where
         // And evolve them forward, with every tempid that has upserted so far.
         let mut upserted = TempIdMap::default();
         let mut holders: HashMap<AVPair, Entid> = HashMap::new();
+        let identities = generation.asserted_identities();
+        let mut same = tempids_of_one_entity(&identities, &upserted);
         while generation.can_evolve() {
             debug!("generation {:?}", generation);
 
@@ -1258,6 +1260,24 @@ where
                 ));
             }
 
+            // The others that are one entity with a tempid that upserted.  If two that did are one,
+            // they assert a unique value on two entities, which `check_unique_values` reports.
+            same = tempids_of_one_entity(&identities, &upserted);
+            let mut entids: HashMap<&TempIdHandle, KnownEntid> = HashMap::new();
+            for (tempid, ..) in &identities {
+                if let Some(&entid) = upserted.get(tempid) {
+                    entids.entry(&same[tempid]).or_insert(entid);
+                }
+            }
+            for (tempid, ..) in &identities {
+                if let (false, Some(&entid)) =
+                    (upserted.contains_key(tempid), entids.get(&same[tempid]))
+                {
+                    tempids.insert((**tempid).clone(), entid);
+                    upserted.insert(tempid.clone(), entid);
+                }
+            }
+
             debug!("tempids {:?}", tempids);
 
             generation = generation.evolve_one_step(&upserted);
@@ -1269,7 +1289,7 @@ where
 
         // Allocate entids for tempids that didn't upsert.  BTreeMap so this is deterministic.
         let unresolved_temp_ids: BTreeMap<TempIdHandle, usize> =
-            generation.temp_ids_in_allocations(self.schema)?;
+            generation.temp_ids_in_allocations(&same)?;
 
         debug!("unresolved tempids {:?}", unresolved_temp_ids);
 

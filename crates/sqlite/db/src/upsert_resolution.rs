@@ -13,7 +13,7 @@
 //! This module implements the upsert resolution algorithm described at
 //! https://github.com/mozilla/mentat/wiki/Transacting:-upsert-resolution-algorithm.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use petgraph::unionfind;
 
@@ -38,6 +38,58 @@ struct UpsertE(TempIdHandle, Entid, TypedValue);
 /// A "Complex upsert" that looks like [:db/add TEMPID a OTHERID], where a is :db.unique/identity
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialOrd, PartialEq)]
 struct UpsertEV(TempIdHandle, Entid, TempIdHandle);
+
+/// An identity value that a tempid asserts: [:db/add TEMPID a v], where v can be a tempid too.
+pub(crate) type AssertedIdentity = (TempIdHandle, Entid, TypedValueOr<TempIdHandle>);
+
+/// Tempids that assert the same identity value are one entity.  Returns one of them for each, the
+/// same for all that are one, given the tempids that have resolved so far.
+///
+/// Two values that are tempids are the same if those are one entity, so every pass over the
+/// values can lead to another.
+// shortcut: a pass per link of a chain of such values in the worst order (2,000 take 0.9 s); keep
+// a list of the values each tempid is in if transactions like that turn up.
+pub(crate) fn tempids_of_one_entity(
+    asserted: &[AssertedIdentity],
+    resolved: &TempIdMap,
+) -> HashMap<TempIdHandle, TempIdHandle> {
+    let mut tempids: indexmap::IndexSet<&TempIdHandle> = asserted.iter().map(|(t, ..)| t).collect();
+    tempids.extend(asserted.iter().filter_map(|(_, _, v)| match v {
+        Right(t) => Some(t),
+        Left(_) => None,
+    }));
+    let index = |t| tempids.get_index_of(t).expect("every tempid");
+
+    #[derive(Eq, Hash, PartialEq)]
+    enum Value<'a> {
+        Entity(Entid),
+        NewEntity(usize),
+        Other(&'a TypedValue),
+    }
+    let mut uf = unionfind::UnionFind::new(tempids.len());
+    loop {
+        let mut changed = false;
+        let mut first: HashMap<(Entid, Value), usize> = HashMap::with_capacity(asserted.len());
+        for (t, a, v) in asserted {
+            let v = match v {
+                Left(TypedValue::Ref(e)) => Value::Entity(*e),
+                Left(v) => Value::Other(v),
+                Right(v) => match resolved.get(v) {
+                    Some(e) => Value::Entity(e.0),
+                    None => Value::NewEntity(uf.find_mut(index(v))),
+                },
+            };
+            let t = index(t);
+            changed |= uf.union(*first.entry((*a, v)).or_insert(t), t);
+        }
+        if !changed {
+            break;
+        }
+    }
+    let same = tempids.iter().enumerate();
+    same.map(|(i, &t)| (t.clone(), tempids[uf.find_mut(i)].clone()))
+        .collect()
+}
 
 /// A generation collects entities into populations at a single evolutionary step in the upsert
 /// resolution evolution process.
@@ -233,6 +285,16 @@ impl Generation {
         temp_id_avs
     }
 
+    /// The identity values that tempids assert, before any evolution.
+    pub(crate) fn asserted_identities(&self) -> Vec<AssertedIdentity> {
+        let upserts_e = self.upserts_e.iter();
+        let upserts_ev = self.upserts_ev.iter();
+        upserts_e
+            .map(|UpsertE(t, a, v)| (t.clone(), *a, Left(v.clone())))
+            .chain(upserts_ev.map(|UpsertEV(t, a, v)| (t.clone(), *a, Right(v.clone()))))
+            .collect()
+    }
+
     /// Evolve potential upserts that haven't resolved into allocations.
     pub(crate) fn allocate_unresolved_upserts(&mut self) -> Result<()> {
         let mut upserts_ev = vec![];
@@ -253,7 +315,7 @@ impl Generation {
     /// of contiguous integer labels.
     pub(crate) fn temp_ids_in_allocations(
         &self,
-        schema: &Schema,
+        same: &HashMap<TempIdHandle, TempIdHandle>,
     ) -> Result<BTreeMap<TempIdHandle, usize>> {
         assert!(self.upserts_e.is_empty(), "All upserts should have been upserted, resolved, or moved to the allocated population!");
         assert!(self.upserts_ev.is_empty(), "All upserts should have been upserted, resolved, or moved to the allocated population!");
@@ -261,33 +323,17 @@ impl Generation {
         let mut temp_ids: BTreeSet<TempIdHandle> = BTreeSet::default();
         // Tempids in entity position: each is the entity of a datom this transaction asserts.
         let mut entity_temp_ids: BTreeSet<TempIdHandle> = BTreeSet::default();
-        let mut tempid_avs: BTreeMap<(Entid, TypedValueOr<TempIdHandle>), Vec<TempIdHandle>> =
-            BTreeMap::default();
 
         for term in self.allocations.iter() {
             match term {
-                Term::AddOrRetract(OpType::Add, Right(ref t1), a, Right(ref t2)) => {
+                Term::AddOrRetract(OpType::Add, Right(ref t1), _, Right(ref t2)) => {
                     temp_ids.insert(t1.clone());
                     temp_ids.insert(t2.clone());
                     entity_temp_ids.insert(t1.clone());
-                    let attribute: &Attribute = schema.require_attribute_for_entid(*a)?;
-                    if attribute.unique == Some(attribute::Unique::Identity) {
-                        tempid_avs
-                            .entry((*a, Right(t2.clone())))
-                            .or_default()
-                            .push(t1.clone());
-                    }
                 }
-                Term::AddOrRetract(OpType::Add, Right(ref t), a, ref x @ Left(_)) => {
+                Term::AddOrRetract(OpType::Add, Right(ref t), _, Left(_)) => {
                     temp_ids.insert(t.clone());
                     entity_temp_ids.insert(t.clone());
-                    let attribute: &Attribute = schema.require_attribute_for_entid(*a)?;
-                    if attribute.unique == Some(attribute::Unique::Identity) {
-                        tempid_avs
-                            .entry((*a, x.clone()))
-                            .or_default()
-                            .push(t.clone());
-                    }
                 }
                 Term::AddOrRetract(OpType::Add, Left(_), _, Right(ref t)) => {
                     temp_ids.insert(t.clone());
@@ -306,48 +352,18 @@ impl Generation {
             bail!(DbErrorKind::TempIdNotAnEntity((**t).clone()));
         }
 
-        // Now we union-find all the known tempids.  Two tempids are unioned if they both appear as
-        // the entity of an `[a v]` upsert, including when the value column `v` is itself a tempid.
-        let mut uf = unionfind::UnionFind::new(temp_ids.len());
-
-        // The union-find implementation from petgraph operates on contiguous indices, so we need to
-        // maintain the map from our tempids to indices ourselves.
-        let temp_ids: BTreeMap<TempIdHandle, usize> = temp_ids
-            .into_iter()
-            .enumerate()
-            .map(|(i, tempid)| (tempid, i))
-            .collect();
-
-        debug!(
-            "need to label tempids aggregated using tempid_avs {:?}",
-            tempid_avs
-        );
-
-        for vs in tempid_avs.values() {
-            if let Some(&first_index) = vs.first().and_then(|first| temp_ids.get(first)) {
-                for tempid in vs {
-                    temp_ids.get(tempid).map(|&i| uf.union(first_index, i));
-                }
-            }
-        }
-
-        debug!("union-find aggregation {:?}", uf.clone().into_labeling());
-
-        // Now that we have aggregated tempids, we need to label them using the smallest number of
-        // contiguous labels possible.
+        // Label the tempids with the smallest number of contiguous labels possible.
         let mut tempid_map: BTreeMap<TempIdHandle, usize> = BTreeMap::default();
 
-        let mut dense_labels: indexmap::IndexSet<usize> = indexmap::IndexSet::default();
+        let mut dense_labels: indexmap::IndexSet<TempIdHandle> = indexmap::IndexSet::default();
 
         // We want to produce results that are as deterministic as possible, so we allocate labels
         // for tempids in sorted order.  This has the effect of making "a" allocate before "b",
         // which is pleasant for testing.
-        for (tempid, tempid_index) in temp_ids {
-            let rep = uf.find_mut(tempid_index);
-            dense_labels.insert(rep);
-            dense_labels
-                .get_full(&rep)
-                .map(|(dense_index, _)| tempid_map.insert(tempid.clone(), dense_index));
+        for tempid in temp_ids {
+            let rep = same.get(&tempid).unwrap_or(&tempid).clone();
+            let (dense_index, _) = dense_labels.insert_full(rep);
+            tempid_map.insert(tempid, dense_index);
         }
 
         debug!(
