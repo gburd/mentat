@@ -116,13 +116,15 @@ impl Cost {
         }
     }
 
-    /// The most bytes that backtracking in a text of `bytes` bytes keeps: 24 for
-    /// each of at most a million branches, and 16 for each position saved since
-    /// the branch before.
+    /// The most bytes that backtracking in a text of `bytes` bytes keeps: 24 for a
+    /// branch to go back to, of which there are a million at most, and 16 for a
+    /// position saved since the branch before. Between two bytes of the text it
+    /// goes through the pattern once, and each node saves two positions or more
+    /// for a branch.
     pub fn stack(&self, bytes: usize) -> u64 {
-        let each = self.whole.positions.saturating_add(self.whole.steps);
-        let branches = each.saturating_mul(bytes as u64 + 1).min(1_000_000);
-        branches.saturating_mul(24 + 16 * self.whole.looped)
+        let once = 24 + 28 * self.whole.saves;
+        let most = 1_000_000 * (24 + 16 * self.whole.looped);
+        once.saturating_mul(bytes as u64 + 1).min(most)
     }
 }
 
@@ -160,8 +162,11 @@ struct Piece {
     /// About how many states the `regex` crate has for it. Compiling takes 500
     /// bytes for each, and as much for a node of a pattern that backtracks.
     states: u64,
+    /// Whether it can match without taking text.
+    empty: bool,
     /// The positions that backtracking saves in it if it goes through all of it
-    /// once, and the most of them in a loop.
+    /// once, with each repeat written out that can take no text; and the most in
+    /// one time around a loop.
     saves: u64,
     looped: u64,
     /// The most positions in a plain piece of a pattern that backtracks if the
@@ -184,6 +189,7 @@ const EMPTY: Piece = Piece {
     reach: 0,
     groups: 0,
     states: 1,
+    empty: true,
     saves: 0,
     looped: 0,
     far: 0,
@@ -211,6 +217,7 @@ impl Piece {
             positions: positions as u64,
             reach,
             states,
+            empty: false,
             steps: 1,
             looks: true,
             ..EMPTY
@@ -223,7 +230,10 @@ impl Piece {
         match expr {
             Expr::Empty => EMPTY,
             // It looks at one character more.
-            Expr::Assertion(a) if !needs_backtracking(a) => Piece::leaf(1, 4, 1),
+            Expr::Assertion(a) if !needs_backtracking(a) => Piece {
+                empty: true,
+                ..Piece::leaf(1, 4, 1)
+            },
             Expr::Any { .. } => Piece::leaf(1, 4, 10),
             Expr::Delegate { inner, .. } => {
                 let count = |class: &str| inner.matches(class).count() as u64;
@@ -239,10 +249,14 @@ impl Piece {
             }
             Expr::Concat(_) => Piece::all(pieces, true),
             Expr::Alt(_) => {
-                let mut looks = true;
-                let mut all = Piece::all(pieces.inspect(|piece| looks &= piece.looks), true);
-                all.looks = looks;
-                all.node(0)
+                let (mut looks, mut empty) = (true, false);
+                let pieces = pieces.inspect(|piece| {
+                    looks &= piece.looks;
+                    empty |= piece.empty;
+                });
+                let mut all = Piece::all(pieces, true);
+                (all.looks, all.empty) = (looks, empty);
+                all.node(2)
             }
             Expr::Group(_) => {
                 let mut all = Piece::all(pieces, true).node(2);
@@ -250,12 +264,15 @@ impl Piece {
                 all
             }
             Expr::Repeat { lo, hi, .. } => Piece::all(pieces, true).repeated(*lo, *hi),
-            Expr::AtomicGroup(_) | Expr::LookAround(_, LookAround::LookAhead) => {
-                Piece::all(pieces, false).node(4)
-            }
+            Expr::AtomicGroup(_) => Piece::all(pieces, false).node(4),
+            Expr::LookAround(_, LookAround::LookAhead) => Piece {
+                empty: true,
+                ..Piece::all(pieces, false).node(4)
+            },
             Expr::LookAround(_, LookAround::LookAheadNeg) => {
                 let all = Piece::all(pieces, false).node(4);
                 Piece {
+                    empty: true,
                     fails_unseen: all.fails_unseen || !all.looks,
                     ..all
                 }
@@ -279,6 +296,7 @@ impl Piece {
                     far: all.far.max(all.positions).max(1),
                     // Not every branch of a condition does.
                     looks: false,
+                    empty: true,
                     ..all
                 }
             }
@@ -302,6 +320,7 @@ impl Piece {
                 reach: all.reach.saturating_add(piece.reach),
                 groups: all.groups + piece.groups,
                 states: all.states.saturating_add(piece.states),
+                empty: all.empty && piece.empty,
                 saves: all.saves.saturating_add(piece.saves),
                 looped: all.looped.max(piece.looped),
                 far: all.far.max(piece.far),
@@ -342,6 +361,10 @@ impl Piece {
         if hi > 1 {
             self.looped = self.saves.saturating_add(2);
         }
+        if self.empty {
+            self.saves = self.saves.saturating_add(2).saturating_mul(times);
+        }
+        self.empty |= lo == 0;
         // It looks each time around. If not, an endless one ends when a time
         // around takes no text, and that is one more than it needs.
         let unseen = if self.looks {

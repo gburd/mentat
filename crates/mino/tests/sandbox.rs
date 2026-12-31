@@ -353,6 +353,11 @@ fn ordinary_patterns_are_not_refused() {
             "The the",
             "[\"The the\" \"The\"]",
         ),
+        (
+            r"^(?:(?!#)([^,\n]*),([^,\n]*),([^,\n]*),([^,\n]*),([^,\n]*),([^,\n]*)\n)*$",
+            &"a,b,c,d,e,f\n".repeat(1 << 14),
+            "CSV",
+        ),
         // On 4 MB of text.
         (r"zzz(\d+)(?=[^\n]{1,200}status=500)", log, "nil"),
         (r"(?!.{100})\w+", log, "\"2026\""),
@@ -378,7 +383,11 @@ fn ordinary_patterns_are_not_refused() {
         it.def_global("pattern", mino_rs::Value::Str(gc::Gc::new(pattern.into())));
         it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text)));
         let r = it.eval_to_string("(re-find (re-pattern pattern) text)");
-        assert_eq!(r.as_deref(), Ok(found), "{pattern}");
+        if found == "CSV" {
+            assert!(r.is_ok_and(|r| r.ends_with(r#""a" "b" "c" "d" "e" "f"]"#)));
+        } else {
+            assert_eq!(r.as_deref(), Ok(found), "{pattern}");
+        }
     }
 }
 
