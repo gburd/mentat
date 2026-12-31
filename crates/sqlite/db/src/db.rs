@@ -10,7 +10,7 @@
 
 #![allow(dead_code)]
 
-use db_traits::errors::ResultExt;
+use db_traits::errors::SqlResultExt;
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -91,7 +91,6 @@ fn make_connection(
     conn.execute_batch(&format!(
         "
         {}
-        PRAGMA journal_mode=wal;
         PRAGMA wal_autocheckpoint=32;
         PRAGMA journal_size_limit=3145728;
         PRAGMA foreign_keys=ON;
@@ -103,7 +102,93 @@ fn make_connection(
         mmap_size()
     ))?;
 
+    // This changes the file, so not one that `ensure_current_version` will refuse.
+    let wal = match why_not_a_store(&conn) {
+        Ok(None) => use_wal(&conn),
+        r => r.map(|_| ()),
+    };
+    wal.map_err(explain_read_only)?;
     Ok(conn)
+}
+
+/// SQLite says "attempt to write a readonly database" of a store that is only being read, when it
+/// can't create the `-shm` file that WAL mode needs beside it.
+fn explain_read_only(e: rusqlite::Error) -> rusqlite::Error {
+    match e {
+        rusqlite::Error::SqliteFailure(code, message)
+            if code.code == rusqlite::ErrorCode::ReadOnly =>
+        {
+            let message = format!(
+                "{}: a store can only be opened, even to read it, where files can be created \
+                 beside it: make its directory writable, or copy the store to one that is",
+                message.unwrap_or_else(|| code.to_string())
+            );
+            rusqlite::Error::SqliteFailure(code, Some(message))
+        }
+        e => e,
+    }
+}
+
+/// Put the file in WAL mode. Two connections that switch a new file at once get "database is
+/// locked" without waiting (SQLite sees a deadlock), so try again for as long as rusqlite's
+/// default busy timeout.
+fn use_wal(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.query_row("PRAGMA journal_mode=wal", [], |_| Ok(())) {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < give_up =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Why this file can't be opened as a store, if it holds something else: another application's
+/// database, or a store in a layout this version doesn't read. `None` for a store and for an
+/// empty file, which is about to become one.
+fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    // One statement, so one snapshot: another connection may be creating the store right now.
+    let mut version = 0;
+    let mut tables: HashSet<String> = HashSet::new();
+    let mut stmt = conn.prepare(
+        "SELECT v.user_version, t.name FROM pragma_user_version AS v LEFT JOIN sqlite_master AS t
+         ON t.type = 'table' AND t.name NOT GLOB 'sqlite_*'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        version = row.get(0)?;
+        tables.extend(row.get::<_, Option<String>>(1)?);
+    }
+    let has = |name: &str| tables.contains(name);
+    let path = conn.path().unwrap_or_default();
+    Ok(if version == 0 {
+        tables.iter().min().map(|table| {
+            format!(
+                "{path} is another application's database (it has a table \"{table}\"), and mentat \
+                 doesn't add a store to one: give the store a file of its own"
+            )
+        })
+    } else if !has("datoms") {
+        Some(format!(
+            "{path} is another application's database (user_version {version}, no mentat tables)"
+        ))
+    } else if version > CURRENT_VERSION {
+        Some(format!(
+            "{path} was written by a newer mentat (store version {version}; this one reads up to \
+             {CURRENT_VERSION})"
+        ))
+    } else if !has("timelined_transactions") {
+        Some(format!(
+            "{path} was written by Mozilla Mentat 0.10 or older, whose layout this version can't \
+             read or upgrade"
+        ))
+    } else {
+        None
+    })
 }
 
 /// WAL size (bytes) past which a writer tries to restart the log after commit:
@@ -361,7 +446,7 @@ fn set_user_version(conn: &rusqlite::Connection, version: i32) -> Result<()> {
         &format!("PRAGMA user_version = {}", version),
         rusqlite::params![],
     )
-    .context(DbErrorKind::CouldNotSetVersionPragma)?;
+    .sql_context(DbErrorKind::CouldNotSetVersionPragma)?;
     Ok(())
 }
 
@@ -372,16 +457,12 @@ fn set_user_version(conn: &rusqlite::Connection, version: i32) -> Result<()> {
 fn get_user_version(conn: &rusqlite::Connection) -> Result<i32> {
     let v = conn
         .query_row("PRAGMA user_version", rusqlite::params![], |row| row.get(0))
-        .context(DbErrorKind::CouldNotGetVersionPragma)?;
+        .sql_context(DbErrorKind::CouldNotGetVersionPragma)?;
     Ok(v)
 }
 
-/// Do just enough work that either `create_current_version` or sync can populate the DB.
-pub fn create_empty_current_version(
-    conn: &mut rusqlite::Connection,
-) -> Result<(rusqlite::Transaction<'_>, DB)> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-
+/// The tables of a new store, for `create_current_version` to populate.
+fn create_empty_current_version(tx: &rusqlite::Transaction<'_>) -> Result<DB> {
     for statement in V1_STATEMENTS
         .iter()
         .chain(V2_STATEMENTS.iter())
@@ -390,12 +471,12 @@ pub fn create_empty_current_version(
         tx.execute(statement, rusqlite::params![])?;
     }
 
-    set_user_version(&tx, CURRENT_VERSION)?;
+    set_user_version(tx, CURRENT_VERSION)?;
 
     let bootstrap_schema = bootstrap::bootstrap_schema();
     let bootstrap_partition_map = bootstrap::bootstrap_partition_map();
 
-    Ok((tx, DB::new(bootstrap_partition_map, bootstrap_schema)))
+    Ok(DB::new(bootstrap_partition_map, bootstrap_schema))
 }
 
 /// Creates a partition map view for the main timeline based on partitions
@@ -428,7 +509,12 @@ fn create_current_partition_view(conn: &rusqlite::Connection) -> Result<()> {
 
 // TODO: rename "SQL" functions to align with "datoms" functions.
 pub fn create_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
-    let (tx, mut db) = create_empty_current_version(conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    // Another connection may have created the store while this one waited for the lock.
+    if get_user_version(&tx)? != 0 {
+        return read_db(&tx);
+    }
+    let mut db = create_empty_current_version(&tx)?;
 
     // TODO: think more carefully about allocating new parts and bit-masking part ranges.
     // TODO: install these using bootstrap assertions.  It's tricky because the part ranges are implicit.
@@ -484,6 +570,9 @@ pub fn ensure_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
         panic!("Mentat requires at least sqlite {}", MIN_SQLITE_VERSION);
     }
 
+    if let Some(why) = why_not_a_store(conn)? {
+        bail!(DbErrorKind::NotAStore(why));
+    }
     let user_version = get_user_version(conn)?;
     match user_version {
         0 => create_current_version(conn),
@@ -491,7 +580,8 @@ pub fn ensure_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
             upgrade(conn)?;
             read_db(conn)
         }
-        CURRENT_VERSION => {
+        // CURRENT_VERSION: `why_not_a_store` refuses a newer one.
+        _ => {
             // Cheap when nothing is stale; best effort (a reader may lack the
             // write lock, e.g. while another connection is writing).
             if let Err(e) = refresh_value_index_stats(conn) {
@@ -499,12 +589,6 @@ pub fn ensure_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
             }
             read_db(conn)
         }
-
-        // TODO: support updating an existing store.
-        v => bail!(DbErrorKind::NotYetImplemented(format!(
-            "Opening databases with Mentat version: {}",
-            v
-        ))),
     }
 }
 
@@ -1163,7 +1247,7 @@ fn search(conn: &rusqlite::Connection) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(s)?;
     stmt.execute(rusqlite::params![])
-        .context(DbErrorKind::CouldNotSearch)?;
+        .sql_context(DbErrorKind::CouldNotSearch)?;
     Ok(())
 }
 
@@ -1187,7 +1271,7 @@ fn insert_transaction(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(s)?;
     stmt.execute([&tx])
-        .context(DbErrorKind::TxInsertFailedToAddMissingDatoms)?;
+        .sql_context(DbErrorKind::TxInsertFailedToAddMissingDatoms)?;
 
     let s = r#"
       INSERT INTO timelined_transactions (e, a, v, tx, added, value_type_tag)
@@ -1199,7 +1283,7 @@ fn insert_transaction(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(s)?;
     stmt.execute([&tx])
-        .context(DbErrorKind::TxInsertFailedToRetractDatoms)?;
+        .sql_context(DbErrorKind::TxInsertFailedToRetractDatoms)?;
 
     Ok(())
 }
@@ -1222,7 +1306,7 @@ fn update_datoms(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(s)?;
     stmt.execute(rusqlite::params![])
-        .context(DbErrorKind::DatomsUpdateFailedToRetract)?;
+        .sql_context(DbErrorKind::DatomsUpdateFailedToRetract)?;
 
     // Insert datoms that were added and not already present. We also must expand our bitfield into
     // flags.  Since Mentat follows Datomic and treats its input as a set, it is okay to transact
@@ -1248,7 +1332,7 @@ fn update_datoms(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(&s)?;
     stmt.execute([&tx])
-        .context(DbErrorKind::DatomsUpdateFailedToAdd)?;
+        .sql_context(DbErrorKind::DatomsUpdateFailedToAdd)?;
     Ok(())
 }
 
@@ -1430,7 +1514,7 @@ impl MentatStoring for rusqlite::Connection {
         for statement in &statements {
             let mut stmt = self.prepare_cached(statement)?;
             stmt.execute(rusqlite::params![])
-                .context(DbErrorKind::FailedToCreateTempTables)?;
+                .sql_context(DbErrorKind::FailedToCreateTempTables)?;
         }
 
         Ok(())
@@ -1501,7 +1585,7 @@ impl MentatStoring for rusqlite::Connection {
             // TODO: consider ensuring we inserted the expected number of rows.
             let mut stmt = self.prepare_cached(s.as_str())?;
             stmt.execute(params_from_iter(&params))
-                .context(DbErrorKind::NonFtsInsertionIntoTempSearchTableFailed)
+                .sql_context(DbErrorKind::NonFtsInsertionIntoTempSearchTableFailed)
                 .map(|_c| ())
         }).collect::<Result<Vec<()>>>();
 
@@ -1595,7 +1679,7 @@ impl MentatStoring for rusqlite::Connection {
 
             // TODO: consider ensuring we inserted the expected number of rows.
             let mut stmt = self.prepare_cached(fts_s.as_str())?;
-            stmt.execute(params_from_iter(&fts_params)).context(DbErrorKind::FtsInsertionFailed)?;
+            stmt.execute(params_from_iter(&fts_params)).sql_context(DbErrorKind::FtsInsertionFailed)?;
 
             // Second, insert searches.
             // `params` reference computed values in `block`.
@@ -1623,7 +1707,7 @@ impl MentatStoring for rusqlite::Connection {
 
             // TODO: consider ensuring we inserted the expected number of rows.
             let mut stmt = self.prepare_cached(s.as_str())?;
-            stmt.execute(params_from_iter(&params)).context(DbErrorKind::FtsInsertionIntoTempSearchTableFailed)
+            stmt.execute(params_from_iter(&params)).sql_context(DbErrorKind::FtsInsertionIntoTempSearchTableFailed)
                 .map(|_c| ())
         }).collect::<Result<Vec<()>>>();
 
@@ -1632,7 +1716,7 @@ impl MentatStoring for rusqlite::Connection {
             "UPDATE fulltext_values SET searchid = NULL WHERE searchid IS NOT NULL",
         )?;
         stmt.execute(rusqlite::params![])
-            .context(DbErrorKind::FtsFailedToDropSearchIds)?;
+            .sql_context(DbErrorKind::FtsFailedToDropSearchIds)?;
         results.map(|_| ())
     }
 

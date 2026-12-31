@@ -44,6 +44,17 @@ impl<T, E> ResultExt<T> for ::std::result::Result<T, E> {
     }
 }
 
+/// Say what a failed SQL statement was for, keeping SQLite's reason (a read-only file, a full disk).
+pub trait SqlResultExt<T> {
+    fn sql_context(self, kind: DbErrorKind) -> Result<T>;
+}
+
+impl<T> SqlResultExt<T> for ::std::result::Result<T, rusqlite::Error> {
+    fn sql_context(self, kind: DbErrorKind) -> Result<T> {
+        self.map_err(|e| DbErrorKind::RusqliteError(format!("{kind}: {e}")).into())
+    }
+}
+
 // TODO Error/ErrorKind pair
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CardinalityConflict {
@@ -212,10 +223,10 @@ pub enum DbErrorKind {
     #[error("bad SQL (value_type_tag, value) pair: ({0:?}, {1:?})")]
     BadSQLValuePair(sql_traits::conn::SqlValue, i32),
 
-    /// The SQLite store user_version isn't recognized.  This could be an old version of Mentat
-    /// trying to open a newer version SQLite store; or it could be a corrupt file; or ...
-    /// #[fail(display = "bad SQL store user_version: {}", _0)]
-    /// BadSQLiteStoreVersion(i32),
+    /// The SQLite file isn't a store, or not one this version can read.
+    #[error("not a mentat store: {0}")]
+    NotAStore(String),
+
     /// A bootstrap definition couldn't be parsed or installed.  This is a programmer error, not
     /// a runtime error.
     #[error("bad bootstrap definition: {0}")]
