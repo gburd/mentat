@@ -92,7 +92,7 @@ services:
   # Prometheus -- metrics collection and alerting
   # ---------------------------------------------------------------------------
   prometheus:
-    image: prom/prometheus:v2.51.0
+    image: prom/prometheus:v3.17.0
     container_name: pg_mentat_prometheus
     restart: unless-stopped
     ports:
@@ -113,7 +113,7 @@ services:
   # Grafana -- dashboards and visualization
   # ---------------------------------------------------------------------------
   grafana:
-    image: grafana/grafana:10.4.0
+    image: grafana/grafana:13.4.1
     container_name: pg_mentat_grafana
     restart: unless-stopped
     ports:
@@ -133,7 +133,7 @@ services:
   # PostgreSQL Exporter -- exports PG metrics for Prometheus
   # ---------------------------------------------------------------------------
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:v0.15.0
+    image: prometheuscommunity/postgres-exporter:v0.21.1
     container_name: pg_mentat_pg_exporter
     restart: unless-stopped
     ports:

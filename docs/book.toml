@@ -12,7 +12,7 @@ build-dir = "book"
 default-theme = "navy"
 preferred-dark-theme = "navy"
 git-repository-url = "https://codeberg.org/gregburd/mentat"
-git-repository-icon = "fa-github"
+git-repository-icon = "fab-git-alt"
 site-url = "/mentat/"
 no-section-label = false
 

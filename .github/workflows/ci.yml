@@ -31,7 +31,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  PGRX_VERSION: "0.19.4"
+  PGRX_VERSION: "0.19.5"
   RUST_TOOLCHAIN: "1.96.0"
 
 jobs:
@@ -41,7 +41,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build deps
         run: |
           sudo apt-get update
@@ -75,7 +75,7 @@ jobs:
             | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }} --component clippy
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -93,7 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -110,7 +110,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build deps
         run: |
           sudo apt-get update
@@ -122,7 +122,7 @@ jobs:
             | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }}
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -140,14 +140,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Rust
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
             | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }}
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -165,7 +165,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build deps
         run: |
           sudo apt-get update
@@ -177,7 +177,7 @@ jobs:
             | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }}
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -195,7 +195,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build deps + sqlite3 CLI
         run: |
           sudo apt-get update
@@ -208,7 +208,7 @@ jobs:
             | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }} --component clippy
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -241,7 +241,7 @@ jobs:
       matrix:
         pg: [13, 14, 15, 16, 17, 18, 19]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install build deps
         run: |
           sudo apt-get update
@@ -254,7 +254,7 @@ jobs:
             | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }} --component clippy
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -264,19 +264,8 @@ jobs:
           restore-keys: ci-pg${{ matrix.pg }}-${{ runner.os }}-
       - name: Install cargo-pgrx
         run: cargo install --locked cargo-pgrx --version "${PGRX_VERSION}"
-      # pgrx 0.19.4's `download` for pg19 fetches 19rc2; test the 19.0
-      # release instead.
       - name: pgrx init (download PG${{ matrix.pg }})
-        run: |
-          if [ "${{ matrix.pg }}" = 19 ]; then
-            curl -sSfL -o /tmp/pg19.tar.bz2 https://ftp.postgresql.org/pub/source/v19.0/postgresql-19.0.tar.bz2
-            echo "a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d  /tmp/pg19.tar.bz2" | sha256sum -c
-            tar xjf /tmp/pg19.tar.bz2 -C /tmp
-            (cd /tmp/postgresql-19.0 && ./configure --prefix="$HOME/pg19" --without-icu >/dev/null && make -s -j"$(nproc)" >/dev/null && make -s install >/dev/null)
-            cargo pgrx init --pg19 "$HOME/pg19/bin/pg_config"
-          else
-            cargo pgrx init --pg${{ matrix.pg }} download
-          fi
+        run: cargo pgrx init --pg${{ matrix.pg }} download
       - name: clippy
         working-directory: crates/pg/pg_mentat
         run: cargo clippy --lib --no-default-features --features "pg${{ matrix.pg }} script" -- -D warnings
@@ -298,7 +287,7 @@ jobs:
     env:
       PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install PostgreSQL ${{ matrix.pg }} (PGDG) and build deps
         run: |
           sudo install -d /usr/share/postgresql-common/pgdg
@@ -319,7 +308,7 @@ jobs:
             | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }}
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -366,7 +355,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive        # extension-ci-tools (the DuckDB build harness)
       - name: Install build deps
@@ -381,7 +370,7 @@ jobs:
             | sh -s -- -y --default-toolchain ${{ env.RUST_TOOLCHAIN }} --component clippy
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
       - name: Cache cargo
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -402,7 +391,7 @@ jobs:
       # builds it from source at its commit (about 15 minutes cold), so the
       # CLIs are cached by commit.
       - name: Cache the DuckDB CLIs
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: duckdb-cli
           key: duckdb-cli-v1.5.6-d54cbbe3df-${{ runner.os }}
@@ -420,7 +409,7 @@ jobs:
         id: duckdb-pin
         run: echo "pin=$(sed -n 's/^duckdb = { version = "\([^"]*\)".*/\1/p' crates/duckdb/store/tests-harness/Cargo.toml)" >> "$GITHUB_OUTPUT"
       - name: Cache DuckDB's extensions (sqlite, for the import tests)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.duckdb/extensions
           key: duckdb-ext-${{ runner.os }}-${{ steps.duckdb-pin.outputs.pin }}
@@ -440,8 +429,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: cachix/install-nix-action@ba0dd844c9180cbf77aa72a116d6fbc515d0e87b # v27
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes

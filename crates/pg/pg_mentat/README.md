@@ -22,7 +22,7 @@ that provides:
 - PostgreSQL 13-19 (16 recommended), at least 14.25 / 15.20 / 16.16 / 17.12 / 18.7 / 19.0 (CVE-2026-6460); 13 is end-of-life
 - Rust stable toolchain (1.88+)
 - LLVM/Clang development libraries
-- cargo-pgrx 0.19.4 (Rust 1.96+)
+- cargo-pgrx 0.19.5 (Rust 1.96+)
 
 ### Build and Install
 

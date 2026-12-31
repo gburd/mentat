@@ -48,10 +48,10 @@
           git
 
           # LLVM and Clang (required for pgrx bindgen)
-          llvmPackages_18.libllvm
-          llvmPackages_18.clang
-          llvmPackages_18.libclang
-          llvmPackages_18.lld  # LLVM linker
+          llvmPackages_21.libllvm
+          llvmPackages_21.clang
+          llvmPackages_21.libclang
+          llvmPackages_21.lld  # LLVM linker
 
           # OpenSSL
           openssl
@@ -95,14 +95,14 @@
 
         # Environment variables shared between devShell and derivations
         buildEnv = {
-          LIBCLANG_PATH = "${pkgs.llvmPackages_18.libclang.lib}/lib";
-          LLVM_CONFIG_PATH = "${pkgs.llvmPackages_18.libllvm.dev}/bin/llvm-config";
+          LIBCLANG_PATH = "${pkgs.llvmPackages_21.libclang.lib}/lib";
+          LLVM_CONFIG_PATH = "${pkgs.llvmPackages_21.libllvm.dev}/bin/llvm-config";
           # Critical for bindgen: tell it where to find C standard library headers
           # Use stdenv.cc.libc which has the complete glibc setup
-          BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.stdenv.cc.libc.dev}/include -isystem ${pkgs.llvmPackages_18.libclang.lib}/lib/clang/18/include";
+          BINDGEN_EXTRA_CLANG_ARGS = "-isystem ${pkgs.stdenv.cc.libc.dev}/include -isystem ${pkgs.llvmPackages_21.libclang.lib}/lib/clang/21/include";
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
-            pkgs.llvmPackages_18.libllvm
-            pkgs.llvmPackages_18.libclang
+            pkgs.llvmPackages_21.libllvm
+            pkgs.llvmPackages_21.libclang
             pkgs.openssl
             pkgs.zlib
             pkgs.readline
@@ -153,7 +153,7 @@
               runHook preBuild
               export CARGO_HOME=$(mktemp -d)
               export PGRX_HOME=$(mktemp -d)
-              # pgrx 0.19.4 compiles in the CVE-2026-6460 composite-datum check
+              # pgrx 0.19.5 compiles in the CVE-2026-6460 composite-datum check
               # only when the PostgreSQL headers have it: refuse to build without
               # (a nixpkgs lock older than the November 2026 minor releases).
               grep -q HeapTupleHeaderIsVersionedDatum \
@@ -163,7 +163,7 @@
               # pg_config WITHOUT running `cargo pgrx init`.
               printf '[configs]\n${pgFeature} = "%s"\n' \
                 "${pgPkg.pg_config}/bin/pg_config" > "$PGRX_HOME/config.toml"
-              cargo install --locked cargo-pgrx --version '=0.19.4' --root "$CARGO_HOME/pgrx-tools"
+              cargo install --locked cargo-pgrx --version '=0.19.5' --root "$CARGO_HOME/pgrx-tools"
               export PATH="$CARGO_HOME/pgrx-tools/bin:$PATH"
               (cd crates/pg/pg_mentat && cargo pgrx package \
                 --no-default-features --features ${pgFeature} \
@@ -302,7 +302,7 @@
             # Helper: install and initialize cargo-pgrx
             setup-pgrx() {
               echo "Installing cargo-pgrx 0.17..."
-              cargo install --locked cargo-pgrx --version '=0.19.4'
+              cargo install --locked cargo-pgrx --version '=0.19.5'
               echo "Initializing pgrx with the dev-shell PostgreSQL 16..."
               cargo pgrx init --pg16="${postgresql.pg_config}/bin/pg_config"
               echo "pgrx setup complete."
