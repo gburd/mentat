@@ -94,9 +94,16 @@ two new entities claiming one unique value, or a write racing a many-to-one
 alteration can both commit and leave two live values. See "Transaction
 isolation" in `crates/pg/pg_mentat/sql/README.md`.
 
-Everything a transaction reads to decide what to write, it reads under those
-locks: the entity a lookup ref (`[:attr value]`) or an upsert names, and the
-datoms a `:db/retractEntity` retracts (since 1.23.0). A transaction that calls
+The entity a lookup ref (`[:attr value]`) or an upsert names is looked up under
+those locks (since 1.23.0): it still has that value when the transaction commits.
+`:db/retractEntity` retracts what the entity holds once the transactions that are
+changing one of its values have ended. It doesn't keep others from adding to the
+entity: a concurrent transaction that names it by its entity id, or by an ident, can
+give it another value of a cardinality-many attribute, a value of an attribute it had
+none of, or a new ref to it, and that stays.
+One that names it by a lookup ref waits, and then finds no such entity.
+
+A transaction that calls
 a transaction function (`:db/fn`), or retracts a `:db/ident`, has the store to
 itself: it waits for the store's open transactions, and later ones wait for it.
 So a transaction function that reads a value and returns a plain assertion of
