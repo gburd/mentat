@@ -788,11 +788,16 @@ mod tests {
                   :eh/b [#bytes 00ff #bytes ""]}
                  {:db/id "b" :eh/s "b" :eh/one "a" :eh/refs ["e" [:db/ident :eh/s]]}
                  {:db/id "c" :eh/s "c" :eh/k [:eh/s :eh/n] :eh/one :db/doc :eh/refs ["e"]}
+                 {:db/id "d" :eh/s "d" :eh/refs [:db/ident :db/doc :db/ident]}
                  {:db/id :eh/s :db/doc "a \"doc\""}]"##,
         )
         .expect("data");
         let before = contents();
         let export = export_all_edn().expect("export");
+        // Values come in any order, and one of these two is a lookup ref.
+        for pair in ["[ :db/ident :db/doc ]", "[ :db/doc :db/ident ]"] {
+            assert!(!export.contains(pair), "{export}");
+        }
         // Only the transaction that has a fact of its own.
         assert_eq!(export.matches(":db/txInstant").count(), 1, "{export}");
 

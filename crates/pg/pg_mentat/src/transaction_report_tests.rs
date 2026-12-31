@@ -75,6 +75,29 @@ mod tests {
         assert!(j["tempids"]["e"].as_i64().is_some());
     }
 
+    /// The report is JSON whatever a tempid contains.
+    #[pg_test]
+    fn test_tr_tempids_are_escaped() {
+        setup();
+        setup_tr_schema();
+        for (edn, tempid) in [
+            (r#""a\"b""#, "a\"b"),
+            (r#""C:\\new""#, "C:\\new"),
+            (r#""line\nbreak\t""#, "line\nbreak\t"),
+            (r#""\":1,\"x""#, "\":1,\"x"),
+        ] {
+            let r = Spi::get_one_with_args::<String>(
+                "SELECT edn_t($1)",
+                &[format!("[[:db/add {edn} :tr/name \"test\"]]").into()],
+            );
+            let r = r.expect("tx").expect("NULL");
+            let j: serde_json::Value =
+                serde_json::from_str(&r).unwrap_or_else(|e| panic!("{e}: {r}"));
+            let tempids = j["tempids"].as_object().expect("obj");
+            assert_eq!(tempids.keys().collect::<Vec<_>>(), [tempid], "{r}");
+        }
+    }
+
     #[pg_test]
     fn test_tr_two_tempids() {
         setup();
