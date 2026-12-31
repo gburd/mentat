@@ -80,11 +80,19 @@
 //! The functions that return a plain number, and have no `ExternError`, abort the process on a
 //! panic instead, as they did before 1.18.0: 0 is a valid long, boolean, double, timestamp and
 //! entid, so returning it would hide the failure (a misspelled attribute name would quietly
-//! become entid 0). They are `typed_value_into_{long,entid,boolean,double,timestamp}`,
-//! `value_at_index_into_{long,entid,boolean,double,timestamp}`, `store_entid_for_attribute`
+//! become entid 0). They are
+//! `typed_value_into_{long,entid,boolean,double,timestamp,timestamp_micros}`,
+//! `value_at_index_into_{long,entid,boolean,double,timestamp,timestamp_micros}`,
+//! `store_entid_for_attribute`
 //! (an attribute not in the schema), `tx_report_get_entid`, `tx_report_get_tx_instant`,
 //! `changelist_entry_at` and `typed_value_value_type` (whose return type has no spare value).
 //! Each documents what makes it panic; check the value type or the attribute first.
+//!
+//! # Strings
+//!
+//! String arguments must be valid UTF-8, and keyword arguments `:namespace/name`. Anything else is
+//! an error, reported as a panic is (above). README.md lists what the functions without an
+//! `ExternError` do.
 //!
 //! # Threads
 //!
@@ -131,6 +139,13 @@ use utils::error::{
 };
 
 pub use utils::log;
+
+fn into_timestamp_micros(value: Binding) -> Option<c_longlong> {
+    match value {
+        Binding::Scalar(TypedValue::Instant(t)) => Some(t.timestamp_micros()),
+        _ => None,
+    }
+}
 
 // type aliases for iterator types.
 pub type BindingIterator = vec::IntoIter<Binding>;
@@ -633,7 +648,7 @@ pub unsafe extern "C" fn in_progress_builder_add_double(
     })
 }
 
-/// Uses `builder` to assert `value` for `kw` on entity `entid`.
+/// Uses `builder` to assert `value`, in microseconds since 1970, for `kw` on entity `entid`.
 ///
 /// # Errors
 ///
@@ -1131,7 +1146,7 @@ pub unsafe extern "C" fn entity_builder_add_double(
     })
 }
 
-/// Uses `builder` to assert `value` for `kw` on entity `entid`.
+/// Uses `builder` to assert `value`, in microseconds since 1970, for `kw` on entity `entid`.
 ///
 /// # Errors
 ///
@@ -1490,7 +1505,8 @@ pub unsafe extern "C" fn tx_report_get_entid(tx_report: *mut TxReport) -> c_long
     tx_report.tx_id as c_longlong
 }
 
-/// Fetches the `tx_instant` for the given [TxReport](mentat::TxReport).
+/// Fetches the `tx_instant` for the given [TxReport](mentat::TxReport), in whole seconds since
+/// 1970.
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn tx_report_get_tx_instant(tx_report: *mut TxReport) -> c_longlong {
@@ -1600,6 +1616,23 @@ pub unsafe extern "C" fn store_query<'a>(
     })
 }
 
+/// Run a `query_builder_bind_*` call. They have no `ExternError`, so a call that fails (an argument
+/// that is null, not valid UTF-8, or not a keyword) is remembered in the builder, and every
+/// `query_builder_execute*` then reports it instead of running without the binding.
+unsafe fn bind<'a>(query_builder: *mut QueryBuilder<'a>, f: impl FnOnce(&mut QueryBuilder<'a>)) {
+    let mut error = ExternError::default();
+    catch_panic(&mut error, (), || {
+        assert_not_null!(query_builder);
+        f(&mut *query_builder)
+    });
+    if !error.message.is_null() {
+        let message = CString::from_raw(error.message);
+        if !query_builder.is_null() {
+            (*query_builder).bind_failed(message.to_string_lossy());
+        }
+    }
+}
+
 /// Binds a [TypedValue::Long](mentat::TypedValue::Long) to a [Variable](mentat::Variable) with the given name.
 ///
 // TODO Generalise with macro https://github.com/mozilla/mentat/issues/703
@@ -1609,10 +1642,8 @@ pub unsafe extern "C" fn query_builder_bind_long(
     var: *const c_char,
     value: c_longlong,
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder);
+    bind(query_builder, |query_builder| {
         let var = c_char_to_string(var);
-        let query_builder = &mut *query_builder;
         query_builder.bind_long(var, value);
     })
 }
@@ -1626,10 +1657,8 @@ pub unsafe extern "C" fn query_builder_bind_ref(
     var: *const c_char,
     value: c_longlong,
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder);
+    bind(query_builder, |query_builder| {
         let var = c_char_to_string(var);
-        let query_builder = &mut *query_builder;
         query_builder.bind_ref(var, value);
     })
 }
@@ -1637,9 +1666,9 @@ pub unsafe extern "C" fn query_builder_bind_ref(
 /// Binds a [TypedValue::Ref](mentat::TypedValue::Ref) to a [Variable](mentat::Variable) with the given name. Takes a keyword as a c string in the format
 /// `:namespace/name` and converts it into an [NamespacedKeyworf](mentat::NamespacedKeyword).
 ///
-/// # Panics
+/// # Errors
 ///
-/// If the provided keyword does not map to a valid keyword in the schema.
+/// If the provided keyword does not map to a valid keyword in the schema. See `bind`.
 ///
 // TODO Generalise with macro https://github.com/mozilla/mentat/issues/703
 #[no_mangle]
@@ -1648,13 +1677,11 @@ pub unsafe extern "C" fn query_builder_bind_ref_kw(
     var: *const c_char,
     value: *const c_char,
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder);
+    bind(query_builder, |query_builder| {
         let var = c_char_to_string(var);
         let kw = kw_from_string(c_char_to_string(value));
-        let query_builder = &mut *query_builder;
-        if let Some(err) = query_builder.bind_ref_from_kw(var, kw).err() {
-            std::panic::panic_any(err);
+        if let Err(err) = query_builder.bind_ref_from_kw(var, kw) {
+            panic!("{err}");
         }
     })
 }
@@ -1669,10 +1696,8 @@ pub unsafe extern "C" fn query_builder_bind_kw(
     var: *const c_char,
     value: *const c_char,
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder);
+    bind(query_builder, |query_builder| {
         let var = c_char_to_string(var);
-        let query_builder = &mut *query_builder;
         let kw = kw_from_string(c_char_to_string(value));
         query_builder.bind_value(var, kw);
     })
@@ -1687,10 +1712,8 @@ pub unsafe extern "C" fn query_builder_bind_boolean(
     var: *const c_char,
     value: bool,
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder);
+    bind(query_builder, |query_builder| {
         let var = c_char_to_string(var);
-        let query_builder = &mut *query_builder;
         query_builder.bind_value(var, value);
     })
 }
@@ -1704,10 +1727,8 @@ pub unsafe extern "C" fn query_builder_bind_double(
     var: *const c_char,
     value: f64,
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder);
+    bind(query_builder, |query_builder| {
         let var = c_char_to_string(var);
-        let query_builder = &mut *query_builder;
         query_builder.bind_value(var, value);
     })
 }
@@ -1722,10 +1743,8 @@ pub unsafe extern "C" fn query_builder_bind_timestamp(
     var: *const c_char,
     value: c_longlong,
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder);
+    bind(query_builder, |query_builder| {
         let var = c_char_to_string(var);
-        let query_builder = &mut *query_builder;
         query_builder.bind_instant(var, value);
     })
 }
@@ -1739,11 +1758,9 @@ pub unsafe extern "C" fn query_builder_bind_string(
     var: *const c_char,
     value: *const c_char,
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder);
+    bind(query_builder, |query_builder| {
         let var = c_char_to_string(var);
         let value = c_char_to_string(value);
-        let query_builder = &mut *query_builder;
         query_builder.bind_value(var, value);
     })
 }
@@ -1758,12 +1775,11 @@ pub unsafe extern "C" fn query_builder_bind_uuid(
     var: *const c_char,
     value: *const [u8; 16],
 ) {
-    catch_panic(std::ptr::null_mut(), (), || {
-        assert_not_null!(query_builder, value);
+    bind(query_builder, |query_builder| {
+        assert_not_null!(value);
         let var = c_char_to_string(var);
         let value = &*value;
         let value = Uuid::from_slice(value).expect("valid uuid");
-        let query_builder = &mut *query_builder;
         query_builder.bind_value(var, value);
     })
 }
@@ -1898,7 +1914,6 @@ pub unsafe extern "C" fn typed_value_into_long(typed_value: *mut Binding) -> c_l
 pub unsafe extern "C" fn typed_value_into_entid(typed_value: *mut Binding) -> Entid {
     assert_not_null!(typed_value);
     let typed_value = Box::from_raw(typed_value);
-    println!("typed value as entid {:?}", typed_value);
     unwrap_conversion(typed_value.into_entid(), ValueType::Ref)
 }
 
@@ -1952,7 +1967,9 @@ pub unsafe extern "C" fn typed_value_into_double(typed_value: *mut Binding) -> f
     unwrap_conversion(typed_value.into_double(), ValueType::Double)
 }
 
-/// Consumes a [Binding](mentat::Binding) and returns the value as a microsecond timestamp.
+/// Consumes a [Binding](mentat::Binding) and returns the value as a timestamp in whole
+/// seconds since 1970. The functions that take a timestamp take microseconds: use
+/// `typed_value_into_timestamp_micros` for a value that can go back in.
 ///
 /// # Panics
 ///
@@ -1964,6 +1981,23 @@ pub unsafe extern "C" fn typed_value_into_timestamp(typed_value: *mut Binding) -
     assert_not_null!(typed_value);
     let typed_value = Box::from_raw(typed_value);
     unwrap_conversion(typed_value.into_timestamp(), ValueType::Instant)
+}
+
+/// Consumes a [Binding](mentat::Binding) and returns the value as a timestamp in
+/// microseconds since 1970.
+///
+/// # Panics
+///
+/// If the [ValueType](mentat::ValueType) of the [Binding](mentat::Binding) is not [ValueType::Long](mentat::ValueType::Instant).
+///
+// TODO Generalise with macro https://github.com/mozilla/mentat/issues/703
+#[no_mangle]
+pub unsafe extern "C" fn typed_value_into_timestamp_micros(
+    typed_value: *mut Binding,
+) -> c_longlong {
+    assert_not_null!(typed_value);
+    let typed_value = Box::from_raw(typed_value);
+    unwrap_conversion(into_timestamp_micros(*typed_value), ValueType::Instant)
 }
 
 /// Consumes a [Binding](mentat::Binding) and returns the value as a C `String`.
@@ -2246,7 +2280,8 @@ pub unsafe extern "C" fn value_at_index_into_double(
     unwrap_conversion(value.clone().into_double(), ValueType::Double)
 }
 
-/// Returns the value of the [Binding](mentat::Binding) at `index` as a microsecond timestamp.
+/// Returns the value of the [Binding](mentat::Binding) at `index` as a timestamp in whole
+/// seconds since 1970. See `value_at_index_into_timestamp_micros`.
 ///
 /// # Panics
 ///
@@ -2263,6 +2298,26 @@ pub unsafe extern "C" fn value_at_index_into_timestamp(
     let result = &*values;
     let value = result.get(index as usize).expect("No value at index");
     unwrap_conversion(value.clone().into_timestamp(), ValueType::Instant)
+}
+
+/// Returns the value of the [Binding](mentat::Binding) at `index` as a timestamp in
+/// microseconds since 1970.
+///
+/// # Panics
+///
+/// If the [ValueType](mentat::ValueType) of the [Binding](mentat::Binding) is not [ValueType::Instant](mentat::ValueType::Instant).
+/// If there is no value at `index`.
+///
+// TODO Generalise with macro https://github.com/mozilla/mentat/issues/703
+#[no_mangle]
+pub unsafe extern "C" fn value_at_index_into_timestamp_micros(
+    values: *mut Vec<Binding>,
+    index: c_int,
+) -> c_longlong {
+    assert_not_null!(values);
+    let result = &*values;
+    let value = result.get(index as usize).expect("No value at index");
+    unwrap_conversion(into_timestamp_micros(value.clone()), ValueType::Instant)
 }
 
 /// Returns the value of the [Binding](mentat::Binding) at `index` as a C `String`.
@@ -2589,6 +2644,78 @@ mod tests {
             rust_c_string_destroy(result.err.message);
 
             store_destroy(store);
+        }
+    }
+
+    unsafe fn message(err: &mut ExternError) -> String {
+        if err.message.is_null() {
+            return String::new();
+        }
+        let msg = CString::from_raw(err.message).into_string().unwrap();
+        err.message = std::ptr::null_mut();
+        msg
+    }
+
+    // Text that isn't UTF-8 is an error in every position: not an empty string, which as a path
+    // names an in-memory store.
+    #[test]
+    fn test_strings_that_are_not_utf8() {
+        unsafe {
+            let bad = c"caf\xe9.db".as_ptr();
+            let mut err = ExternError::default();
+            assert!(store_open(bad, &mut err).is_null());
+            assert!(message(&mut err).contains("not valid UTF-8"));
+
+            let store = store_open(c"".as_ptr(), &mut err);
+            assert!(store_transact(store, bad, &mut err).is_null());
+            assert!(message(&mut err).contains("not valid UTF-8"));
+
+            let builder = store_in_progress_builder(store, &mut err);
+            in_progress_builder_add_string(builder, 1, c":db/doc".as_ptr(), bad, &mut err);
+            assert!(message(&mut err).contains("not valid UTF-8"));
+            in_progress_builder_add_string(builder, 1, bad, c"x".as_ptr(), &mut err);
+            assert!(message(&mut err).contains("not valid UTF-8"));
+            in_progress_builder_destroy(builder);
+
+            assert!(store_query(store, bad).is_null());
+
+            // Binding has no error parameter: executing the query reports it, once.
+            let text = c"[:find ?e . :in ?v :where [?e :db/doc ?v]]";
+            let query = store_query(store, text.as_ptr());
+            query_builder_bind_string(query, c"?v".as_ptr(), bad);
+            assert!(query_builder_execute_scalar(query, &mut err).is_null());
+            assert!(message(&mut err).contains("not valid UTF-8"));
+            query_builder_bind_string(query, c"?v".as_ptr(), c"nothing".as_ptr());
+            assert!(query_builder_execute_scalar(query, &mut err).is_null());
+            assert_eq!(message(&mut err), "");
+            query_builder_destroy(query);
+            store_destroy(store);
+        }
+    }
+
+    #[test]
+    fn test_bad_keywords() {
+        unsafe {
+            let mut err = ExternError::default();
+            let store = store_open(c"".as_ptr(), &mut err);
+            for kw in [c"nokw", c":a/b/c", c":a/", c"/b", c""] {
+                store_cache_attribute_forward(store, kw.as_ptr(), &mut err);
+                let msg = message(&mut err);
+                assert!(msg.contains("expected a keyword"), "{kw:?}: {msg}");
+            }
+            store_destroy(store);
+        }
+    }
+
+    #[test]
+    fn test_timestamps_in_microseconds() {
+        unsafe {
+            let micros = 1_600_000_000_123_456;
+            let v = || Box::into_raw(Box::new(Binding::Scalar(TypedValue::instant(micros))));
+            assert_eq!(typed_value_into_timestamp_micros(v()), micros);
+            assert_eq!(typed_value_into_timestamp(v()), 1_600_000_000);
+            let mut list = vec![Binding::Scalar(TypedValue::instant(micros))];
+            assert_eq!(value_at_index_into_timestamp_micros(&mut list, 0), micros);
         }
     }
 

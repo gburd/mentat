@@ -28,12 +28,31 @@ is reported through the `ExternError` out parameter where the function has
 one (the message starts with `mentat panicked: `), and the function returns
 a null pointer, 0, 0.0 or nothing.
 
+A string argument must be NUL-terminated, valid UTF-8, and a keyword argument
+must read `:namespace/name`. Since 1.23.0 any other text is an error, reported
+as above; it used to be taken for an empty string, so `store_open` on a path
+that isn't UTF-8 opened an in-memory store and lost every write. The functions
+without an `ExternError` do this with a bad string:
+
+- `query_builder_bind_*`: the next `query_builder_execute*` on that builder
+  fails with the message (as for any binding that can't be made).
+- `store_query`: returns null, and executing a null builder is an error.
+- `tx_report_entity_for_temp_id`: returns null, as for an unknown tempid.
+- `store_register_observer` and `store_unregister_observer`: do nothing.
+- `store_entid_for_attribute`: aborts, as for an unknown attribute.
+
+Timestamps go in as microseconds since 1970. `typed_value_into_timestamp`,
+`value_at_index_into_timestamp` and `tx_report_get_tx_instant` return whole
+seconds, though the first two were documented as microseconds.
+`typed_value_into_timestamp_micros` and `value_at_index_into_timestamp_micros`
+(since 1.23.0) return the value as stored.
+
 The getters that return a plain number and have no `ExternError` abort the
 process on a panic, as before: 0 is a valid long, boolean, double, timestamp
 and entid, so returning it would hide the error (a misspelled attribute name
 would quietly become entid 0). They are
-`typed_value_into_{long,entid,boolean,double,timestamp}`,
-`value_at_index_into_{long,entid,boolean,double,timestamp}`,
+`typed_value_into_{long,entid,boolean,double,timestamp,timestamp_micros}`,
+`value_at_index_into_{long,entid,boolean,double,timestamp,timestamp_micros}`,
 `store_entid_for_attribute` (panics on an attribute not in the schema),
 `tx_report_get_entid`, `tx_report_get_tx_instant`, `changelist_entry_at` and
 `typed_value_value_type`. Check the value type, the index or the attribute

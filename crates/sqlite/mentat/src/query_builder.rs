@@ -23,6 +23,7 @@ pub struct QueryBuilder<'a> {
     query: String,
     values: BTreeMap<Variable, TypedValue>,
     types: BTreeMap<Variable, ValueType>,
+    failed: Option<String>,
     store: &'a mut Store,
 }
 
@@ -35,8 +36,18 @@ impl<'a> QueryBuilder<'a> {
             query: query.into(),
             values: BTreeMap::new(),
             types: BTreeMap::new(),
+            failed: None,
             store,
         }
+    }
+
+    /// For a caller whose binding calls can't return an error (the C API): the next `execute`
+    /// fails with `why`, the first one given, instead of running without the binding.
+    pub fn bind_failed<T>(&mut self, why: T)
+    where
+        T: Into<String>,
+    {
+        self.failed.get_or_insert_with(|| why.into());
     }
 
     pub fn bind_value<T>(&mut self, var: &str, value: T) -> &mut Self
@@ -100,6 +111,9 @@ impl<'a> QueryBuilder<'a> {
     pub fn execute(&mut self) -> Result<QueryOutput> {
         let values = ::std::mem::take(&mut self.values);
         let types = ::std::mem::take(&mut self.types);
+        if let Some(why) = self.failed.take() {
+            bail!(MentatError::InvalidBinding(why));
+        }
         let query_inputs = QueryInputs::new(types, values)?;
         let read = self.store.begin_read()?;
         read.q_once(&self.query, query_inputs)
