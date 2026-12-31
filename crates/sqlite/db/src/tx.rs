@@ -464,11 +464,10 @@ where
             if attribute.unique.is_none() {
                 continue;
             }
+            let mut asserted: HashMap<&TypedValue, Entid> = HashMap::new();
             for (&e, ars) in evs {
                 for v in &ars.add {
-                    if let Some((&other, _)) =
-                        evs.iter().find(|(&o, ars)| o != e && ars.add.contains(v))
-                    {
+                    if let Some(other) = asserted.insert(v, e) {
                         bail!(self.unique_conflict(*a, attribute, v, other, e));
                     }
                     held.push(((*a, v.clone()), attribute, e));
