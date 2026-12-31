@@ -117,8 +117,10 @@ impl Compiler<'_> {
     /// A string known now: a constant or a scalar `:in` value.
     fn text_arg(&self, b: &Body, f: &WhereFn, i: usize) -> Result<String, Error> {
         match self.operand(b, &f.args[i]) {
-            Ok(Operand::Lit(Lit::Exact(Scalar::Kw(_)))) => None,
-            Ok(Operand::Lit(lit)) => lit.as_text(),
+            Ok(Operand::Lit(given)) => match given.lit {
+                Lit::Exact(Scalar::Kw(_)) => None,
+                lit => lit.as_text(),
+            },
             _ => None,
         }
         .ok_or_else(|| bad_arg(f, i, "a string or a scalar :in variable"))
@@ -126,7 +128,7 @@ impl Compiler<'_> {
 
     fn number_arg(&self, b: &Body, f: &WhereFn, i: usize) -> Result<f64, Error> {
         let lit = match self.operand(b, &f.args[i]) {
-            Ok(Operand::Lit(lit)) => lit,
+            Ok(Operand::Lit(given)) => given.lit,
             _ => return Err(bad_arg(f, i, "a number")),
         };
         match (lit.as_type(Ty::Long), lit.as_type(Ty::Double)) {

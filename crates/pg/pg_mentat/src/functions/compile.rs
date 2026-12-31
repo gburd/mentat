@@ -103,6 +103,21 @@ pub(crate) struct Inputs {
     pub(crate) rows: Vec<Rows>,
 }
 
+/// A value that the query or its inputs spell out, and the type it has in a place
+/// that can hold values of any type.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Given {
+    pub(crate) lit: Lit,
+    ty: Ty,
+}
+
+impl From<Lit> for Given {
+    fn from(lit: Lit) -> Given {
+        let ty = lit.natural_type().unwrap_or(Ty::Str);
+        Given { lit, ty }
+    }
+}
+
 impl Inputs {
     /// Give `var` the value `lit`.
     pub(crate) fn give(&mut self, var: Option<String>, lit: Lit) {
@@ -133,7 +148,7 @@ pub(crate) struct Body {
     /// Variables with one given value.  Each place such a variable is used in
     /// takes the value in its own type, so a variable may be here and in
     /// `env`.
-    lits: HashMap<String, Lit>,
+    lits: HashMap<String, Given>,
     /// Some FROM item can repeat a combination of bindings.
     pub(crate) multiplies: bool,
     /// The variable bound to a search's score, and the order that puts the
@@ -200,7 +215,7 @@ pub(crate) fn all_mistyped<'b>(bodies: impl IntoIterator<Item = &'b Body>) -> Op
 /// An argument of a predicate or function.
 pub(crate) enum Operand {
     Term(Term),
-    Lit(Lit),
+    Lit(Given),
 }
 
 /// A rule's CTE and the types of its columns.
@@ -336,8 +351,9 @@ impl<'q> Compiler<'q> {
         for call in rule_calls(clauses) {
             self.rule(call)?;
         }
+        let given = inputs.lits.into_iter();
         let start = Body {
-            lits: inputs.lits,
+            lits: given.map(|(var, lit)| (var, lit.into())).collect(),
             ..Body::default()
         };
         let mut out = Vec::new();
@@ -526,10 +542,10 @@ impl<'q> Compiler<'q> {
         }
     }
 
-    /// `lit` in the type it has by itself.
-    fn lit_term(&mut self, lit: &Lit) -> Result<Term, Error> {
-        let ty = lit.natural_type().unwrap_or(Ty::Str);
-        Ok(match self.lit_as(lit, ty)? {
+    /// `given` in its own type.
+    fn lit_term(&mut self, given: &Given) -> Result<Term, Error> {
+        let ty = given.ty;
+        Ok(match self.lit_as(&given.lit, ty)? {
             Some(v) => Term::One(self.params.scalar(v), ty),
             None => Term::One(format!("NULL::{}", ty.sql()), ty),
         })
@@ -671,6 +687,7 @@ impl<'q> Compiler<'q> {
         for p in typed {
             self.pattern(&mut b, p)?;
         }
+        self.type_given(&mut b, clauses)?;
         for call in calls {
             self.call(&mut b, call)?;
         }
@@ -747,6 +764,23 @@ impl<'q> Compiler<'q> {
         .into())
     }
 
+    /// Give the given values the types that the typed places among `clauses` have
+    /// for them. JSON writes an entity as a number and an instant as a string,
+    /// which is not what they are where a value can have any type.
+    fn type_given(&self, b: &mut Body, clauses: &[WhereClause]) -> Result<(), Error> {
+        for (var, given) in &mut b.lits {
+            let here = self.bound_type(&Variable::from_valid_name(var), clauses);
+            let around = b.env.get(var).map(Term::ty);
+            for place in [around, here].into_iter().flatten() {
+                let ColTy::One(ty) = place else { continue };
+                if ty != given.ty && self.lit_as(&given.lit, ty)?.is_some() {
+                    given.ty = ty;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Functions wait for their arguments, which other functions may bind.
     fn functions(&mut self, b: &mut Body, mut waiting: Vec<&WhereFn>) -> Result<(), Error> {
         while !waiting.is_empty() {
@@ -771,8 +805,8 @@ impl<'q> Compiler<'q> {
 
     /// Bind `var` to `place`, or require that both hold one value.
     pub(crate) fn unify(&mut self, b: &mut Body, var: &str, place: Term) -> Result<(), Error> {
-        if let Some(lit) = b.lits.get(var).cloned() {
-            let place = self.equal_lit(b, place, &lit)?;
+        if let Some(given) = b.lits.get(var).cloned() {
+            let place = self.equal_lit(b, place, &given)?;
             b.env.entry(var.to_string()).or_insert(place);
             return Ok(());
         }
@@ -795,15 +829,15 @@ impl<'q> Compiler<'q> {
         Ok(())
     }
 
-    /// Require that `place` holds `lit`; returns the place in the type `lit`
-    /// has there.
-    fn equal_lit(&mut self, b: &mut Body, place: Term, lit: &Lit) -> Result<Term, Error> {
+    /// Require that `place` holds the value `given`; returns the place in the
+    /// type the value has there.
+    fn equal_lit(&mut self, b: &mut Body, place: Term, given: &Given) -> Result<Term, Error> {
         let ty = match place.ty() {
             ColTy::One(t) => t,
-            _ => lit.natural_type().unwrap_or(Ty::Str),
+            _ => given.ty,
         };
         let place = Term::One(place.as_ty(ty), ty);
-        match self.lit_as(lit, ty)? {
+        match self.lit_as(&given.lit, ty)? {
             Some(v) => {
                 let v = Term::One(self.params.scalar(v), ty);
                 b.conds.push(place.same(&v));
@@ -823,16 +857,16 @@ impl<'q> Compiler<'q> {
             PatternNonValuePlace::Ident(k) => Some(Some(self.attr(&k.to_string())?.entid)),
             PatternNonValuePlace::Entid(n) => Some(Some(*n)),
             PatternNonValuePlace::Variable(v) => match b.lits.get(v.as_str()) {
-                Some(lit) => Some(self.entity(&lit.clone())?),
+                Some(given) => Some(self.entity(&given.lit)?),
                 None => None,
             },
             PatternNonValuePlace::Placeholder => None,
         };
         let attr = given.flatten();
-        let constant = match &p.value {
-            PatternValuePlace::EntidOrInteger(n) => Some(Lit::Exact(Scalar::Long(*n))),
-            PatternValuePlace::IdentOrKeyword(k) => Some(keyword(k)),
-            PatternValuePlace::Constant(c) => Some(constant(c)?),
+        let constant: Option<Given> = match &p.value {
+            PatternValuePlace::EntidOrInteger(n) => Some(Lit::Exact(Scalar::Long(*n)).into()),
+            PatternValuePlace::IdentOrKeyword(k) => Some(keyword(k).into()),
+            PatternValuePlace::Constant(c) => Some(constant(c)?.into()),
             PatternValuePlace::Variable(_) | PatternValuePlace::Placeholder => None,
         };
         // The one type the value can have: the attribute's, or else what the
@@ -841,12 +875,12 @@ impl<'q> Compiler<'q> {
             (Some(a), _) => Some(a.ty),
             (None, PatternValuePlace::Variable(v)) => {
                 match (b.lits.get(v.as_str()), b.env.get(v.as_str()).map(Term::ty)) {
-                    (Some(lit), _) => lit.natural_type(),
+                    (Some(given), _) => Some(given.ty),
                     (None, Some(ColTy::One(t))) => Some(t),
                     _ => None,
                 }
             }
-            (None, _) => constant.as_ref().and_then(Lit::natural_type),
+            (None, _) => constant.as_ref().map(|c| c.ty),
         };
         self.grow(if ty.is_some() { 1 } else { Ty::ALL.len() })?;
         let history = self.temporal.history || p.added != PatternNonValuePlace::Placeholder;
@@ -891,10 +925,10 @@ impl<'q> Compiler<'q> {
                 _ if col == "a" && attr.is_some() => {}
                 PatternNonValuePlace::Variable(v) => self.unify(b, v.as_str(), here)?,
                 PatternNonValuePlace::Entid(n) => {
-                    self.equal_lit(b, here, &Lit::Exact(Scalar::Ref(*n)))?;
+                    self.equal_lit(b, here, &Lit::Exact(Scalar::Ref(*n)).into())?;
                 }
                 PatternNonValuePlace::Ident(k) => {
-                    self.equal_lit(b, here, &keyword(k))?;
+                    self.equal_lit(b, here, &keyword(k).into())?;
                 }
                 PatternNonValuePlace::Placeholder => {}
             }
@@ -1352,8 +1386,7 @@ impl<'q> Compiler<'q> {
                     )
                 }
                 arg => {
-                    let lit = literal(arg)?;
-                    self.equal_lit(b, place, &lit)?;
+                    self.equal_lit(b, place, &literal(arg)?.into())?;
                 }
             }
         }
@@ -1382,7 +1415,9 @@ impl<'q> Compiler<'q> {
         var: &str,
         alternatives: &[(Vec<WhereClause>, Body)],
     ) -> Result<Option<Term>, Error> {
-        let mut given = alternatives.iter().map(|(_, b)| b.lits.get(var));
+        let mut given = alternatives
+            .iter()
+            .map(|(_, b)| b.lits.get(var).map(|given| &given.lit));
         let Some(Some(lit)) = given.next() else {
             return Ok(None);
         };
@@ -1402,16 +1437,16 @@ impl<'q> Compiler<'q> {
                 let ty = v.ty();
                 Term::One(self.params.scalar(v), ty)
             }
-            None => self.lit_term(lit)?,
+            None => self.lit_term(&lit.clone().into())?,
         }))
     }
 
     pub(crate) fn operand(&self, b: &Body, arg: &FnArg) -> Result<Operand, Error> {
         let FnArg::Variable(v) = arg else {
-            return Ok(Operand::Lit(literal(arg)?));
+            return Ok(Operand::Lit(literal(arg)?.into()));
         };
         match (b.lits.get(v.as_str()), b.env.get(v.as_str())) {
-            (Some(lit), _) => Ok(Operand::Lit(lit.clone())),
+            (Some(given), _) => Ok(Operand::Lit(given.clone())),
             (None, Some(t)) => Ok(Operand::Term(t.clone())),
             (None, None) => Err(format!(
                 ":db.error/unbound-var Unbound variable '{0}' in predicate or function. Every \
@@ -1436,15 +1471,15 @@ impl<'q> Compiler<'q> {
         Ok(a.compare(op, &b))
     }
 
-    /// `lit` in the type of the value it is compared with, if it has a value
+    /// `given` in the type of the value it is compared with, if it has a value
     /// of that type.
-    fn lit_beside(&mut self, lit: &Lit, other: &Term) -> Result<Term, Error> {
+    fn lit_beside(&mut self, given: &Given, other: &Term) -> Result<Term, Error> {
         if let ColTy::One(t) = other.ty() {
-            if let Some(v) = self.lit_as(lit, t)? {
+            if let Some(v) = self.lit_as(&given.lit, t)? {
                 return Ok(Term::One(self.params.scalar(v), t));
             }
         }
-        self.lit_term(lit)
+        self.lit_term(given)
     }
 
     pub(crate) fn predicate(&mut self, b: &Body, p: &Predicate) -> Result<String, Error> {
@@ -1509,7 +1544,7 @@ impl<'q> Compiler<'q> {
             Operand::Term(Term::One(x, Ty::Str | Ty::Kw)) => Some(x),
             Operand::Term(Term::One(..)) => None,
             Operand::Term(t) => Some(t.as_ty(Ty::Str)),
-            Operand::Lit(lit) => lit.as_text().map(|s| self.params.bind(s)),
+            Operand::Lit(given) => given.lit.as_text().map(|s| self.params.bind(s)),
         }
     }
 
@@ -1555,7 +1590,7 @@ impl<'q> Compiler<'q> {
         let entity = match self.operand(b, &args[1])? {
             Operand::Term(Term::One(x, Ty::Ref | Ty::Long)) => x,
             Operand::Term(t) => t.as_ty(Ty::Ref),
-            Operand::Lit(lit) => match self.entity(&lit)? {
+            Operand::Lit(given) => match self.entity(&given.lit)? {
                 Some(e) => e.to_string(),
                 None => "NULL::BIGINT".to_string(),
             },
@@ -1675,7 +1710,7 @@ impl<'q> Compiler<'q> {
     fn number(&mut self, b: &mut Body, op: &str, arg: &FnArg) -> Result<(String, Ty), Error> {
         let term = match self.operand(b, arg)? {
             Operand::Term(t) => t,
-            Operand::Lit(lit) => self.lit_term(&lit)?,
+            Operand::Lit(given) => self.lit_term(&given)?,
         };
         match &term {
             Term::One(x, Ty::Double) => Ok((x.clone(), Ty::Double)),
@@ -1809,7 +1844,7 @@ impl<'q> Compiler<'q> {
             Binding::BindScalar(v) => {
                 let value = ground_value(arg)?;
                 if !b.lits.contains_key(v.as_str()) && !b.env.contains_key(v.as_str()) {
-                    b.lits.insert(v.to_string(), value);
+                    b.lits.insert(v.to_string(), value.into());
                     return Ok(());
                 }
                 Rows {

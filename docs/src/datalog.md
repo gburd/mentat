@@ -425,6 +425,8 @@ A plain JSON value takes the type of the place where its variable is used:
 | bytes | `"0a0b"` (hex) | `{"_t": "bytes", "v": "0a0b"}` |
 | entity: `?e`, an attribute, a ref value, a transaction | an entity id, an ident `":person/name"`, or a lookup ref `[":person/email", "a@example.com"]` | |
 
+A variable can also stand in a place that takes a value of any type, such as `?v` in `[?e ?a ?v]`.  There its value has the type that the variable's other places in the same list of clauses give it, whatever their order.  Without any, it has the type JSON gives it: a number is a long, so an entity id finds no refs.  Name the entity in a clause of its own for that: `[?e ?a ?v] [?v _ _]`.
+
 A plain string that starts with `:` is a keyword, everywhere.  To pass such a string as a string, tag it.  A tagged value has the type of its tag and matches no value of another type.  The tags are those of results with `"tagged": true`, so a result can be passed on as it is.  They work in every binding form.
 
 A value that can't have the type of its place, such as `"abc"` for a long, matches nothing.  A tag that doesn't exist or doesn't fit its value is an error, and so is a lookup ref on an attribute that is not `:db/unique`.

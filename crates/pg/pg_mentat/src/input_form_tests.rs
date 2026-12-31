@@ -120,6 +120,76 @@ mod tests {
         }
     }
 
+    /// A value has the type of its typed places in the others too, which can
+    /// hold a value of any type: JSON writes an entity as a number.
+    #[pg_test]
+    fn a_typed_place_types_the_others() {
+        let y = setup();
+        let or = "(or [(= 1 1)] [(= 2 2)]) ".repeat(5);
+        for (typed, untyped, value, want) in [
+            (
+                "[?v :i/id \"yes\"]",
+                "[?f _ ?v]",
+                json!(y),
+                &["no", "yes"][..],
+            ),
+            ("[?v :i/id \"yes\"]", "[?f ?a ?v]", json!(y), &["no", "yes"]),
+            ("[?v :i/id \"yes\"]", "(not [?f _ ?v])", json!(y), &[]),
+            (
+                "[?v :i/id \"yes\"]",
+                "[?f _ ?x] [(= ?x ?v)]",
+                json!(y),
+                &["no", "yes"],
+            ),
+            (
+                "[?v :i/id \"yes\"]",
+                "(or-join [?f ?v] [?f _ ?v] [?f :i/ref ?v])",
+                json!(y),
+                &["no", "yes"],
+            ),
+            ("[?v :i/id \"yes\"]", "(r ?f ?v)", json!(y), &["no", "yes"]),
+            (
+                "[_ :i/instant ?v]",
+                "[?f _ ?v]",
+                json!("2020-01-01"),
+                &["yes"],
+            ),
+            ("[_ :i/uuid ?v]", "[?f _ ?v]", json!(UUID), &["yes"]),
+            (
+                "[?f :i/double ?v]",
+                "[(/ ?v 2) ?h] [(> ?h 2.2)]",
+                json!(5),
+                &["yes"],
+            ),
+            // A place in a not says nothing about the value outside of it.
+            (
+                "[_ :i/id _]",
+                "[?f _ ?v] (not [?v :i/id _])",
+                json!(5),
+                &["yes"],
+            ),
+        ] {
+            for (form, input) in [("?v", value.clone()), ("[?v]", json!([value]))] {
+                for clauses in [
+                    format!("{typed} {untyped}"),
+                    format!("{untyped} {typed}"),
+                    format!("{or} {typed} {untyped}"),
+                ] {
+                    let query = format!(
+                        "[:find [?id ...] :in {form} :rules [[(r ?x ?y) [?x _ ?y]]] \
+                         :where [?f :i/id ?id] {clauses}]"
+                    );
+                    let got = run(&query, json!({"inputs": [input]}));
+                    assert_eq!(got, Ok(json!(want)), "{query} {input}");
+                }
+            }
+        }
+        let query = format!(
+            "[:find [?id ...] :where [(ground {y}) ?v] [?v :i/id \"yes\"] [?f _ ?v] [?f :i/id ?id]]"
+        );
+        assert_eq!(run(&query, json!({})), Ok(json!(["no", "yes"])));
+    }
+
     #[pg_test]
     fn tagged_values_have_the_type_of_their_tag() {
         setup();
