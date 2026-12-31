@@ -694,7 +694,18 @@ impl ConjoiningClauses {
         //         :where (or [?x :foo/length ?y]
         //                    [?x _ ?y])]
         //        ```
-        let projection: BTreeSet<Variable> = projected.into_iter().collect();
+        //
+        // A variable that no arm binds is only the name of a variable of another `or-join` or
+        // `not-join` in the arms, and nothing there depends on it (see `mentioned_anywhere`).
+        let projection: BTreeSet<Variable> = projected
+            .into_iter()
+            .filter(|var| {
+                let binds = |cc: &ConjoiningClauses| {
+                    cc.is_value_bound(var) || cc.column_bindings.contains_key(var)
+                };
+                acc.iter().any(binds)
+            })
+            .collect();
         let mut type_needed: BTreeSet<Variable> = BTreeSet::default();
 
         // Collect the types of the projected variables from the arms; the arms already have those

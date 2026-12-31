@@ -1187,15 +1187,11 @@ impl OrJoin {
         match &self.unify_vars {
             UnifyVars::Implicit => true,
             UnifyVars::Explicit(ref vars) => {
-                // We know that the join list must be a subset of the vars in the pattern, or
-                // it would have failed validation. That allows us to simply compare counts here.
-                // TODO: in debug mode, do a full intersection, and verify that our count check
-                // returns the same results.
                 // Use the cached list if we have one.
                 if let Some(ref mentioned) = self.mentioned_vars {
-                    vars.len() == mentioned.len()
+                    mentioned.is_subset(vars)
                 } else {
-                    vars.len() == self.collect_mentioned_variables().len()
+                    self.collect_mentioned_variables().is_subset(vars)
                 }
             }
         }

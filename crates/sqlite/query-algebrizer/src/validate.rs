@@ -9,10 +9,42 @@
 // specific language governing permissions and limitations under the License.
 
 use std::collections::BTreeSet;
+use std::iter::once;
 
-use edn::query::{ContainsVariables, NotJoin, OrJoin, UnifyVars, Variable};
+use edn::query::{
+    ContainsVariables, NotJoin, OrJoin, OrWhereClause, UnifyVars, Variable, WhereClause,
+};
 
 use query_algebrizer_traits::errors::{AlgebrizerError, Result};
+
+/// The variables that the clauses mention, also those local to an `or-join` or `not-join` in them.
+///
+/// A query can name such a variable in the join list around it.  It is another variable there, on
+/// which the clauses put no condition, and that is probably a mistake, but not one that keeps the
+/// query from having an answer.
+fn mentioned_anywhere<'a>(
+    clauses: impl IntoIterator<Item = &'a WhereClause>,
+) -> BTreeSet<Variable> {
+    let mut vars = BTreeSet::new();
+    for clause in clauses {
+        clause.accumulate_mentioned_variables(&mut vars);
+        match clause {
+            WhereClause::NotJoin(not_join) => vars.extend(mentioned_anywhere(&not_join.clauses)),
+            WhereClause::OrJoin(or_join) => {
+                vars.extend(or_join.clauses.iter().flat_map(mentioned_anywhere_in_arm))
+            }
+            _ => (),
+        }
+    }
+    vars
+}
+
+fn mentioned_anywhere_in_arm(arm: &OrWhereClause) -> BTreeSet<Variable> {
+    match arm {
+        OrWhereClause::And(clauses) => mentioned_anywhere(clauses),
+        OrWhereClause::Clause(clause) => mentioned_anywhere(once(clause)),
+    }
+}
 
 /// In an `or` expression, every mentioned var is considered 'free'.
 /// In an `or-join` expression, every var in the var list is 'required'.
@@ -40,24 +72,21 @@ pub(crate) fn validate_or_join(or_join: &OrJoin) -> Result<()> {
     match or_join.unify_vars {
         UnifyVars::Implicit => {
             // Each 'leg' must have the same variable set.
-            if or_join.clauses.len() < 2 {
-                Ok(())
-            } else {
-                let mut clauses = or_join.clauses.iter();
-                let template = clauses.next().unwrap().collect_mentioned_variables();
-                for clause in clauses {
-                    if template != clause.collect_mentioned_variables() {
-                        bail!(AlgebrizerError::NonMatchingVariablesInOrClause)
-                    }
-                }
-                Ok(())
+            let same = |vars: fn(&OrWhereClause) -> BTreeSet<Variable>| {
+                let mut sets = or_join.clauses.iter().map(vars);
+                let first = sets.next();
+                sets.all(|set| Some(&set) == first.as_ref())
+            };
+            if !same(|arm| arm.collect_mentioned_variables()) && !same(mentioned_anywhere_in_arm) {
+                bail!(AlgebrizerError::NonMatchingVariablesInOrClause)
             }
+            Ok(())
         }
         UnifyVars::Explicit(ref vars) => {
             // Each leg must use the joined vars.
             let var_set: BTreeSet<Variable> = vars.iter().cloned().collect();
             for clause in &or_join.clauses {
-                if !var_set.is_subset(&clause.collect_mentioned_variables()) {
+                if !var_set.is_subset(&mentioned_anywhere_in_arm(clause)) {
                     bail!(AlgebrizerError::NonMatchingVariablesInOrClause)
                 }
             }
@@ -73,7 +102,7 @@ pub(crate) fn validate_not_join(not_join: &NotJoin) -> Result<()> {
         UnifyVars::Explicit(ref vars) => {
             // The joined vars must each appear somewhere in the clause's mentioned variables.
             let var_set: BTreeSet<Variable> = vars.iter().cloned().collect();
-            if !var_set.is_subset(&not_join.collect_mentioned_variables()) {
+            if !var_set.is_subset(&mentioned_anywhere(&not_join.clauses)) {
                 bail!(AlgebrizerError::NonMatchingVariablesInNotClause)
             }
             Ok(())

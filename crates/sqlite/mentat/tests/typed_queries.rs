@@ -264,6 +264,48 @@ fn or_join_and_not_join_variables_are_local() {
     );
 }
 
+/// A variable of a `not-join` or `or-join` that only a nested one mentions, as a variable of its
+/// own, is no condition on the body.
+#[test]
+fn join_variables_that_the_body_does_not_use() {
+    let s = setup();
+    // One entity has both a :v/l of 1 and the :v/s "1".
+    let nested = "(or-join [?s] (and [?e :v/l 1] [?e :v/s ?s]))";
+    let other = "(or-join [?s] (and [?e :v/l 5] [?e :v/s ?s]))";
+    let ids = |clause: &str| format!("[:find [?i ...] :where [?e :v/id ?i] [_ :v/s ?s] {clause}]");
+    let all = ["five", "one"];
+    for (clause, want) in [
+        (format!("(not-join [?s ?e] {nested})"), &[][..]),
+        (format!("(not-join [?s ?e] {other})"), &all),
+        (format!("(not-join [?s ?e] (not {nested}))"), &all),
+        (
+            "(not-join [?s ?e] (not-join [?s] [?e :v/l 1] [?e :v/s ?s]))".to_string(),
+            &all,
+        ),
+        (format!("(or-join [?s ?e] {nested})"), &all),
+        (format!("(or-join [?s ?e] {other})"), &[]),
+        (format!("(or-join [?s ?e] {nested} {other})"), &all),
+        // The inner ?x is another one, also with as many variables in the list as in the arm.
+        (
+            format!("[?e :v/l ?x] (or-join [?s ?e] (and [_ :v/s ?x] [_ :v/s ?s] {nested}))"),
+            &all,
+        ),
+    ] {
+        expect(&s, &ids(&clause), want);
+    }
+    // The first arm has no value for ?e, unless that is known.
+    let clause = format!("(or-join [?s ?e] {nested} [?e :v/l 5])");
+    assert!(s.q_once(&ids(&clause), None).is_err());
+    let one = s.q_once("[:find ?e . :where [?e :v/id \"one\"]]", None);
+    let one = one.unwrap().into_scalar().unwrap().unwrap().into_entid();
+    expect_in(
+        &s,
+        &format!("[:find [?i ...] :in ?e :where [?e :v/id ?i] [_ :v/s ?s] (or-join [?s ?e] {nested} (and [?e :v/l 5] [_ :v/s ?s]))]"),
+        QueryInputs::with_value_sequence(vec![(var("?e"), TypedValue::Ref(one.unwrap()))]),
+        &["one"],
+    );
+}
+
 /// The computed tables of a `not-join` body and of the enclosing query had the same names.
 #[test]
 fn not_join_over_an_or_join() {

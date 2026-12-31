@@ -119,6 +119,8 @@ pub const QUERIES: &[&str] = &[
     "[:find ?v :where [_ _ ?v] (or-join [?v] (and [?e :p/boss ?v] [(like ?v \"a%\")]) [?e :p/age ?v])]",
     "[:find ?v :where (or-join [?v] [?e :p/name ?v] (and [?e :p/age ?v] [(like ?v \"a%\")])) [(!= ?v 1)]]",
     "[:find ?n :where [?e :p/name ?n] (not-join [?e] [?e :p/role :r/dev])]",
+    // The ?e inside is another one.
+    "[:find ?n :where [?e :p/name ?n] (not-join [?n ?e] (or-join [?n] (and [?e :p/name ?n] [?e :p/age 25])))]",
     // Aggregates.
     "[:find (count ?e) . :where [?e :p/name _]]",
     "[:find (sum ?a) . :where [_ :p/age ?a]]",
