@@ -984,20 +984,34 @@ mod mentat {
         /// Never fails: one unreadable row would make its table unreadable and
         /// undumpable. Such a row reads as a string holding the stored text.
         fn from(stored: Stored) -> Edn {
-            let (value, text) = match stored {
+            let (read, text) = match stored {
                 Stored::Edn(text) => {
-                    let v = edn::parse::value(&text).ok().map(|v| v.without_spans());
-                    (v, text)
+                    let v = edn::parse::value(&text).ok();
+                    (v.map(|v| (v.without_spans(), false)), text)
                 }
                 Stored::Inner(text) => (crate::types::edn_old::read(&text), text),
             };
-            Edn::new(value.unwrap_or_else(|| {
+            let Some((value, uncertain)) = read else {
                 ::pgrx::warning!(
                     "a stored mentat.edn value can't be read as EDN; it is shown as a string \
                      that holds its text"
                 );
-                edn::Value::Text(text)
-            }))
+                return Edn::new(edn::Value::Text(text));
+            };
+            if uncertain {
+                ::pgrx::ereport!(
+                    PgLogLevel::WARNING,
+                    PgSqlErrorCode::ERRCODE_WARNING,
+                    "a mentat.edn value stored before 1.23.0 can be read in more than one way, \
+                     because the quotes in its strings weren't escaped",
+                    format!(
+                        "It is read as {:.200}. Compare it with its source. To keep it, and end \
+                         this warning, store it again: UPDATE t SET d = d::text::mentat.edn.",
+                        value.to_string()
+                    )
+                );
+            }
+            Edn::new(value)
         }
     }
 

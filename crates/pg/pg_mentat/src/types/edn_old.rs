@@ -54,29 +54,31 @@ struct Reader<'a> {
     budget: usize,
 }
 
-/// The value that `old` stands for, or `None` if it can't be told.
+/// The value that `old` stands for, or `None` if it can't be told, and whether
+/// it could be another one.
 ///
 /// A string with a quote in it can often be read in several ways. The first of
 /// these that makes the whole text valid is taken: every string as short as
 /// possible with the quotes inside it in pairs, as in `say "hi" to "bob"`, or
 /// with one at its end, as in `5"`; then every string as short as possible.
-pub fn read(old: &str) -> Option<Value> {
+/// It could be another value if there is a second reading of the same kind, or
+/// if the shortest strings are a different one.
+pub fn read(old: &str) -> Option<(Value, bool)> {
     let parse = |text: &str| Some(edn::parse::value(text).ok()?.without_spans());
     if !old.contains('\\') && quotes_are_plain(old) {
         if let Some(v) = parse(old) {
-            return Some(v);
+            return Some((v, false));
         }
     }
     [true, false].into_iter().find_map(|paired| {
-        let mut reader = Reader {
-            old,
-            pieces: Vec::new(),
-            stack: None,
-            choices: Vec::new(),
-            paired,
-            budget: 64 * old.len() + (1 << 20),
-        };
-        parse(&reader.run()?)
+        let mut reader = Reader::new(old, paired);
+        let value = parse(&reader.run(0)?)?;
+        let differs = |text: String| parse(&text).is_some_and(|other| other != value);
+        let mut uncertain = paired && Reader::new(old, false).run(0).is_some_and(differs);
+        while let (false, Some(at)) = (uncertain, reader.next_end()) {
+            uncertain = reader.run(at).is_some_and(differs);
+        }
+        Some((value, uncertain))
     })
 }
 
@@ -97,16 +99,29 @@ fn quotes_are_plain(old: &str) -> bool {
     true
 }
 
-impl Reader<'_> {
-    /// The text with the strings escaped.
-    fn run(&mut self) -> Option<String> {
-        let mut at = 0;
+impl<'a> Reader<'a> {
+    fn new(old: &'a str, paired: bool) -> Reader<'a> {
+        Reader {
+            old,
+            pieces: Vec::new(),
+            stack: None,
+            choices: Vec::new(),
+            paired,
+            budget: 64 * old.len() + (1 << 20),
+        }
+    }
+
+    /// Read on from `at` to the end of the text, and return all of it with the
+    /// strings escaped.
+    fn run(&mut self, mut at: usize) -> Option<String> {
         while at < self.old.len() || self.stack.is_some() {
             at = match self.token(at) {
                 Some(next) => next,
                 None => self.next_end()?,
             };
         }
+        // Printing and parsing it again also takes time.
+        self.budget = self.budget.checked_sub(self.old.len())?;
         let mut out = String::with_capacity(self.old.len() + 16);
         for piece in &self.pieces {
             match piece {
@@ -279,18 +294,42 @@ mod tests {
             r#"{"key \"one\"" ["a \"b\" c" "d"] :e "\"f\" g"}"#,
         ] {
             let v = edn::parse::value(text).unwrap().without_spans();
-            assert_eq!(read(&old_text(&v)), Some(v), "{text}");
+            let read = read(&old_text(&v)).map(|(v, _)| v);
+            assert_eq!(read, Some(v), "{text}");
         }
         // An old double without its point can only be told from an integer when
         // it is too large for one.
         assert_eq!(
             read(&old_text(&Value::from_float(1e300))),
-            Some(Value::from_float(1e300))
+            Some((Value::from_float(1e300), false))
         );
         assert_eq!(
             read(&old_text(&Value::from_float(5.0))),
-            Some(Value::Integer(5))
+            Some((Value::Integer(5), false))
         );
+    }
+
+    #[test]
+    fn a_second_reading_is_noticed() {
+        for (text, uncertain) in [
+            (r#"{:a "plain" :b "say \"hi\" now" :c "C:\\dir"}"#, false),
+            (r#"{:json "{\"a\": 1, \"b\": [\"c\", \"d\"]}" :n 1}"#, false),
+            (r#"{:html "<a href=\"x\">y</a>" :n nil}"#, false),
+            (r#"{:height "5\"" :n 1}"#, false),
+            // These are read as other values: one string takes in what follows it.
+            (r#"{:c "it's \"x" :b "said \"it's\""}"#, true),
+            (
+                r#"{:a "19\" x 26\"" :b "6' 2 ok\" 6' 2 the" :c "\"\"the\"\""}"#,
+                true,
+            ),
+            // These are read correctly, but could be other values.
+            (r#"["a\" b" "c"]"#, true),
+            (r#"{:html "<a href=\"x\">y</a>" :height "5\""}"#, true),
+        ] {
+            let v = edn::parse::value(text).unwrap().without_spans();
+            let (_, second) = read(&old_text(&v)).unwrap();
+            assert_eq!(second, uncertain, "{text}");
+        }
     }
 
     #[test]

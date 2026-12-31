@@ -30,6 +30,14 @@ The `edn` type is a first-class PostgreSQL type implemented via pgrx. It support
 
 The type is stored internally as a serialized EDN value. All functions that operate on it are marked `IMMUTABLE` and `PARALLEL SAFE`, making them safe for use in indexes, generated columns, and parallel query plans.
 
+### Values stored before 1.23.0
+
+Up to 1.22.0 the type stored strings without escaping the quotes in them.  1.23.0 reads such values, and changes nothing in the table.  A value can fit more than one reading if it has several strings with quotes, such as `"a" b" "c"`.  Then one is chosen, and each query that reads the value reports a warning, "a mentat.edn value stored before 1.23.0 can be read in more than one way", with the reading in its DETAIL.  Compare it with the source of the data.  To keep the reading and end the warning, store the value again:
+
+```sql
+UPDATE docs SET d = d::text::mentat.edn;
+```
+
 ---
 
 ## Creating EDN Values
