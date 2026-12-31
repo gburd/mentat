@@ -362,6 +362,59 @@ fn test_fetch_attribute_values_for_entid() {
     );
 }
 
+/// The cache answers as the store does after a transaction: a value retracted or replaced earlier
+/// in the same `InProgress`, a replaced unique value (#377), and an attribute whose cardinality
+/// changed.
+#[test]
+fn test_cache_follows_transactions() {
+    let mut store = Store::open("").expect("opened");
+    store
+        .transact(
+            "[{:db/ident :c/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+              {:db/ident :c/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/unique :db.unique/identity :db/index true}]",
+        )
+        .expect("schema");
+    let a = store
+        .transact(r#"[{:db/id "a" :c/n 1 :c/id "A"}]"#)
+        .expect("a")
+        .tempids["a"];
+    store.cache(&kw!(:c/n), CacheDirection::Both).unwrap();
+    store.cache(&kw!(:c/id), CacheDirection::Both).unwrap();
+    fn values(q: &impl Queryable, query: &str) -> usize {
+        q.q_once(query, None)
+            .expect(query)
+            .into_rel()
+            .unwrap()
+            .row_count()
+    }
+    let live = format!("[:find ?v :where [{a} :c/n ?v]]");
+
+    let mut ip = store.begin_transaction().unwrap();
+    ip.transact(format!("[[:db/retract {a} :c/n 1]]")).unwrap();
+    assert_eq!(values(&ip, &live), 0);
+    ip.commit().unwrap();
+    assert_eq!(values(&store, &live), 0);
+
+    // A caller that still holds the cache doesn't stop the commit.
+    let held = store.conn().current_cache();
+    store
+        .transact(&format!(
+            r#"[[:db/add {a} :c/id "B"] [:db/add {a} :c/n 1]]"#
+        ))
+        .unwrap();
+    drop(held);
+    assert_eq!(values(&store, r#"[:find ?e :where [?e :c/id "A"]]"#), 0);
+    assert_eq!(values(&store, r#"[:find ?e :where [?e :c/id "B"]]"#), 1);
+
+    store
+        .transact("[[:db/add :c/n :db/cardinality :db.cardinality/many]]")
+        .unwrap();
+    assert_eq!(values(&store, &live), 1);
+    store.transact(&format!("[[:db/add {a} :c/n 2]]")).unwrap();
+    assert_eq!(values(&store, &live), 2);
+}
+
 /// A forward-cached attribute with several values: a pattern on it answers with all of them.
 #[test]
 fn test_pattern_on_a_cached_cardinality_many_attribute() {

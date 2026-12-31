@@ -1020,14 +1020,9 @@ impl AttributeCaches {
         attribute: Entid,
         entid: Entid,
     ) -> Option<Option<&TypedValue>> {
-        if let Some(Some(tv)) = self
-            .value_pairs(schema, attribute)
+        self.value_pairs(schema, attribute)
             .and_then(|c| c.get(&entid))
-        {
-            Some(Some(tv))
-        } else {
-            None
-        }
+            .map(|v| v.as_ref())
     }
 }
 
@@ -1672,6 +1667,8 @@ pub struct InProgressSQLiteAttributeCache {
     pub overlay: AttributeCaches,
     unregistered_forward: BTreeSet<Entid>,
     unregistered_reverse: BTreeSet<Entid>,
+    /// Attributes read anew (see `schema_changed`): `commit_to` drops the old values.
+    reread: BTreeSet<Entid>,
 }
 
 impl InProgressSQLiteAttributeCache {
@@ -1682,6 +1679,40 @@ impl InProgressSQLiteAttributeCache {
             overlay,
             unregistered_forward: Default::default(),
             unregistered_reverse: Default::default(),
+            reread: Default::default(),
+        }
+    }
+
+    /// Follow a schema change.  Values are held by the attribute's cardinality and uniqueness, so
+    /// a cached attribute that changed is read again, and one that is gone is dropped.
+    pub fn schema_changed(&mut self, old: &Schema, new: &Schema, sqlite: &rusqlite::Connection) {
+        let cached: BTreeSet<Entid> = [&*self.inner, &self.overlay]
+            .into_iter()
+            .flat_map(|c| [&c.forward_cached_attributes, &c.reverse_cached_attributes])
+            .flatten()
+            .copied()
+            .collect();
+        for a in cached {
+            let attribute = new.attribute_for_entid(a);
+            if old.attribute_for_entid(a) == attribute {
+                continue;
+            }
+            let forward = self.is_attribute_cached_forward(a);
+            let reverse = self.is_attribute_cached_reverse(a);
+            self.unregister(a);
+            Arc::make_mut(&mut self.inner).unregister_attribute(a);
+            self.reread.insert(a);
+            let read = match (attribute.is_some(), forward, reverse) {
+                (true, true, true) => self.register(new, sqlite, a),
+                (true, true, false) => self.register_forward(new, sqlite, a),
+                (true, false, true) => self.register_reverse(new, sqlite, a),
+                _ => Ok(()),
+            };
+            // An attribute that isn't cached is read from the store, so this loses only speed.
+            if let Err(e) = read {
+                log::warn!("dropped attribute {a} from the cache: {e}");
+                self.unregister(a);
+            }
         }
     }
 
@@ -1950,33 +1981,25 @@ impl InProgressSQLiteAttributeCache {
             return Ok(());
         }
 
-        // If we have exclusive write access to the destination cache, update it in place.
-        // Because the `Conn` also contains an `Arc`, this will ordinarily never be the case.
-        // In order to hit this code block, we need to eliminate our reference… do so by dropping
-        // our copy of the `Arc`.
+        // Drop our copy of the `Arc`, so that the destination is updated in place unless a caller
+        // still holds the cache (`Conn::current_cache`), who then keeps the old values.
         ::std::mem::drop(self.inner);
-        if let Some(dest) = Arc::get_mut(&mut destination.inner) {
-            // Yeah, we unregister in both directions. The only way
-            // `unregistered_forward` won't be the same as `unregistered_reverse` is if
-            // our `overlay` added one direction back in.
-            for unregistered in self.unregistered_forward.union(&self.unregistered_reverse) {
-                dest.unregister_attribute(*unregistered);
-            }
-
-            // Now replace each attribute's entry with `overlay`.
-            dest.absorb(self.overlay);
-            return Ok(());
+        let dest = Arc::make_mut(&mut destination.inner);
+        // Yeah, we unregister in both directions. The only way
+        // `unregistered_forward` won't be the same as `unregistered_reverse` is if
+        // our `overlay` added one direction back in.
+        for a in self
+            .unregistered_forward
+            .iter()
+            .chain(&self.unregistered_reverse)
+            .chain(&self.reread)
+        {
+            dest.unregister_attribute(*a);
         }
 
-        // If we don't have exclusive access, we'd need to populate `self.overlay` with
-        // whatever we didn't overwrite and then shim it into `destination`. That merge
-        // isn't implemented because a shared destination cache does not currently occur
-        // (the `Conn` holds the only other `Arc`, and we've dropped ours). Return a typed
-        // error rather than panicking if that ever changes.
-        // TODO: implement the merge, then `destination.inner = Arc::new(self.overlay)`.
-        bail!(DbErrorKind::NotYetImplemented(
-            "merging an attribute cache into a shared destination cache".to_string()
-        ))
+        // Now replace each attribute's entry with `overlay`.
+        dest.absorb(self.overlay);
+        Ok(())
     }
 }
 

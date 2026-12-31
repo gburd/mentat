@@ -244,6 +244,8 @@ impl<'a, 'c> InProgress<'a, 'c> {
     fn did_transact(&mut self, partition_map: PartitionMap, schema: Option<Schema>) {
         self.partition_map = partition_map;
         if let Some(schema) = schema {
+            self.cache
+                .schema_changed(&self.schema, &schema, &self.transaction);
             self.schema = schema;
         }
     }
