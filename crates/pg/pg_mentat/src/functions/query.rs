@@ -156,8 +156,7 @@ pub(crate) fn select_cached<'a>(
 }
 
 /// The plan cache key: the SQL text, then a NUL, the parameter type OIDs, a
-/// NUL and the user's OID (SQL text holds no NUL, so the stats' SQL prefix is
-/// the text itself).
+/// NUL and the user's OID.
 fn stmt_cache_key(sql: &str, arg_types: &[PgOid], user: u32) -> String {
     let oids: Vec<String> = arg_types.iter().map(|t| t.value().to_string()).collect();
     format!("{sql}\0{}\0{user}", oids.join(","))
@@ -1185,7 +1184,9 @@ pub fn mentat_stmt_cache_stats() -> JsonB {
         let cache = cache.borrow();
         let entries: Vec<serde_json::Value> = cache
             .iter()
-            .map(|(sql, entry)| {
+            .map(|(key, entry)| {
+                // The SQL text ends at the key's first NUL, which JSONB can't hold.
+                let sql = key.split('\0').next().unwrap_or_default();
                 let prefix: &str = if sql.len() > 120 {
                     // Find a safe UTF-8 boundary at or before byte 120
                     let mut end = 120;
@@ -1194,7 +1195,7 @@ pub fn mentat_stmt_cache_stats() -> JsonB {
                     }
                     &sql[..end]
                 } else {
-                    sql.as_str()
+                    sql
                 };
                 json!({
                     "sql_prefix": prefix,

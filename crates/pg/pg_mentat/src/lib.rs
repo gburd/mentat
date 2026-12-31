@@ -4998,6 +4998,30 @@ mod tests {
         assert_eq!(stats["total_hits"], 0, "No hits after clear");
     }
 
+    /// The SQL of a plan is shown up to its end, however short it is.
+    #[pg_test]
+    fn test_stmt_cache_stats_of_short_sql() {
+        setup_test_db().expect("Failed to setup test db");
+        bootstrap_schema().expect("Failed to bootstrap schema");
+        Spi::run("SELECT mentat_stmt_cache_clear()").expect("clear");
+        Spi::run("SELECT edn_pull('[:db/ident]', 1)").expect("pull");
+        let stats = Spi::get_one::<pgrx::JsonB>("SELECT mentat_stmt_cache_stats()")
+            .expect("stats")
+            .expect("NULL")
+            .0;
+        let sql = |e: &serde_json::Value| e["sql_prefix"].as_str().map(str::to_string);
+        let shown: Vec<String> = stats["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(sql)
+            .collect();
+        assert!(
+            shown.iter().any(|s| s.ends_with("WHERE ident = ANY($1)")),
+            "{shown:?}"
+        );
+    }
+
     #[pg_test]
     fn test_stmt_cache_populates_on_query() {
         setup_test_db().expect("Failed to setup test db");
