@@ -627,7 +627,7 @@ impl ConjoiningClauses {
             } else {
                 receptacle.expand_column_bindings();
                 receptacle.prune_extracted_types();
-                receptacle.process_required_types()?;
+                receptacle.process_required_types();
                 for types in [&receptacle.known_types, &receptacle.ruled_out_types] {
                     for (var, types) in types {
                         let all = all_types
@@ -641,6 +641,7 @@ impl ConjoiningClauses {
                 if receptacle.is_known_empty() {
                     empty_because = receptacle.empty_because;
                 } else {
+                    self.unbound = self.unbound.take().or(receptacle.unbound.take());
                     acc.push(receptacle);
                 }
             }

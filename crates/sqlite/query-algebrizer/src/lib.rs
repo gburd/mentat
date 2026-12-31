@@ -364,7 +364,8 @@ pub fn algebrize_with_inputs_and_temporal(
 
     cc.expand_column_bindings();
     cc.prune_extracted_types();
-    cc.process_required_types()?;
+    cc.process_required_types();
+    cc.check_bound()?;
 
     let (order, extra_vars) = validate_and_simplify_order(&cc, parsed.order)?;
 

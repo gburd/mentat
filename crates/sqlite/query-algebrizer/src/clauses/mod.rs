@@ -194,6 +194,10 @@ pub struct ConjoiningClauses {
     /// Map of variables to the set of type requirements we have for them.
     required_types: BTreeMap<Variable, ValueTypeSet>,
 
+    /// A variable with a type requirement that nothing binds.  This is an error unless the query
+    /// is known to be empty, which a later clause can still show.
+    unbound: Option<Variable>,
+
     /// An optional temporal bound applied to *every* pattern in this CC (and its
     /// sub-CCs): `as-of T` reconstructs current state at tx T; `since T` keeps
     /// the current datoms transacted after T (a history pattern: every datom
@@ -298,6 +302,7 @@ impl Default for ConjoiningClauses {
             computed_tables: vec![],
             wheres: ColumnIntersection::default(),
             required_types: BTreeMap::new(),
+            unbound: None,
             input_variables: BTreeSet::new(),
             column_bindings: BTreeMap::new(),
             value_bindings: BTreeMap::new(),
@@ -1110,9 +1115,9 @@ impl ConjoiningClauses {
     /// means they won't be used by the projector or translator.
     ///
     /// This step also updates `known_types` to match.
-    pub(crate) fn process_required_types(&mut self) -> Result<()> {
+    pub(crate) fn process_required_types(&mut self) {
         if self.empty_because.is_some() {
-            return Ok(());
+            return;
         }
 
         // We can't call `mark_known_empty` inside the loop since it would be a
@@ -1161,22 +1166,29 @@ impl ConjoiningClauses {
             // Update known types.
             self.narrow_types_for_var(var.clone(), types);
 
-            let value = self
-                .extracted_types
-                .get(&var)
-                .and_then(|tag| tag.tagged_value())
-                .ok_or_else(|| AlgebrizerError::UnboundVariable(var.name()))?;
-            self.wheres.add_intersection(ColumnConstraint::HasTypes {
-                value,
-                value_types: types,
-            });
+            let tag = self.extracted_types.get(&var);
+            match tag.and_then(|tag| tag.tagged_value()) {
+                Some(value) => self.wheres.add_intersection(ColumnConstraint::HasTypes {
+                    value,
+                    value_types: types,
+                }),
+                None => self.unbound = Some(var),
+            }
         }
 
         if let Some(reason) = empty_because {
             self.mark_known_empty(reason);
         }
+    }
 
-        Ok(())
+    /// The error that `process_required_types` left for when all clauses are known.
+    pub(crate) fn check_bound(&self) -> Result<()> {
+        match &self.unbound {
+            Some(var) if !self.is_known_empty() => {
+                bail!(AlgebrizerError::UnboundVariable(var.name()))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// When a CC has accumulated all patterns, generate value_type_tag entries in `wheres`

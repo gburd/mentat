@@ -59,10 +59,11 @@ impl ConjoiningClauses {
             return Ok(());
         }
 
-        template.process_required_types()?;
+        template.process_required_types();
         if template.is_known_empty() {
             return Ok(());
         }
+        self.unbound = self.unbound.take().or(template.unbound.take());
 
         let subquery = ComputedTable::Subquery(Box::new(template));
 

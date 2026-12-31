@@ -408,6 +408,33 @@ fn comparison_with_a_type_that_another_clause_rules_out() {
     }
 }
 
+/// An arm that asks for the type of a variable that it doesn't bind is an error, but not if the
+/// query has no rows whatever the arm finds.
+#[test]
+fn or_join_arm_with_only_a_type() {
+    let s = setup();
+    let long = "(or-join [?v] [(type ?v :db.type/long)] [_ :v/l ?v])";
+    let none = "(or-join [?v] [(type ?v :db.type/long)] [(type ?v :db.type/string)])";
+    let query = |clauses: String| format!("[:find [?v ...] :where [_ ?a ?v] {clauses}]");
+    for or_join in [long, none] {
+        for empty in ["[(type ?a :db.type/string)]", "[_ :v/l \"a string\"]"] {
+            expect(&s, &query(format!("{or_join} {empty}")), &[]);
+            expect(
+                &s,
+                &query(format!("[_ :v/l ?v] (not {or_join} {empty})")),
+                &["1", "5"],
+            );
+        }
+        for clauses in [or_join.to_string(), format!("(not {or_join})")] {
+            let e = s.q_once(&query(clauses), None).expect_err(or_join);
+            assert!(e.to_string().contains("unbound variable ?v"), "{e}");
+        }
+    }
+    // Where the type is known, there is nothing left to ask.
+    let known = format!("(or-join [?v] [_ :v/s ?v] (and [_ :v/l ?v] {none}))");
+    expect(&s, &query(known), &["1", "1", "5"]);
+}
+
 /// An `or-join` arm that finds values of any type reads the type from its own table, also if the
 /// query around it knows a column with the type.
 #[test]
