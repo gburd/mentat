@@ -25,6 +25,7 @@ use db_traits::errors::{DbErrorKind, Result};
 use mentat_core::Schema;
 use mentat_db::db::TypedSQLValue;
 use mentat_db::entids;
+use mentat_db::types::AVPair;
 use mentat_db::{
     AttributeAlteration, MentatStoring, MetadataReport, PartitionMap, ReducedEntity,
     SchemaBuilding, SearchType,
@@ -48,6 +49,27 @@ fn values_tuple(n: usize) -> String {
 
 fn values(per: usize, count: usize) -> String {
     vec![values_tuple(per); count].join(", ")
+}
+
+/// The statement `resolve_avs` runs for these pairs, bound as (search_id, a, v, value_type_tag).
+///
+/// A column of a VALUES list has one type.  For values of several types that has to be the store's
+/// UNION, but casting each value takes about as long as the search itself.
+fn resolve_avs_sql(avs: &[&AVPair]) -> String {
+    let kind = |(_, v): &AVPair| std::mem::discriminant(&v.to_sql().0);
+    let value_type = schema::VALUE_TYPE;
+    let (rows, cast) = if avs.windows(2).all(|w| kind(w[0]) == kind(w[1])) {
+        (values(4, avs.len()), format!("::{value_type}"))
+    } else {
+        let row = format!("(?, ?, ?::{value_type}, ?)");
+        (vec![row; avs.len()].join(", "), String::new())
+    };
+    format!(
+        "WITH t(search_id, a, v, value_type_tag) AS (VALUES {rows}) \
+         SELECT t.search_id, d.e FROM t, all_datoms AS d \
+         WHERE d.index_avet AND d.a = t.a AND d.value_type_tag = t.value_type_tag \
+           AND d.v = t.v{cast}"
+    )
 }
 
 fn quad(
@@ -181,10 +203,7 @@ impl DuckStoring<'_> {
 }
 
 impl MentatStoring for DuckStoring<'_> {
-    fn resolve_avs<'a>(
-        &self,
-        avs: &'a [&'a mentat_db::types::AVPair],
-    ) -> Result<mentat_db::types::AVMap<'a>> {
+    fn resolve_avs<'a>(&self, avs: &'a [&'a AVPair]) -> Result<mentat_db::types::AVMap<'a>> {
         let per = 4;
         let initial_search_id = 2000i64;
         let mut m: mentat_db::types::AVMap<'a> = HashMap::new();
@@ -200,17 +219,11 @@ impl MentatStoring for DuckStoring<'_> {
                     SqlValue::Integer(tag.into()),
                 ]);
             }
-            // A column of a VALUES list has one type, so make every value the store's UNION.
-            let sql = format!(
-                "WITH t(search_id, a, v, value_type_tag) AS (VALUES {}) \
-                 SELECT t.search_id, d.e FROM t, all_datoms AS d \
-                 WHERE d.index_avet AND d.a = t.a AND d.value_type_tag = t.value_type_tag \
-                   AND d.v = t.v",
-                vec![format!("(?, ?, ?::{}, ?)", schema::VALUE_TYPE); chunk.len()].join(", ")
-            );
             let rows = self
                 .conn
-                .query_rows(&sql, &params, |r| Ok((r.get_i64(0)?, r.get_i64(1)?)))?;
+                .query_rows(&resolve_avs_sql(chunk), &params, |r| {
+                    Ok((r.get_i64(0)?, r.get_i64(1)?))
+                })?;
             for (search_id, e) in rows {
                 m.insert(avs[(search_id - initial_search_id) as usize], e);
             }
@@ -439,4 +452,21 @@ impl MentatStoring for DuckStoring<'_> {
 
 fn bail_db(kind: DbErrorKind) -> Result<()> {
     Err(kind.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_of_one_type_are_cast_once() {
+        let casts = |values: &[TypedValue]| {
+            let avs: Vec<AVPair> = values.iter().map(|v| (70, v.clone())).collect();
+            let sql = resolve_avs_sql(&avs.iter().collect::<Vec<_>>());
+            sql.matches(schema::VALUE_TYPE).count()
+        };
+        let text = TypedValue::typed_string;
+        assert_eq!(casts(&[text("a"), text("b"), text("c")]), 1);
+        assert_eq!(casts(&[text("a"), TypedValue::Long(1), text("c")]), 3);
+    }
 }
