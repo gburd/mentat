@@ -55,6 +55,17 @@ fn another_applications_database_is_refused_untouched() {
             "another application's database",
         );
     }
+    // Tables with the names of mentat's.  The upgrade of an old store began before it failed.
+    for v in [0, 1, 2, 3] {
+        let sql = format!(
+            "CREATE TABLE datoms (x); CREATE TABLE timelined_transactions (x);
+             PRAGMA user_version = {v};"
+        );
+        refused(
+            &sqlite_file(dir.path(), &format!("names{v}.db"), &sql),
+            "another application's database",
+        );
+    }
     // Without any table.
     for (name, sql, why) in [
         (

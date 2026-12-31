@@ -170,7 +170,18 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
     }
     let has = |name: &str| tables.contains(name);
     let path = conn.path().unwrap_or_default();
-    let has_store = has("datoms") && has("timelined_transactions");
+    let has_names = has("datoms") && has("timelined_transactions");
+    let has_store = has_names
+        && conn.query_row(
+            "SELECT count(*) = 12 FROM
+                 (SELECT 1 FROM pragma_table_info('datoms')
+                   WHERE name IN ('e', 'a', 'v', 'tx', 'value_type_tag')
+                  UNION ALL
+                  SELECT 1 FROM pragma_table_info('timelined_transactions')
+                   WHERE name IN ('e', 'a', 'v', 'tx', 'added', 'value_type_tag', 'timeline'))",
+            [],
+            |row| row.get(0),
+        )?;
     Ok(if version == 0 && has_store {
         // SQLite's `.dump` leaves user_version out.
         Some(format!(
@@ -191,7 +202,7 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
                  doesn't add a store to one: give the store a file of its own"
             )
         })
-    } else if !has("datoms") {
+    } else if !has("datoms") || (has_names && !has_store) {
         Some(format!(
             "{path} is another application's database (user_version {version}, no mentat tables)"
         ))
