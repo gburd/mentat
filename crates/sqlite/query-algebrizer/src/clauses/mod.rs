@@ -1069,7 +1069,8 @@ impl ConjoiningClauses {
                         QueryValue::Column(right),
                     ));
                 }
-                if types.contains(ValueType::Long) && types.contains(ValueType::Double) {
+                // The other column may hold both, whatever this variable can be.
+                if types.contains(ValueType::Long) || types.contains(ValueType::Double) {
                     self.wheres
                         .add_intersection(ColumnConstraint::SameStorageClass(
                             first.clone(),

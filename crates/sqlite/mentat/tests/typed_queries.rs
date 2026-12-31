@@ -101,6 +101,13 @@ fn values_of_different_types_are_different() {
     for a in [":v/d", ":v/b", ":v/r", ":v/i"] {
         expect(&s, &attrs(a), &[a]);
     }
+    // The variable can be a long but not a double; the values it is compared with can be both.
+    expect(
+        &s,
+        "[:find [?i ...] :where [?e :v/id \"one\"] (or [?e :v/l ?v] [?e :v/s ?v]) [?e ?a ?v]
+          [?a :db/ident ?i]]",
+        &[":v/l", ":v/l2", ":v/s"],
+    );
     // Neither side's attribute is known.
     expect(
         &s,
