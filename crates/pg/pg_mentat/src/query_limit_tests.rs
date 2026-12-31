@@ -215,6 +215,7 @@ mod tests {
             "temp_file_limit = '7MB'",
             "work_mem = '3MB'",
             "enable_seqscan = on",
+            "jit = on",
             "mentat.enable_optimizer_hints = on",
         ] {
             Spi::run(&format!("SET LOCAL {guc}")).expect(guc);
@@ -223,7 +224,7 @@ mod tests {
             text(
                 "SELECT string_agg(name || '=' || setting, ' ' ORDER BY name) FROM pg_settings \
                  WHERE name IN ('statement_timeout', 'temp_file_limit', 'work_mem', \
-                 'enable_seqscan')",
+                 'enable_seqscan', 'jit')",
             )
         };
         let before = settings();
@@ -240,6 +241,25 @@ mod tests {
         }
         attempt("SELECT edn_q('[:find ?x :where [?e :ql/n _]]', '{}')");
         assert_eq!(settings(), before);
+    }
+
+    /// Compiling a plan can't be interrupted, so a query does not do it, at any
+    /// cost, and mentat_explain shows the plan that runs.
+    #[pg_test]
+    fn queries_run_without_jit() {
+        setup();
+        Spi::run("SET LOCAL jit = on; SET LOCAL jit_above_cost = 0").expect("guc");
+        let jit = "DO 'BEGIN ASSERT pg_catalog.current_setting(''jit'') = ''off''; END'";
+        assert_eq!(attempt(&format!("SELECT tests.ql_as_query($${jit}$$)")), "");
+        let plan = text(
+            "SELECT mentat_explain('[:find (count ?e) . :where [?e :ql/n _]]', '{}')\
+             ->>'explain_plan'",
+        );
+        assert!(
+            plan.contains("Aggregate") && !plan.contains("JIT:"),
+            "{plan}"
+        );
+        assert_eq!(text("SHOW jit"), "on");
     }
 
     /// mentat.temp_file_limit = '-1' is no limit, as the error's hint says.

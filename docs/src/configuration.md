@@ -48,6 +48,8 @@ It works beside PostgreSQL's `statement_timeout` and never changes it: whichever
 
 The limit needs one of the 10 timers that PostgreSQL has for all extensions of a session.  If the others have taken all of them, PostgreSQL ends the session at its first query with `FATAL: cannot add more timeout reasons`.  With `mentat.query_timeout_ms = 0` no timer is used.
 
+Queries and pulls run without PostgreSQL's JIT compilation (`jit = off` until the query ends, whatever the session has).  A timeout or a cancel can't stop JIT while it compiles, which takes minutes for a very large query, and it does not make these queries faster.  A view or materialized view of a Datalog query runs it through `mentat_query_view`, also in a refresh, so the same settings and the same time limit apply to the Datalog query in it.  The SQL statement around it, for example your join of two such views, runs with the session's own settings.
+
 Before 1.23.0 this setting did not stop a running query.  Instead, it replaced the caller's `statement_timeout` for the rest of the transaction.
 
 ```sql

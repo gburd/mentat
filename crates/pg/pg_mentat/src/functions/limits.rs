@@ -14,12 +14,14 @@ use std::ffi::{c_int, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Run `f`, all of a query or pull from its text to its result, within
-/// mentat.query_timeout_ms, and describe the errors of the limits.
+/// mentat.query_timeout_ms and without JIT, and describe the errors of the
+/// limits.
 pub(crate) fn run<R>(f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
     let mut f = Some(f);
     // Caught errors are only described better and raised again.
     PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
         let timer = Timer::start();
+        let _settings = Settings::without_jit();
         let result = (f.take().expect("runs once"))();
         timer.stop();
         result
@@ -193,6 +195,17 @@ pub(crate) struct Settings {
 }
 
 impl Settings {
+    /// Turn JIT off.  Compiling a large statement can take minutes, in which
+    /// PostgreSQL checks for no cancel or timeout, and it saves next to nothing
+    /// on the index scans and joins that queries consist of.
+    fn without_jit() -> Settings {
+        // SAFETY: opens a level that drop() or the transaction's abort closes.
+        let nest_level = unsafe { pg_sys::NewGUCNestLevel() };
+        let settings = Settings { nest_level };
+        set("jit", "off");
+        settings
+    }
+
     /// `complex`: the query has joins, aggregates or rules that a larger
     /// work_mem helps.  `geqo_threshold`: see [`Joins::threshold`].
     ///
