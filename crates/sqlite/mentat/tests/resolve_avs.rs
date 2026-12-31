@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mentat::{Binding, HasSchema, Keyword, Queryable, Store, TypedValue};
-use mentat_db::db::MentatStoring;
+use mentat_db::db::{extend_fulltext_hashes, MentatStoring};
 use mentat_db::types::AVPair;
 
 fn scalar(store: &Store, q: &str) -> Option<Binding> {
@@ -226,6 +226,11 @@ fn test_duplicate_pairs_in_one_batch() {
     assert!(!m.contains_key(&none));
 }
 
+/// A title that differs from the others in the middle only, as a URL may.
+fn title_text(i: usize) -> String {
+    format!("https://example.org/one/long/path/{i:06}/with/the/same/ending/index.html")
+}
+
 /// Fill the store to `n` `:cell/key` datoms and `n / 10` fulltext datoms,
 /// shaped as the transactor writes them, fast (raw SQL).
 fn grow(s: &Store, key: i64, title: i64, from: usize, n: usize) {
@@ -235,7 +240,9 @@ fn grow(s: &Store, key: i64, title: i64, from: usize, n: usize) {
              INSERT INTO datoms (e, a, v, tx, value_type_tag, index_avet, unique_value)
              SELECT 1000000 + x, {key}, 'cell ' || x, 268435457, 10, 1, 1 FROM i;
              WITH RECURSIVE i(x) AS (SELECT {f} UNION ALL SELECT x + 1 FROM i WHERE x + 1 < {t})
-             INSERT INTO fulltext_values (text) SELECT 'title ' || x FROM i;
+             INSERT INTO fulltext_values (text)
+             SELECT 'https://example.org/one/long/path/' || printf('%06d', x)
+                    || '/with/the/same/ending/index.html' FROM i;
              INSERT INTO datoms (e, a, v, tx, value_type_tag, index_avet, index_fulltext, unique_value)
              SELECT 3000000 + rowid, {title}, rowid, 268435457, 10, 1, 1, 1 FROM fulltext_values
               WHERE rowid NOT IN (SELECT v FROM datoms WHERE a = {title});",
@@ -287,15 +294,25 @@ fn cell_and_title(s: &mut Store) -> (i64, i64) {
 }
 
 /// VM steps for the pairs `pairs(key, title)` builds, at ~11k datoms (1k
-/// fulltext values) and at ~110k (10k).
-fn ops_small_big(pairs: impl Fn(i64, i64) -> Vec<AVPair>) -> (u64, u64) {
+/// fulltext values) and at ~110k (10k), with the texts `hashed` or not.
+fn ops_small_big(hashed: bool, pairs: impl Fn(i64, i64) -> Vec<AVPair>) -> (u64, u64) {
+    let hash = |s: &Store| {
+        let covered = "SELECT (SELECT count(*) FROM fulltext_hashes)
+                            = (SELECT count(*) FROM fulltext_values_content)";
+        let c = s.sqlite_ref();
+        while hashed && !c.query_row(covered, [], |r| r.get::<_, bool>(0)).unwrap() {
+            extend_fulltext_hashes(c).unwrap();
+        }
+    };
     let mut s = Store::open("").unwrap();
     let (key, title) = cell_and_title(&mut s);
     let pairs = pairs(key, title);
 
     grow(&s, key, title, 0, 10_000);
+    hash(&s);
     let (small, ts) = resolve_ops(&mut s, &pairs);
     grow(&s, key, title, 10_000, 100_000);
+    hash(&s);
     let n: i64 = s
         .sqlite_ref()
         .query_row("SELECT count(*) FROM datoms", [], |r| r.get(0))
@@ -316,7 +333,7 @@ fn ops_small_big(pairs: impl Fn(i64, i64) -> Vec<AVPair>) -> (u64, u64) {
 #[test]
 fn test_resolve_avs_does_not_scale_with_store() {
     // Keys present at both sizes, spread over the first 10k.
-    let (small, big) = ops_small_big(|key, _| {
+    let (small, big) = ops_small_big(true, |key, _| {
         (0..500)
             .map(|i| (key, TypedValue::typed_string(format!("cell {}", i * 20))))
             .collect()
@@ -324,18 +341,27 @@ fn test_resolve_avs_does_not_scale_with_store() {
     assert!(2 * big < 3 * small, "{small} -> {big} VM steps");
 }
 
-/// 500 existing titles of a :db/unique :db/fulltext attribute. FTS4 can't
-/// seek on text, so a statement with fulltext pairs scans fulltext_values
-/// once: 1k -> 10k fulltext values costs ~4x. Master scanned the attribute's
-/// datoms per statement (9.6x); scanning fulltext_values once per pair was
-/// 10x, and 45M steps at ~110k datoms.
-#[test]
-fn test_resolve_avs_fulltext_scans_fulltext_values_once() {
-    let (small, big) = ops_small_big(|_, title| {
-        (0..500)
-            .map(|i| (title, TypedValue::typed_string(format!("title {}", i * 2))))
+fn titles(n: usize) -> impl Fn(i64, i64) -> Vec<AVPair> {
+    move |_, title| {
+        (0..n)
+            .map(|i| (title, TypedValue::typed_string(title_text(i * 2))))
             .collect()
-    });
+    }
+}
+
+/// The same for the titles of a :db/unique :db/fulltext attribute, also when all of them have the
+/// same length, beginning and end.
+#[test]
+fn test_resolve_avs_fulltext_does_not_scale_with_store() {
+    let (small, big) = ops_small_big(true, titles(50));
+    assert!(2 * big < 3 * small, "{small} -> {big} VM steps");
+}
+
+/// Texts that an older version stored are read once per statement, not once per pair: 500
+/// lookups in 10 times as many texts take ~4 times the steps.
+#[test]
+fn test_resolve_avs_scans_unhashed_texts_once() {
+    let (small, big) = ops_small_big(false, titles(500));
     assert!(big < 5 * small, "{small} -> {big} VM steps");
 }
 
@@ -348,7 +374,7 @@ fn test_resolve_avs_large_batch() {
     // 1200 keys (every other one missing) and 200 titles (half missing).
     let pairs: Vec<AVPair> = (0..1200)
         .map(|i| (key, TypedValue::typed_string(format!("cell {}", i * 2))))
-        .chain((0..200).map(|i| (title, TypedValue::typed_string(format!("title {}", i * 2)))))
+        .chain((0..200).map(|i| (title, TypedValue::typed_string(title_text(i * 2)))))
         .collect();
     let refs: Vec<&AVPair> = pairs.iter().collect();
     let m = s.sqlite_ref().resolve_avs(&refs).unwrap();

@@ -435,11 +435,11 @@ fn test_reverse_pull_uses_the_vaet_index() {
     );
 }
 
-/// A fulltext string is found by its text through an index that a store made before 1.23.0 gets
-/// with its first transaction. Texts that agree in length and prefix, or are odd in another way,
-/// are kept apart, and a text used twice is stored once.
+/// A fulltext string is found by the hash of its text, or, where an older version stored it, by
+/// reading the texts.  Texts that are alike, or odd in another way, are kept apart, and a text used
+/// twice is stored once.
 #[test]
-fn test_fulltext_texts_are_found_by_index() {
+fn test_fulltext_texts_are_stored_once() {
     let (_dir, path) = temp_store("fulltext");
     let mut s = Store::open(&path).expect("open");
     s.transact(
@@ -466,23 +466,25 @@ fn test_fulltext_texts_are_found_by_index() {
         }
     };
     write(&mut s, 0);
-    // As a store from 1.22.0 is.
-    s.sqlite_ref()
-        .execute_batch("DROP INDEX idx_fulltext_values_text")
-        .expect("drop");
+    // As a store from 1.22.0 is, and then as one that 1.22.0 writes again.
+    let raw = |s: &Store, sql: &str| s.sqlite_ref().execute_batch(sql).expect("raw SQL");
+    raw(&s, "DROP TABLE fulltext_hashes");
     drop(s);
     let mut s = Store::open(&path).expect("reopen");
     write(&mut s, 100);
+    raw(
+        &s,
+        "INSERT INTO fulltext_values (text) VALUES ('from 1.22.0')",
+    );
+    s.transact("[{:t/id 200 :t/s \"new\"} {:t/id 201 :t/s \"from 1.22.0\"}]")
+        .expect("a text no hash covers");
+    s.transact("[{:t/id 202 :t/s \"new\"} {:t/id 203 :t/s \"from 1.22.0\"}]")
+        .expect("the same texts");
 
     let one = |sql: &str| -> i64 { s.sqlite_ref().query_row(sql, [], |r| r.get(0)).unwrap() };
-    assert_eq!(
-        one("SELECT count(*) FROM fulltext_values"),
-        texts.len() as i64
-    );
-    assert_eq!(
-        one("SELECT count(*) FROM sqlite_master WHERE name = 'idx_fulltext_values_text'"),
-        1
-    );
+    let n = texts.len() as i64 + 2;
+    assert_eq!(one("SELECT count(*) FROM fulltext_values"), n);
+    assert_eq!(one("SELECT count(*) FROM fulltext_hashes"), n);
     for (i, t) in texts.iter().enumerate() {
         let found = s
             .q_once(
@@ -496,4 +498,55 @@ fn test_fulltext_texts_are_found_by_index() {
         ids.sort();
         assert_eq!(ids, [i as i64, i as i64 + 100], "{t:?}");
     }
+}
+
+/// A store from 1.22.0 with 3,000 fulltext values, for which `fulltext_hashes` is still to be made.
+fn store_without_hashes(name: &str) -> (tempfile::TempDir, Store) {
+    let (dir, path) = temp_store(name);
+    let mut s = Store::open(&path).expect("open");
+    s.transact(
+        "[{:db/ident :t/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+    )
+    .expect("schema");
+    s.sqlite_ref()
+        .execute_batch(
+            "WITH RECURSIVE i(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM i WHERE x < 3000)
+             INSERT INTO fulltext_values (text) SELECT 'text ' || x FROM i;
+             DROP TABLE fulltext_hashes; VACUUM;",
+        )
+        .expect("a store from 1.22.0");
+    (dir, s)
+}
+
+/// A store on a full disk can be written for as long as the transaction itself has room, and
+/// doesn't try to hash its texts again for each transaction.
+#[test]
+fn test_hashing_texts_does_not_cost_a_transaction_on_a_full_disk() {
+    let (_dir, mut s) = store_without_hashes("full");
+    let one =
+        |s: &Store, sql: &str| -> i64 { s.sqlite_ref().query_row(sql, [], |r| r.get(0)).unwrap() };
+    let pages = one(&s, "PRAGMA page_count");
+    one(&s, &format!("PRAGMA max_page_count = {}", pages + 6));
+    let hashes = "SELECT count(*) FROM sqlite_master WHERE name = 'fulltext_hashes'";
+    s.transact("[{:t/n 1}]").expect("there is room for this");
+    assert_eq!(one(&s, hashes), 0, "the test has too much room");
+    one(&s, &format!("PRAGMA max_page_count = {}", pages + 1000));
+    s.transact("[{:t/n 2}]").expect("there is room for more");
+    assert_eq!(one(&s, hashes), 0);
+    assert_eq!(count(&s, "[:find (count ?e) . :where [?e :t/n _]]"), 2);
+}
+
+/// Hashing texts doesn't wait for another connection's write, on top of the wait of the
+/// transaction it comes before.
+#[test]
+fn test_hashing_texts_does_not_wait_for_a_writer() {
+    let (_dir, s) = store_without_hashes("busy");
+    let other = mentat::new_connection(s.sqlite_ref().path().unwrap()).expect("connection");
+    other.execute_batch("BEGIN IMMEDIATE").expect("write lock");
+    s.sqlite_ref()
+        .busy_timeout(Duration::from_secs(20))
+        .unwrap();
+    let start = std::time::Instant::now();
+    mentat_db::db::extend_fulltext_hashes(s.sqlite_ref()).expect("left for the next time");
+    assert!(start.elapsed() < Duration::from_secs(10));
 }

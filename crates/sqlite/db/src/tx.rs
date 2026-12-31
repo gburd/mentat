@@ -221,6 +221,7 @@ where
     pub(crate) fn resolve_temp_id_avs(
         &self,
         temp_id_avs: &[(TempIdHandle, AVPair)],
+        holders: &mut HashMap<AVPair, Entid>,
     ) -> Result<TempIdMap> {
         if temp_id_avs.is_empty() {
             return Ok(TempIdMap::default());
@@ -236,6 +237,7 @@ where
         let av_map: AVMap = self.store.resolve_avs(&av_pairs[..])?;
 
         debug!("looked up avs {:?}", av_map);
+        holders.extend(av_map.iter().map(|(&av, &e)| (av.clone(), e)));
 
         // Map id->entid.
         let mut tempids: TempIdMap = TempIdMap::default();
@@ -458,7 +460,13 @@ where
     /// resulting database. Upsert has already moved a tempid that names a held
     /// :db.unique/identity value onto its holder, so what is left is an explicit entid, the
     /// transaction entity (#414), or a :db.unique/value assertion: none of them upserts.
-    fn check_unique_values(&self, trie: &AEVTrie) -> Result<()> {
+    ///
+    /// `holders` has the values that upserting has found in the store.
+    fn check_unique_values(
+        &self,
+        trie: &AEVTrie,
+        mut holders: HashMap<AVPair, Entid>,
+    ) -> Result<()> {
         let mut held: Vec<(AVPair, &Attribute, Entid)> = vec![];
         for ((a, attribute), evs) in trie {
             if attribute.unique.is_none() {
@@ -474,19 +482,17 @@ where
                 }
             }
         }
-        if held.is_empty() {
-            return Ok(());
-        }
         // One value type per resolve_avs call: DuckDB's VALUES list can't mix
         // types in one column.
-        let mut holders = HashMap::new();
         let mut by_type: BTreeMap<ValueType, Vec<&AVPair>> = BTreeMap::new();
         for (av, _, _) in &held {
-            by_type.entry(av.1.value_type()).or_default().push(av);
+            if !holders.contains_key(av) {
+                by_type.entry(av.1.value_type()).or_default().push(av);
+            }
         }
         for avs in by_type.values() {
             for (&av, &e) in self.store.resolve_avs(&avs[..])?.iter() {
-                holders.insert(av, e);
+                holders.insert(av.clone(), e);
             }
         }
         for (av @ (a, v), attribute, e) in &held {
@@ -1213,6 +1219,7 @@ where
 
         // And evolve them forward, with every tempid that has upserted so far.
         let mut upserted = TempIdMap::default();
+        let mut holders: HashMap<AVPair, Entid> = HashMap::new();
         while generation.can_evolve() {
             debug!("generation {:?}", generation);
 
@@ -1220,7 +1227,7 @@ where
             debug!("trying to resolve avs {:?}", tempid_avs);
 
             // Evolve further.
-            let temp_id_map: TempIdMap = self.resolve_temp_id_avs(&tempid_avs[..])?;
+            let temp_id_map: TempIdMap = self.resolve_temp_id_avs(&tempid_avs[..], &mut holders)?;
 
             debug!("resolved avs for tempids {:?}", temp_id_map);
 
@@ -1356,7 +1363,7 @@ where
                 ));
             }
 
-            self.check_unique_values(&aev_trie)?;
+            self.check_unique_values(&aev_trie, holders)?;
 
             // Pipeline stage 4: final terms (after rewriting) -> DB insertions.
             // Collect into non_fts_*.
