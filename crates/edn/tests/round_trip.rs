@@ -118,6 +118,74 @@ fn random_values_round_trip() {
     }
 }
 
+/// A symbol or keyword can be built from any string. It prints as text that
+/// reads as that name, or doesn't read.
+#[test]
+fn names_never_print_as_more_than_a_name() {
+    const PIECES: &[&str] = &[
+        "a",
+        "b/c",
+        " ",
+        ",",
+        "\n",
+        ";",
+        "\"",
+        "{",
+        "}",
+        "[",
+        "]",
+        "(",
+        ")",
+        "#",
+        "#_",
+        "#inst",
+        "#f",
+        "NaN",
+        ":",
+        "/",
+        ".",
+        "-",
+        "+",
+        "5",
+        "1.5",
+        "nil",
+        "true",
+        "é",
+        "\\",
+        "1} {:u/admin true",
+    ];
+    let mut rng = Rng(0x0123_4567_89AB_CDEF);
+    let mut readable = 0;
+    let keyword = std::mem::discriminant(&Value::Keyword(Keyword::plain("k")));
+    for _ in 0..5_000 {
+        let name: String = (0..=rng.below(4)).map(|_| *rng.pick(PIECES)).collect();
+        for v in [
+            Value::Keyword(Keyword::plain(name.clone())),
+            Value::Keyword(Keyword::namespaced("n", name.clone())),
+            Value::PlainSymbol(PlainSymbol::plain(name.clone())),
+            Value::NamespacedSymbol(NamespacedSymbol::namespaced("n", name.clone())),
+        ] {
+            let nested = Value::Vector(vec![v.clone(), Value::Text("2020-01-01T00:00:00Z".into())]);
+            for v in [v, nested] {
+                for printed in [v.to_string(), v.to_pretty(20).unwrap()] {
+                    if let Ok(back) = edn::parse::value(&printed) {
+                        // Same kind, same text: `plain("a/b")` reads as `a/b` with a namespace.
+                        let back = back.without_spans();
+                        assert_eq!(back.to_string(), v.to_string(), "{v:?}");
+                        assert_eq!(
+                            std::mem::discriminant(&back) == keyword,
+                            std::mem::discriminant(&v) == keyword,
+                            "{v:?}"
+                        );
+                        readable += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(readable > 1_000, "{readable}");
+}
+
 #[test]
 fn printed_forms() {
     for (value, printed) in [
@@ -130,6 +198,8 @@ fn printed_forms() {
             Value::Instant(DateTime::<Utc>::from_micros(-1)),
             r##"#inst "1969-12-31T23:59:59.999999Z""##,
         ),
+        (Value::Keyword(Keyword::plain("nil")), ":nil"),
+        (Value::PlainSymbol(PlainSymbol::plain("...")), "..."),
     ] {
         assert_eq!(value.to_string(), printed);
         assert_round_trips(&value);

@@ -55,8 +55,7 @@ pub struct NamespacedSymbol(NamespaceableName);
 /// assert_eq!(Some("foo"), foo_bar.namespace());
 /// ```
 ///
-/// If you're not sure whether your input is well-formed, you should use a
-/// parser or a reader function first to validate. TODO: implement `read`.
+/// If you're not sure whether your input is well-formed, use [`Keyword::read`].
 ///
 /// Callers are expected to follow these rules:
 /// http://www.clojure.org/reference/reader#_symbols
@@ -141,6 +140,21 @@ impl Keyword {
         T: Into<String>,
     {
         Keyword(NamespaceableName::plain(name))
+    }
+
+    /// The keyword that `text`, with its colon, reads as; `None` if it isn't
+    /// exactly one keyword.
+    ///
+    /// ```rust
+    /// # use edn::symbols::Keyword;
+    /// assert_eq!(Some(Keyword::namespaced("foo", "bar")), Keyword::read(":foo/bar"));
+    /// assert_eq!(None, Keyword::read(":foo/bar 1"));
+    /// ```
+    pub fn read(text: &str) -> Option<Self> {
+        match crate::parse::keyword(text) {
+            Ok(crate::SpannedValue::Keyword(k)) => Some(k),
+            _ => None,
+        }
     }
 }
 
@@ -272,7 +286,8 @@ impl Keyword {
 }
 
 //
-// Note that we don't currently do any escaping.
+// Note that these print the name as it is, whatever is in it: a keyword is
+// stored as this text. `Value` checks a name before it prints it as EDN.
 //
 
 impl Display for PlainSymbol {

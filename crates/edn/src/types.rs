@@ -555,9 +555,9 @@ macro_rules! def_common_value_display {
             }
             $t::Text(ref v) => $f.write_str(&crate::pretty_print::escape_text(v)),
             $t::Uuid(ref u) => write!($f, "#uuid \"{}\"", u.hyphenated().to_string()),
-            $t::PlainSymbol(ref v) => v.fmt($f),
-            $t::NamespacedSymbol(ref v) => v.fmt($f),
-            $t::Keyword(ref v) => v.fmt($f),
+            $t::PlainSymbol(ref v) => write_name($f, "symbol", v, crate::parse::is_symbol),
+            $t::NamespacedSymbol(ref v) => write_name($f, "symbol", v, crate::parse::is_symbol),
+            $t::Keyword(ref v) => write_name($f, "keyword", v, crate::parse::is_keyword),
             $t::Vector(ref v) => {
                 write!($f, "[")?;
                 for x in v {
@@ -590,6 +590,24 @@ macro_rules! def_common_value_display {
             $t::Bytes(ref v) => write!($f, "#bytes {}", encode(v)),
         }
     };
+}
+
+/// Write the text of a symbol or keyword. A program can build one from any
+/// string, and names have no escapes, so text that wouldn't read as one name is
+/// written in a form that doesn't read at all: `:a 1} {:b 2` must not turn into
+/// more data.
+fn write_name(
+    f: &mut Formatter,
+    kind: &str,
+    name: &dyn Display,
+    reads: fn(&str) -> bool,
+) -> ::std::fmt::Result {
+    let text = name.to_string();
+    if reads(&text) {
+        f.write_str(&text)
+    } else {
+        write!(f, "#<{kind} {}>", crate::pretty_print::escape_text(&text))
+    }
 }
 
 macro_rules! def_common_value_impl {

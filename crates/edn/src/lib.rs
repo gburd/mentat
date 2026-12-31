@@ -245,6 +245,13 @@ peg::parser!(grammar grammar() for str {
         { SpannedValue::from_keyword(ns, n) }
         / expected!("keyword")
 
+    // `keyword()` and `symbol()` without building the value.
+    pub rule keyword_text()
+        = keyword_prefix() (symbol_namespace() namespace_separator())? symbol_name() token_end()
+    pub rule symbol_text()
+        = !(("nil" / "true" / "false") token_end()) !digit()
+          (symbol_namespace() namespace_separator())? plain_symbol_name() token_end()
+
     pub rule list() -> SpannedValue = "(" __ v:(value())* __ ")"
         { SpannedValue::List(LinkedList::from_iter(v)) }
 
@@ -794,6 +801,14 @@ pub mod parse {
     pub fn keyword(input: &str) -> Result<SpannedValue, ParseError> {
         crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
         grammar::keyword(input)
+    }
+    /// Whether `input` reads as one keyword and nothing else.
+    pub(crate) fn is_keyword(input: &str) -> bool {
+        grammar::keyword_text(input).is_ok()
+    }
+    /// Whether `input` reads as one symbol and nothing else.
+    pub(crate) fn is_symbol(input: &str) -> bool {
+        grammar::symbol_text(input).is_ok()
     }
     pub fn list(input: &str) -> Result<SpannedValue, ParseError> {
         crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;

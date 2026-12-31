@@ -38,6 +38,9 @@ fn arg_to_str(out: &mut String, a: &Value) -> Result<(), Throw> {
         Value::Char(c) => out.push(*c),
         // (str #"a\d+") => the pattern source, unescaped (verified: mino).
         Value::Regex(r) => append(out, &r.source)?,
+        // The name as it is, also one that the reader couldn't read.
+        Value::Sym(s) => append(out, &s.to_string())?,
+        Value::Keyword(s) => append(out, &format!(":{s}"))?,
         other => out.push_str(&print_str_checked(other)?),
     }
     Ok(())

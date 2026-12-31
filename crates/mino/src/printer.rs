@@ -113,10 +113,10 @@ impl Printer {
             Value::Str(gc) => print_string_escaped(s, gc),
             // print.c: symbols write their name bytes; keywords prefix ':'.
             Value::Sym(sym) => {
-                let _ = write!(s, "{sym}");
+                print_name(s, "symbol", &sym.to_string(), crate::reader::is_symbol);
             }
             Value::Keyword(sym) => {
-                let _ = write!(s, ":{sym}");
+                print_name(s, "keyword", &format!(":{sym}"), crate::reader::is_keyword);
             }
             Value::Cons(_) => self.print_list(s, v, depth),
             Value::EmptyList => s.push_str("()"),
@@ -297,6 +297,19 @@ fn instant_literal(m: &crate::collections::map::PMap) -> Option<String> {
         i.offset_hours,
         i.offset_minutes,
     ))
+}
+
+/// Print the text of a symbol or keyword. A script can build one from any
+/// string, and names have no escapes: `(keyword "a 1} {:b")` must not print as
+/// more than one form, or a host that reads the text gets extra data.
+fn print_name(s: &mut String, kind: &str, text: &str, reads: fn(&str) -> bool) {
+    if reads(text) {
+        s.push_str(text);
+    } else {
+        let _ = write!(s, "#<{kind} ");
+        print_string_escaped(s, text);
+        s.push('>');
+    }
 }
 
 /// print.c print_string_escaped: quote and escape " \ \n \t \r \0.

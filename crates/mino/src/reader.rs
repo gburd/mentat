@@ -219,6 +219,20 @@ fn is_terminator(c: u8) -> bool {
         )
 }
 
+/// Whether `text` reads as one keyword.
+pub(crate) fn is_keyword(text: &str) -> bool {
+    text.len() > 1 && text.starts_with(':') && !text.bytes().any(is_terminator)
+}
+
+/// Whether `text` reads as one symbol.
+pub(crate) fn is_symbol(text: &str) -> bool {
+    match text.as_bytes() {
+        [] | [b':' | b'\'' | b'#' | b'\\' | b'0'..=b'9', ..] => false,
+        [b'+' | b'-', b'0'..=b'9', ..] => false,
+        _ => !matches!(text, "nil" | "true" | "false") && !text.bytes().any(is_terminator),
+    }
+}
+
 impl<'a> Reader<'a> {
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
@@ -1056,6 +1070,40 @@ fn ratio_literal_to_value(r: num_rational::BigRational) -> Value {
 mod tests {
     use super::*;
     use crate::printer::print_str;
+
+    /// A symbol or keyword made from any string prints as text that reads as
+    /// that name, or doesn't read.
+    #[test]
+    fn names_never_print_as_more_than_a_name() {
+        let mut odd = 0;
+        for name in [
+            "a", "a/b", "a.b/c?", "+", "-", "/", "...", "%1", "é", "a b", "a,b", "a;b", "a)", "[a",
+            "a\"b", "a@b", "a^b", "a~b", "a`b", "", ":", ":a", "#a", "#_", "'a", "\\a", "5", "-5",
+            "nil", "true", "a 1} {:b", "a\n",
+        ] {
+            for v in [
+                Value::Sym(Symbol::plain(name)),
+                Value::Keyword(Symbol::plain(name)),
+            ] {
+                let printed = print_str(&v);
+                match read_all(&printed) {
+                    Ok(forms) => assert_eq!(forms.len(), 1, "{printed}"),
+                    Err(_) => odd += 1,
+                }
+                if let Ok((back, _)) = read_one(&printed) {
+                    assert_eq!(print_str(&back), printed);
+                    assert_eq!(std::mem::discriminant(&back), std::mem::discriminant(&v));
+                }
+            }
+        }
+        // 13 names that neither can have, and 10 that a symbol can't.
+        assert_eq!(odd, 2 * 13 + 10);
+        let mut it = crate::eval::Interp::new();
+        let v = it
+            .eval_str("(str (keyword \"a b\") (symbol \"c d\"))")
+            .unwrap();
+        assert_eq!(print_str(&v), "\":a bc d\"");
+    }
 
     #[test]
     fn read_print_roundtrip() {

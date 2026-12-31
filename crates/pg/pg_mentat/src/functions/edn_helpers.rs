@@ -379,12 +379,11 @@ const FIRST_TX: i64 = 1_000_000_000_000;
 
 /// The keyword that `stored` holds, with or without its colon.
 fn keyword_value(stored: &str) -> Result<edn::Value, MentatError> {
-    match edn::parse::value(&format!(":{}", stored.trim_start_matches(':'))) {
-        Ok(v) if v.inner.is_keyword() || v.inner.is_namespaced_keyword() => Ok(v.without_spans()),
-        _ => Err(MentatError::DataCorruption {
+    edn::Keyword::read(&format!(":{}", stored.trim_start_matches(':')))
+        .map(edn::Value::Keyword)
+        .ok_or_else(|| MentatError::DataCorruption {
             message: format!("{stored:?} is not a keyword"),
-        }),
-    }
+        })
 }
 
 /// Import entities from EDN format
