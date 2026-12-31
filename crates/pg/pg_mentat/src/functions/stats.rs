@@ -44,12 +44,12 @@ pub fn mentat_query_stats() -> Result<JsonB, Box<dyn std::error::Error + Send + 
     Spi::connect(|client| {
         // Query pg_stat_user_functions for mentat functions
         let func_query = r"
-            SELECT funcname::TEXT,
+            SELECT funcname::pg_catalog.text,
                    calls::BIGINT,
                    total_time::DOUBLE PRECISION,
                    self_time::DOUBLE PRECISION
-            FROM pg_stat_user_functions
-            WHERE funcname LIKE 'mentat_%' OR funcname IN ('edn_t', 'edn_q', 'edn_pull', 'edn_eval')
+            FROM pg_catalog.pg_stat_user_functions
+            WHERE funcname::pg_catalog.text LIKE 'mentat_%' OR funcname IN ('edn_t', 'edn_q', 'edn_pull', 'edn_eval')
             ORDER BY calls DESC
         ";
 
@@ -100,7 +100,7 @@ pub fn mentat_query_stats() -> Result<JsonB, Box<dyn std::error::Error + Send + 
     let db_stats = Spi::connect(|client| {
         let total_datoms: i64 = client
             .select(
-                "SELECT COUNT(*)::BIGINT FROM mentat.current_datoms",
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.current_datoms",
                 None,
                 &[],
             )
@@ -110,7 +110,7 @@ pub fn mentat_query_stats() -> Result<JsonB, Box<dyn std::error::Error + Send + 
 
         let total_transactions: i64 = client
             .select(
-                "SELECT COUNT(*)::BIGINT FROM mentat.transactions",
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.transactions",
                 None,
                 &[],
             )
@@ -119,7 +119,11 @@ pub fn mentat_query_stats() -> Result<JsonB, Box<dyn std::error::Error + Send + 
             .unwrap_or(0);
 
         let schema_attributes: i64 = client
-            .select("SELECT COUNT(*)::BIGINT FROM mentat.schema", None, &[])
+            .select(
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.schema",
+                None,
+                &[],
+            )
             .ok()
             .and_then(|mut rows| rows.next().and_then(|r| r.get::<i64>(1).ok().flatten()))
             .unwrap_or(0);
@@ -137,7 +141,7 @@ pub fn mentat_query_stats() -> Result<JsonB, Box<dyn std::error::Error + Send + 
             let next_entid: i64 = client
                 .select(
                     &format!(
-                        "SELECT last_value FROM pg_sequences WHERE schemaname = 'mentat' AND sequencename = '{}'",
+                        "SELECT last_value FROM pg_catalog.pg_sequences WHERE schemaname = 'mentat' AND sequencename = '{}'",
                         seq_name.trim_start_matches("mentat.")
                     ),
                     None,
@@ -223,15 +227,14 @@ pub fn mentat_slow_queries(
     let slow_functions = Spi::connect(|client| {
         let query = format!(
             r"
-            SELECT funcname::TEXT,
+            SELECT funcname::pg_catalog.text,
                    calls::BIGINT,
                    total_time::DOUBLE PRECISION,
                    self_time::DOUBLE PRECISION
-            FROM pg_stat_user_functions
-            WHERE funcname LIKE 'mentat_%' OR funcname IN ('edn_t', 'edn_q', 'edn_pull', 'edn_eval')
-              AND calls > 0
-              AND (total_time / calls) > {threshold}
-            ORDER BY (total_time / calls) DESC
+            FROM pg_catalog.pg_stat_user_functions
+            WHERE (funcname::pg_catalog.text LIKE 'mentat_%' OR funcname IN ('edn_t', 'edn_q', 'edn_pull', 'edn_eval'))
+              AND total_time / NULLIF(calls, 0)::DOUBLE PRECISION > {threshold}::DOUBLE PRECISION
+            ORDER BY total_time / NULLIF(calls, 0)::DOUBLE PRECISION DESC
             ",
         );
 
@@ -279,10 +282,10 @@ pub fn mentat_slow_queries(
     let heavy_txns = Spi::connect(|client| {
         let query = r"
             SELECT t.tx,
-                   t.tx_instant::TEXT,
-                   (SELECT COUNT(*) FROM mentat.datoms d WHERE d.tx = t.tx)::BIGINT AS datom_count,
-                   (SELECT COUNT(*) FROM mentat.datoms d WHERE d.tx = t.tx AND d.added = true)::BIGINT AS assertions,
-                   (SELECT COUNT(*) FROM mentat.datoms d WHERE d.tx = t.tx AND d.added = false)::BIGINT AS retractions
+                   t.tx_instant::pg_catalog.text,
+                   (SELECT pg_catalog.count(*) FROM mentat.datoms d WHERE d.tx = t.tx)::BIGINT AS datom_count,
+                   (SELECT pg_catalog.count(*) FROM mentat.datoms d WHERE d.tx = t.tx AND d.added = true)::BIGINT AS assertions,
+                   (SELECT pg_catalog.count(*) FROM mentat.datoms d WHERE d.tx = t.tx AND d.added = false)::BIGINT AS retractions
             FROM mentat.transactions t
             ORDER BY t.tx DESC
             LIMIT 10
@@ -356,12 +359,12 @@ pub fn mentat_storage_stats() -> Result<JsonB, Box<dyn std::error::Error + Send 
 
         // Table sizes
         let table_query = r"
-            SELECT schemaname || '.' || relname AS table_name,
-                   pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
+            SELECT schemaname::pg_catalog.text || '.' || relname::pg_catalog.text AS table_name,
+                   pg_catalog.pg_size_pretty(pg_catalog.pg_total_relation_size(relid)) AS total_size,
                    n_live_tup::BIGINT AS row_estimate
-            FROM pg_stat_user_tables
+            FROM pg_catalog.pg_stat_user_tables
             WHERE schemaname = 'mentat'
-            ORDER BY pg_total_relation_size(relid) DESC
+            ORDER BY pg_catalog.pg_total_relation_size(relid) DESC
         ";
 
         if let Ok(rows) = client.select(table_query, None, &[]) {
@@ -391,11 +394,11 @@ pub fn mentat_storage_stats() -> Result<JsonB, Box<dyn std::error::Error + Send 
         // Index sizes
         let mut indexes_arr = Vec::new();
         let idx_query = r"
-            SELECT indexrelname AS index_name,
-                   pg_size_pretty(pg_relation_size(indexrelid)) AS index_size
-            FROM pg_stat_user_indexes
+            SELECT indexrelname::pg_catalog.text AS index_name,
+                   pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(indexrelid)) AS index_size
+            FROM pg_catalog.pg_stat_user_indexes
             WHERE schemaname = 'mentat'
-            ORDER BY pg_relation_size(indexrelid) DESC
+            ORDER BY pg_catalog.pg_relation_size(indexrelid) DESC
         ";
 
         if let Ok(rows) = client.select(idx_query, None, &[]) {

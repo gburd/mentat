@@ -134,15 +134,15 @@ fn store_id_subquery(schema: &str) -> String {
 /// ones (history).
 fn all_datoms_union_sql(schema: &str, store_id_expr: &str, live: bool) -> String {
     let legs = [
-        ("ref", 0, "v::text"),
-        ("boolean", 1, "v::text"),
-        ("long", 2, "v::text"),
-        ("double", 3, "v::text"),
-        ("instant", 4, "v::text"),
+        ("ref", 0, "v::pg_catalog.text"),
+        ("boolean", 1, "v::pg_catalog.text"),
+        ("long", 2, "v::pg_catalog.text"),
+        ("double", 3, "v::pg_catalog.text"),
+        ("instant", 4, "v::pg_catalog.text"),
         ("text", 7, "v"),
         ("keyword", 8, "v"),
-        ("uuid", 10, "v::text"),
-        ("bytes", 11, "encode(v, 'hex')"),
+        ("uuid", 10, "v::pg_catalog.text"),
+        ("bytes", 11, "pg_catalog.encode(v, 'hex')"),
     ];
 
     legs.iter()
@@ -201,11 +201,11 @@ SELECT
 FROM (
 SELECT
     d.e AS entity_id,
-    MIN(d.tx) AS min_tx,
-    MAX(d.tx) AS last_tx,
-    MIN(t.tx_instant) AS min_ts,
-    MAX(t.tx_instant) AS last_ts,
-    COUNT(DISTINCT d.a) AS attribute_count
+    pg_catalog.min(d.tx) AS min_tx,
+    pg_catalog.max(d.tx) AS last_tx,
+    pg_catalog.min(t.tx_instant) AS min_ts,
+    pg_catalog.max(t.tx_instant) AS last_ts,
+    pg_catalog.count(DISTINCT d.a) AS attribute_count
 FROM (
 {union}
 ) d
@@ -213,7 +213,7 @@ JOIN {schema}.transactions t ON t.tx = d.tx
 GROUP BY d.e
 ) c
 LEFT JOIN (
-SELECT l.e, MIN(l.tx) AS first_tx, MIN(t.tx_instant) AS first_ts
+SELECT l.e, pg_catalog.min(l.tx) AS first_tx, pg_catalog.min(t.tx_instant) AS first_ts
 FROM (
 {log}
 ) l
@@ -237,9 +237,9 @@ fn attributes_view_sql(schema: &str) -> String {
 SELECT
     s.entid,
     s.ident,
-    s.value_type::TEXT AS value_type,
-    s.cardinality::TEXT AS cardinality,
-    s.unique_constraint::TEXT AS unique_constraint,
+    s.value_type::pg_catalog.text AS value_type,
+    s.cardinality::pg_catalog.text AS cardinality,
+    s.unique_constraint::pg_catalog.text AS unique_constraint,
     s.indexed,
     s.fulltext,
     s.component,
@@ -268,29 +268,29 @@ fn facts_view_sql(schema: &str) -> String {
             "current_ref",
             "ref",
             format!(
-                "COALESCE((SELECT ri.ident FROM {schema}.idents ri WHERE ri.entid = d.v), d.v::TEXT)",
+                "COALESCE((SELECT ri.ident FROM {schema}.idents ri WHERE ri.entid = d.v), d.v::pg_catalog.text)",
                 schema = schema
             ),
         ),
         (
             "current_boolean",
             "boolean",
-            "d.v::TEXT".to_string(),
+            "d.v::pg_catalog.text".to_string(),
         ),
         (
             "current_long",
             "long",
-            "d.v::TEXT".to_string(),
+            "d.v::pg_catalog.text".to_string(),
         ),
         (
             "current_double",
             "double",
-            "d.v::TEXT".to_string(),
+            "d.v::pg_catalog.text".to_string(),
         ),
         (
             "current_instant",
             "instant",
-            "d.v::TEXT".to_string(),
+            "d.v::pg_catalog.text".to_string(),
         ),
         (
             "current_text",
@@ -305,12 +305,12 @@ fn facts_view_sql(schema: &str) -> String {
         (
             "current_uuid",
             "uuid",
-            "d.v::TEXT".to_string(),
+            "d.v::pg_catalog.text".to_string(),
         ),
         (
             "current_bytes",
             "bytes",
-            "encode(d.v, 'hex')".to_string(),
+            "pg_catalog.encode(d.v, 'hex')".to_string(),
         ),
     ];
 
@@ -334,7 +334,7 @@ fn facts_view_sql(schema: &str) -> String {
         r"CREATE OR REPLACE VIEW {schema}.facts AS
 SELECT
     d.e AS entity_id,
-    COALESCE(s.ident, 'entid:' || d.a::TEXT) AS attribute,
+    COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS attribute,
     d.value,
     d.value_type,
     d.tx,
@@ -379,7 +379,7 @@ fn type_specific_views_sql(schema: &str) -> Vec<(&'static str, String)> {
                     r"CREATE OR REPLACE VIEW {schema}.{view_name} AS
 SELECT
     d.e AS entity_id,
-    COALESCE(s.ident, 'entid:' || d.a::TEXT) AS attribute,
+    COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS attribute,
     d.v AS value,
     d.tx
 FROM {schema}.{table} d
@@ -404,9 +404,9 @@ fn searchable_text_view_sql(schema: &str) -> String {
         r"CREATE OR REPLACE VIEW {schema}.searchable_text AS
 SELECT
     d.e AS entity_id,
-    COALESCE(s.ident, 'entid:' || d.a::TEXT) AS attribute,
+    COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS attribute,
     d.v AS value,
-    to_tsvector('english', d.v) AS search_vector,
+    pg_catalog.to_tsvector('english', d.v) AS search_vector,
     d.tx
 FROM {schema}.current_text d
 LEFT JOIN {schema}.schema s ON s.entid = d.a
@@ -450,7 +450,7 @@ fn entities_with_attribute_fn_sql(schema: &str) -> String {
         .join("\n        UNION ALL\n        ");
 
     format!(
-        r"CREATE OR REPLACE FUNCTION {schema}.entities_with_attribute(attr_ident TEXT)
+        r"CREATE OR REPLACE FUNCTION {schema}.entities_with_attribute(attr_ident pg_catalog.text)
 RETURNS TABLE(entity_id BIGINT, tx BIGINT)
 AS $$
 DECLARE
@@ -489,7 +489,7 @@ fn entity_references_view_sql(schema: &str) -> String {
         r"CREATE OR REPLACE VIEW {schema}.entity_references AS
 SELECT
     d.e AS source_entity,
-    COALESCE(s.ident, 'entid:' || d.a::TEXT) AS attribute,
+    COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS attribute,
     d.v AS target_entity,
     i.ident AS target_ident,
     d.tx
@@ -515,7 +515,7 @@ fn reverse_references_view_sql(schema: &str) -> String {
         r"CREATE OR REPLACE VIEW {schema}.reverse_references AS
 SELECT
     d.v AS target_entity,
-    COALESCE(s.ident, 'entid:' || d.a::TEXT) AS attribute,
+    COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS attribute,
     d.e AS source_entity,
     d.tx
 FROM {schema}.current_ref d
@@ -540,7 +540,7 @@ fn graph_edges_view_sql(schema: &str) -> String {
         r"CREATE OR REPLACE VIEW {schema}.graph_edges AS
 SELECT
     d.e AS source,
-    COALESCE(s.ident, 'entid:' || d.a::TEXT) AS edge_type,
+    COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS edge_type,
     d.v AS target,
     d.tx
 FROM {schema}.current_ref d
@@ -573,7 +573,7 @@ SELECT
     COALESCE(d.datom_count, 0) AS datom_count
 FROM {schema}.transactions t
 LEFT JOIN (
-    SELECT tx, COUNT(*) AS datom_count
+    SELECT tx, pg_catalog.count(*) AS datom_count
     FROM (
 {union}
     ) sub
@@ -600,21 +600,21 @@ fn entity_history_view_sql(schema: &str) -> String {
             "datoms_ref_new",
             "ref",
             format!(
-             "COALESCE((SELECT ri.ident FROM {schema}.idents ri WHERE ri.entid = d.v), d.v::TEXT)",
+             "COALESCE((SELECT ri.ident FROM {schema}.idents ri WHERE ri.entid = d.v), d.v::pg_catalog.text)",
              schema = schema
          ),
         ),
-        ("datoms_boolean_new", "boolean", "d.v::TEXT".to_string()),
-        ("datoms_long_new", "long", "d.v::TEXT".to_string()),
-        ("datoms_double_new", "double", "d.v::TEXT".to_string()),
-        ("datoms_instant_new", "instant", "d.v::TEXT".to_string()),
+        ("datoms_boolean_new", "boolean", "d.v::pg_catalog.text".to_string()),
+        ("datoms_long_new", "long", "d.v::pg_catalog.text".to_string()),
+        ("datoms_double_new", "double", "d.v::pg_catalog.text".to_string()),
+        ("datoms_instant_new", "instant", "d.v::pg_catalog.text".to_string()),
         ("datoms_text_new", "string", "d.v".to_string()),
         ("datoms_keyword_new", "keyword", "':' || d.v".to_string()),
-        ("datoms_uuid_new", "uuid", "d.v::TEXT".to_string()),
+        ("datoms_uuid_new", "uuid", "d.v::pg_catalog.text".to_string()),
         (
             "datoms_bytes_new",
             "bytes",
-            "encode(d.v, 'hex')".to_string(),
+            "pg_catalog.encode(d.v, 'hex')".to_string(),
         ),
     ];
 
@@ -638,7 +638,7 @@ fn entity_history_view_sql(schema: &str) -> String {
         r"CREATE OR REPLACE VIEW {schema}.entity_history AS
 SELECT
     d.e AS entity_id,
-    COALESCE(s.ident, 'entid:' || d.a::TEXT) AS attribute,
+    COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS attribute,
     d.value,
     d.value_type,
     d.tx,
@@ -671,21 +671,21 @@ fn recent_changes_view_sql(schema: &str) -> String {
             "datoms_ref_new",
             "ref",
             format!(
-             "COALESCE((SELECT ri.ident FROM {schema}.idents ri WHERE ri.entid = d.v), d.v::TEXT)",
+             "COALESCE((SELECT ri.ident FROM {schema}.idents ri WHERE ri.entid = d.v), d.v::pg_catalog.text)",
              schema = schema
          ),
         ),
-        ("datoms_boolean_new", "boolean", "d.v::TEXT".to_string()),
-        ("datoms_long_new", "long", "d.v::TEXT".to_string()),
-        ("datoms_double_new", "double", "d.v::TEXT".to_string()),
-        ("datoms_instant_new", "instant", "d.v::TEXT".to_string()),
+        ("datoms_boolean_new", "boolean", "d.v::pg_catalog.text".to_string()),
+        ("datoms_long_new", "long", "d.v::pg_catalog.text".to_string()),
+        ("datoms_double_new", "double", "d.v::pg_catalog.text".to_string()),
+        ("datoms_instant_new", "instant", "d.v::pg_catalog.text".to_string()),
         ("datoms_text_new", "string", "d.v".to_string()),
         ("datoms_keyword_new", "keyword", "':' || d.v".to_string()),
-        ("datoms_uuid_new", "uuid", "d.v::TEXT".to_string()),
+        ("datoms_uuid_new", "uuid", "d.v::pg_catalog.text".to_string()),
         (
             "datoms_bytes_new",
             "bytes",
-            "encode(d.v, 'hex')".to_string(),
+            "pg_catalog.encode(d.v, 'hex')".to_string(),
         ),
     ];
 
@@ -696,7 +696,7 @@ fn recent_changes_view_sql(schema: &str) -> String {
                 "SELECT d.e, d.a, {v_expr} AS value, '{type_name}' AS value_type, d.tx \
                  FROM {schema}.{table} d \
                  WHERE d.store_id = {sid} AND d.added = true \
-                 AND d.tx >= (SELECT COALESCE(MAX(tx) - 100, 0) FROM {schema}.transactions)",
+                 AND d.tx >= (SELECT COALESCE(pg_catalog.max(tx) - 100, 0) FROM {schema}.transactions)",
                 v_expr = v_expr,
                 type_name = type_name,
                 table = table,
@@ -711,7 +711,7 @@ fn recent_changes_view_sql(schema: &str) -> String {
         r"CREATE OR REPLACE VIEW {schema}.recent_changes AS
 SELECT
     d.e AS entity_id,
-    COALESCE(s.ident, 'entid:' || d.a::TEXT) AS attribute,
+    COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS attribute,
     d.value,
     d.value_type,
     d.tx,
@@ -746,16 +746,16 @@ fn schema_summary_view_sql(schema: &str) -> String {
         r"CREATE OR REPLACE VIEW {schema}.schema_summary AS
 SELECT
     s.ident,
-    s.value_type::TEXT AS value_type,
-    s.cardinality::TEXT AS cardinality,
-    s.unique_constraint::TEXT AS unique_constraint,
+    s.value_type::pg_catalog.text AS value_type,
+    s.cardinality::pg_catalog.text AS cardinality,
+    s.unique_constraint::pg_catalog.text AS unique_constraint,
     s.indexed,
     s.fulltext,
     COALESCE(u.entity_count, 0) AS entity_count,
     COALESCE(u.datom_count, 0) AS datom_count
 FROM {schema}.schema s
 LEFT JOIN (
-    SELECT a, COUNT(DISTINCT e) AS entity_count, COUNT(*) AS datom_count
+    SELECT a, pg_catalog.count(DISTINCT e) AS entity_count, pg_catalog.count(*) AS datom_count
     FROM (
 {union}
     ) sub
@@ -786,14 +786,14 @@ fn lookup_entity_fn_sql(schema: &str) -> String {
     // Each type-specific table requires matching the text value against
     // the native column with appropriate casting.
     format!(
-        r"CREATE OR REPLACE FUNCTION {schema}.lookup_entity(attr_ident TEXT, search_value TEXT)
+        r"CREATE OR REPLACE FUNCTION {schema}.lookup_entity(attr_ident pg_catalog.text, search_value pg_catalog.text)
 RETURNS TABLE(entity_id BIGINT, tx BIGINT)
 AS $$
 DECLARE
     attr_entid BIGINT;
-    attr_type TEXT;
+    attr_type pg_catalog.text;
 BEGIN
-    SELECT entid, value_type::TEXT INTO attr_entid, attr_type
+    SELECT entid, value_type::pg_catalog.text INTO attr_entid, attr_type
     FROM {schema}.schema WHERE ident = attr_ident;
     IF attr_entid IS NULL THEN
         RAISE EXCEPTION 'Unknown attribute ident: %', attr_ident;
@@ -828,11 +828,11 @@ BEGIN
     ELSIF attr_type = 'instant' THEN
         RETURN QUERY SELECT d.e, d.tx FROM {schema}.current_instant d
              WHERE d.store_id = {sid} AND d.a = attr_entid
-             AND d.v = search_value::TIMESTAMPTZ;
+             AND d.v = search_value::pg_catalog.timestamptz;
     ELSIF attr_type = 'uuid' THEN
         RETURN QUERY SELECT d.e, d.tx FROM {schema}.current_uuid d
              WHERE d.store_id = {sid} AND d.a = attr_entid
-             AND d.v = search_value::UUID;
+             AND d.v = search_value::pg_catalog.uuid;
     END IF;
 END;
 $$ LANGUAGE plpgsql STABLE",
@@ -852,15 +852,15 @@ $$ LANGUAGE plpgsql STABLE",
 fn entity_value_fn_sql(schema: &str) -> String {
     let sid = store_id_subquery(schema);
     format!(
-        r"CREATE OR REPLACE FUNCTION {schema}.entity_value(eid BIGINT, attr_ident TEXT)
-RETURNS TEXT
+        r"CREATE OR REPLACE FUNCTION {schema}.entity_value(eid BIGINT, attr_ident pg_catalog.text)
+RETURNS pg_catalog.text
 AS $$
 DECLARE
     attr_entid BIGINT;
-    attr_type TEXT;
-    result TEXT;
+    attr_type pg_catalog.text;
+    result pg_catalog.text;
 BEGIN
-    SELECT entid, value_type::TEXT INTO attr_entid, attr_type
+    SELECT entid, value_type::pg_catalog.text INTO attr_entid, attr_type
     FROM {schema}.schema WHERE ident = attr_ident;
     IF attr_entid IS NULL THEN
         RAISE EXCEPTION 'Unknown attribute ident: %', attr_ident;
@@ -876,34 +876,34 @@ BEGIN
             WHERE d.store_id = {sid} AND d.e = eid AND d.a = attr_entid
             ORDER BY d.tx DESC LIMIT 1;
         WHEN 'long' THEN
-            SELECT d.v::TEXT INTO result FROM {schema}.current_long d
+            SELECT d.v::pg_catalog.text INTO result FROM {schema}.current_long d
             WHERE d.store_id = {sid} AND d.e = eid AND d.a = attr_entid
             ORDER BY d.tx DESC LIMIT 1;
         WHEN 'ref' THEN
             SELECT COALESCE(
                 (SELECT ri.ident FROM {schema}.idents ri WHERE ri.entid = d.v),
-                d.v::TEXT
+                d.v::pg_catalog.text
             ) INTO result FROM {schema}.current_ref d
             WHERE d.store_id = {sid} AND d.e = eid AND d.a = attr_entid
             ORDER BY d.tx DESC LIMIT 1;
         WHEN 'boolean' THEN
-            SELECT d.v::TEXT INTO result FROM {schema}.current_boolean d
+            SELECT d.v::pg_catalog.text INTO result FROM {schema}.current_boolean d
             WHERE d.store_id = {sid} AND d.e = eid AND d.a = attr_entid
             ORDER BY d.tx DESC LIMIT 1;
         WHEN 'double' THEN
-            SELECT d.v::TEXT INTO result FROM {schema}.current_double d
+            SELECT d.v::pg_catalog.text INTO result FROM {schema}.current_double d
             WHERE d.store_id = {sid} AND d.e = eid AND d.a = attr_entid
             ORDER BY d.tx DESC LIMIT 1;
         WHEN 'instant' THEN
-            SELECT d.v::TEXT INTO result FROM {schema}.current_instant d
+            SELECT d.v::pg_catalog.text INTO result FROM {schema}.current_instant d
             WHERE d.store_id = {sid} AND d.e = eid AND d.a = attr_entid
             ORDER BY d.tx DESC LIMIT 1;
         WHEN 'uuid' THEN
-            SELECT d.v::TEXT INTO result FROM {schema}.current_uuid d
+            SELECT d.v::pg_catalog.text INTO result FROM {schema}.current_uuid d
             WHERE d.store_id = {sid} AND d.e = eid AND d.a = attr_entid
             ORDER BY d.tx DESC LIMIT 1;
         WHEN 'bytes' THEN
-            SELECT encode(d.v, 'hex') INTO result FROM {schema}.current_bytes d
+            SELECT pg_catalog.encode(d.v, 'hex') INTO result FROM {schema}.current_bytes d
             WHERE d.store_id = {sid} AND d.e = eid AND d.a = attr_entid
             ORDER BY d.tx DESC LIMIT 1;
         ELSE
@@ -930,14 +930,14 @@ fn count_by_attribute_fn_sql(schema: &str) -> String {
     let union = all_datoms_union_sql(schema, &sid, true);
     format!(
         r"CREATE OR REPLACE FUNCTION {schema}.count_by_attribute()
-RETURNS TABLE(attribute TEXT, entity_count BIGINT, datom_count BIGINT)
+RETURNS TABLE(attribute pg_catalog.text, entity_count BIGINT, datom_count BIGINT)
 AS $$
 BEGIN
     RETURN QUERY
     SELECT
-        COALESCE(s.ident, 'entid:' || d.a::TEXT) AS attribute,
-        COUNT(DISTINCT d.e) AS entity_count,
-        COUNT(*) AS datom_count
+        COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text) AS attribute,
+        pg_catalog.count(DISTINCT d.e) AS entity_count,
+        pg_catalog.count(*) AS datom_count
     FROM (
 {union}
     ) d
@@ -962,21 +962,21 @@ $$ LANGUAGE plpgsql STABLE",
 fn find_text_fn_sql(schema: &str) -> String {
     let sid = store_id_subquery(schema);
     format!(
-        r"CREATE OR REPLACE FUNCTION {schema}.find_text(search_query TEXT)
-RETURNS TABLE(entity_id BIGINT, attribute TEXT, value TEXT, rank REAL)
+        r"CREATE OR REPLACE FUNCTION {schema}.find_text(search_query pg_catalog.text)
+RETURNS TABLE(entity_id BIGINT, attribute pg_catalog.text, value pg_catalog.text, rank REAL)
 AS $$
 BEGIN
     RETURN QUERY
     SELECT
         d.e,
-        COALESCE(s.ident, 'entid:' || d.a::TEXT),
+        COALESCE(s.ident, 'entid:' || d.a::pg_catalog.text),
         d.v,
-        ts_rank_cd(to_tsvector('english', d.v), plainto_tsquery('english', search_query))
+        pg_catalog.ts_rank_cd(pg_catalog.to_tsvector('english', d.v), pg_catalog.plainto_tsquery('english', search_query))
     FROM {schema}.current_text d
     LEFT JOIN {schema}.schema s ON s.entid = d.a
     WHERE d.store_id = {sid}
-      AND to_tsvector('english', d.v) @@ plainto_tsquery('english', search_query)
-    ORDER BY ts_rank_cd(to_tsvector('english', d.v), plainto_tsquery('english', search_query)) DESC;
+      AND pg_catalog.to_tsvector('english', d.v) @@ pg_catalog.plainto_tsquery('english', search_query)
+    ORDER BY pg_catalog.ts_rank_cd(pg_catalog.to_tsvector('english', d.v), pg_catalog.plainto_tsquery('english', search_query)) DESC;
 END;
 $$ LANGUAGE plpgsql STABLE",
         schema = schema,
@@ -1008,7 +1008,7 @@ fn has_trigram_index(table: &str) -> Result<bool, Box<dyn std::error::Error + Se
     Ok(Spi::get_one_with_args::<bool>(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
            JOIN pg_catalog.pg_opclass o ON o.oid = i.indclass[0] \
-          WHERE i.indrelid = $1::pg_catalog.regclass AND o.opcname = 'gin_trgm_ops')",
+          WHERE i.indrelid = $1::pg_catalog.regclass::pg_catalog.oid AND o.opcname = 'gin_trgm_ops')",
         &[DatumWithOid::from(table)],
     )?
     .unwrap_or(false))
@@ -1067,7 +1067,8 @@ fn views_and_functions_sql(schema: &str) -> Vec<StoreObject> {
 /// Whether the current role owns `table` (CREATE INDEX on it needs that).
 fn owns_table(table: &str) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     Ok(Spi::get_one_with_args::<bool>(
-        "SELECT pg_has_role(current_user, c.relowner, 'USAGE') FROM pg_class c WHERE c.oid = $1::regclass",
+        "SELECT pg_catalog.pg_has_role(current_user, c.relowner, 'USAGE') \
+           FROM pg_catalog.pg_class c WHERE c.oid = $1::pg_catalog.regclass::pg_catalog.oid",
         &[DatumWithOid::from(table)],
     )?
     .unwrap_or(false))
@@ -1313,7 +1314,7 @@ mod tests {
     fn test_entities_with_attribute_fn_sql() {
         let sql = entities_with_attribute_fn_sql("mentat");
         assert!(sql.contains("FUNCTION mentat.entities_with_attribute"));
-        assert!(sql.contains("attr_ident TEXT"));
+        assert!(sql.contains("attr_ident pg_catalog.text"));
         assert!(sql.contains("RETURN QUERY"));
         assert!(sql.contains("UNION ALL"));
         assert!(sql.contains("mentat.current_ref"));
@@ -1449,7 +1450,7 @@ mod tests {
         let sql = recent_changes_view_sql("mentat");
         assert!(sql.contains("mentat.recent_changes"));
         assert!(sql.contains("UNION ALL"));
-        assert!(sql.contains("MAX(tx) - 100"));
+        assert!(sql.contains("pg_catalog.max(tx) - 100"));
         assert!(sql.contains("ORDER BY d.tx DESC"));
     }
 
@@ -1471,8 +1472,8 @@ mod tests {
     fn test_lookup_entity_fn_sql() {
         let sql = lookup_entity_fn_sql("mentat");
         assert!(sql.contains("FUNCTION mentat.lookup_entity"));
-        assert!(sql.contains("attr_ident TEXT"));
-        assert!(sql.contains("search_value TEXT"));
+        assert!(sql.contains("attr_ident pg_catalog.text"));
+        assert!(sql.contains("search_value pg_catalog.text"));
         assert!(sql.contains("RETURN QUERY"));
         assert!(sql.contains("mentat.current_text"));
         assert!(sql.contains("mentat.current_long"));
@@ -1486,8 +1487,8 @@ mod tests {
         let sql = entity_value_fn_sql("mentat");
         assert!(sql.contains("FUNCTION mentat.entity_value"));
         assert!(sql.contains("eid BIGINT"));
-        assert!(sql.contains("attr_ident TEXT"));
-        assert!(sql.contains("RETURNS TEXT"));
+        assert!(sql.contains("attr_ident pg_catalog.text"));
+        assert!(sql.contains("RETURNS pg_catalog.text"));
         assert!(sql.contains("mentat.current_text"));
         assert!(sql.contains("mentat.current_long"));
         assert!(sql.contains("mentat.current_ref"));
@@ -1508,7 +1509,7 @@ mod tests {
     fn test_find_text_fn_sql() {
         let sql = find_text_fn_sql("mentat");
         assert!(sql.contains("FUNCTION mentat.find_text"));
-        assert!(sql.contains("search_query TEXT"));
+        assert!(sql.contains("search_query pg_catalog.text"));
         assert!(sql.contains("ts_rank"));
         assert!(sql.contains("plainto_tsquery"));
         assert!(sql.contains("mentat.current_text"));

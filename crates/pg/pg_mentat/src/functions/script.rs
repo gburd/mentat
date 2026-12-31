@@ -464,6 +464,13 @@ fn json_to_mino(v: &J) -> Value {
             items.iter().map(json_to_mino).collect(),
         ))),
         J::Object(entries) => {
+            // NaN and the infinities, for which JSON has no numbers.
+            if let (Some("double"), Some(Ok(f))) = (
+                entries.get("_t").and_then(J::as_str),
+                entries.get("v").and_then(J::as_str).map(str::parse),
+            ) {
+                return Value::Float(f);
+            }
             let mut m = mino_rs::collections::map::PMap::empty();
             for (k, val) in entries {
                 m = m.assoc(str_to_mino(k), json_to_mino(val));

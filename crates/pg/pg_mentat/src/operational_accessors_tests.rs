@@ -223,4 +223,62 @@ mod tests {
             dead_f
         );
     }
+
+    /// Every monitoring function runs on a store with data and reports it.
+    #[pg_test]
+    fn pg_test_ops_monitoring_functions_run() {
+        setup();
+        install_person_schema();
+        Spi::run(
+            "SELECT edn_t('[{:db/id \"p\" :person/email \"m@x.io\" :person/name \"M\"}]'::TEXT)",
+        )
+        .expect("data tx");
+        let json = |sql: &str| {
+            Spi::get_one::<pgrx::JsonB>(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("NULL")
+                .0
+        };
+        let count = |sql: &str| {
+            Spi::get_one::<i64>(sql)
+                .unwrap_or_else(|e| panic!("{sql}: {e}"))
+                .expect("NULL")
+        };
+
+        // One row per index of the mentat schema, with a percentage each.
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM mentat_index_health() \
+                 WHERE bloat_estimate_pct BETWEEN 0 AND 100",
+            ),
+            count("SELECT count(*) FROM pg_indexes WHERE schemaname = 'mentat'"),
+        );
+        assert_eq!(json("SELECT mentat_health_check()")["status"], "healthy");
+        let live = count("SELECT count(*) FROM mentat.current_datoms");
+        assert_eq!(
+            json("SELECT mentat_query_stats()")["database_stats"]["total_datoms"],
+            live
+        );
+        let storage = json("SELECT mentat_storage_stats()");
+        assert!(
+            storage["tables"]["mentat.current_text"]["size"].is_string(),
+            "{storage}"
+        );
+        assert!(
+            storage["indexes"].as_array().is_some_and(|i| !i.is_empty()),
+            "{storage}"
+        );
+        let access = Spi::get_one::<String>("SELECT analyze_query('SELECT 1 WHERE a = 5')")
+            .expect("analyze_query")
+            .expect("NULL");
+        assert!(access.contains("AEVT"), "{access}");
+        assert_eq!(count("SELECT count(*) FROM get_index_info()"), 4);
+
+        // With track_functions on, PostgreSQL 15+ lists the running function
+        // with 0 calls. The snapshot holds the lookups made above.
+        Spi::run("SET LOCAL track_functions = 'all'").expect("track_functions");
+        Spi::run("SELECT pg_stat_clear_snapshot()").expect("clear snapshot");
+        let slow = json("SELECT mentat_slow_queries()");
+        assert_eq!(slow["heavy_transactions"][0]["datom_count"], 3, "{slow}");
+    }
 }

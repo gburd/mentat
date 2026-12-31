@@ -789,6 +789,8 @@ pub mod fts_turbovec_tests;
 mod fulltext_bm25_tests;
 pub mod functions;
 #[cfg(any(test, feature = "pg_test"))]
+mod fuzz_case_tests;
+#[cfg(any(test, feature = "pg_test"))]
 pub mod fuzzy_match_tests;
 #[cfg(any(test, feature = "pg_test"))]
 pub mod fuzzystrmatch_tests;
@@ -806,6 +808,8 @@ mod idempotency_tests;
 mod ident_upsert_tests;
 #[cfg(any(test, feature = "pg_test"))]
 pub mod infra_extensions_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod input_form_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod input_parameter_tests;
 #[cfg(any(test, feature = "pg_test"))]
@@ -859,6 +863,8 @@ mod pull_api_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod pull_basis_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod pull_pattern_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod pull_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod query_comprehensive_tests;
@@ -867,13 +873,19 @@ mod query_edge_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod query_join_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod query_limit_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod query_pattern_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod query_predicate_exhaustive_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod query_scope_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod ref_graph_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod regression_tests;
+#[cfg(any(test, feature = "pg_test"))]
+mod result_type_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod retraction_tests;
 #[cfg(any(test, feature = "pg_test"))]
@@ -2272,7 +2284,9 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&result.expect("Query returned NULL"))
             .expect("Failed to parse JSON");
 
-        let count = json["result"].as_i64().expect("Count should be integer");
+        let count = json["result"][0][0]
+            .as_i64()
+            .expect("Count should be integer");
         assert_eq!(count, 1, "Only Alice should exist at tx1");
 
         let result = Spi::get_one::<String>(&format!(
@@ -2287,7 +2301,9 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&result.expect("Query returned NULL"))
             .expect("Failed to parse JSON");
 
-        let count = json["result"].as_i64().expect("Count should be integer");
+        let count = json["result"][0][0]
+            .as_i64()
+            .expect("Count should be integer");
         assert_eq!(count, 2, "Both Alice and Bob should exist at tx3");
     }
 
@@ -5201,6 +5217,30 @@ mod tests {
             serde_json::from_str(&stats_str).expect("Failed to parse stats JSON");
         assert_eq!(stats["size"], 0, "Cache should start empty after clear");
         assert_eq!(stats["total_hits"], 0, "No hits after clear");
+    }
+
+    /// The SQL of a plan is shown up to its end, however short it is.
+    #[pg_test]
+    fn test_stmt_cache_stats_of_short_sql() {
+        setup_test_db().expect("Failed to setup test db");
+        bootstrap_schema().expect("Failed to bootstrap schema");
+        for tx in [
+            "[{:db/ident :sq/r :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}]",
+            "[[:db/add 9000 :sq/r 9001] [:db/add 9001 :db/doc \"x\"]]",
+        ] {
+            crate::functions::transact::mentat_transact(tx).expect(tx);
+        }
+        Spi::run("SELECT mentat_stmt_cache_clear()").expect("clear");
+        Spi::run("SELECT edn_pull('[:sq/r]', 9000)").expect("pull");
+        let stats = Spi::get_one::<pgrx::JsonB>("SELECT mentat_stmt_cache_stats()")
+            .expect("stats")
+            .expect("NULL")
+            .0;
+        let sql = |e: &serde_json::Value| e["sql_prefix"].as_str().map(str::to_string);
+        let entries = stats["entries"].as_array().into_iter().flatten();
+        let shown: Vec<String> = entries.filter_map(sql).collect();
+        let whole = "SELECT entid, ident FROM mentat.schema WHERE entid = ANY($1)";
+        assert!(shown.iter().any(|s| s == whole), "{shown:?}");
     }
 
     #[pg_test]

@@ -58,14 +58,6 @@ SELECT edn_q(
 );
 ```
 
-### Via Dedicated Function
-
-```sql
-SELECT mentat_as_of('default', 1050,
-  '[:find ?name :where [?e :person/name ?name]]',
-  '{}');
-```
-
 ### Use Cases
 
 - **Audit** -- "What did the data look like when we made that decision?"
@@ -100,14 +92,6 @@ SELECT edn_q(
 );
 ```
 
-### Via Dedicated Function
-
-```sql
-SELECT mentat_since('default', 1050,
-  '[:find ?e ?name :where [?e :person/name ?name]]',
-  '{}');
-```
-
 ### Use Cases
 
 - **Change detection** -- "What entities were modified since my last sync?"
@@ -116,19 +100,21 @@ SELECT mentat_since('default', 1050,
 
 ## History Queries
 
-View the full history of an entity-attribute pair, including all assertions and retractions:
+A pattern with a fifth place reads every assertion and retraction, not only current values:
 
 ```sql
-SELECT mentat_history('default', 10001, ':person/name');
+SELECT edn_q('[:find ?v ?tx ?added
+               :where [10001 :person/name ?v ?tx ?added]
+               :order ?tx ?added]', '{}')->'result';
 ```
 
 **Returns:**
 
 ```json
 [
-  {"value": "Alice Smith", "tx": 1001, "added": true},
-  {"value": "Alice Smith", "tx": 1050, "added": false},
-  {"value": "Alice Johnson", "tx": 1050, "added": true}
+  ["Alice Smith", 1001, true],
+  ["Alice Smith", 1050, false],
+  ["Alice Johnson", 1050, true]
 ]
 ```
 
@@ -137,38 +123,26 @@ This shows that:
 2. "Alice Smith" was retracted at tx 1050
 3. "Alice Johnson" was asserted at tx 1050 (a name change)
 
-## Transaction Range
-
-View all datoms across a range of transactions:
-
-```sql
-SELECT mentat_tx_range('default', 1000, 1100);
-```
-
-**Returns:** All datoms (assertions and retractions) in transactions 1000 through 1100.
-
 ## Transaction Log
 
-Get structured transaction log entries with metadata:
+View every datom, assertions and retractions, of a range of transactions:
 
 ```sql
-SELECT mentat.log('default', 1000, 1010);
+SELECT log('default', 1000, 1100);
 ```
 
-**Returns:** Array of transaction objects, each containing:
-- `tx` -- transaction ID
-- `tx_instant` -- timestamp
-- `datoms` -- array of `[e, a, v, tx, added]` tuples
+**Returns:** Array with one object per datom: `e`, `a`, `v`, `tx`, `added` and the transaction's `tx_instant`.
 
 ## Diff
 
 Compare two points in time:
 
 ```sql
-SELECT mentat.diff('default', 1000, 1050);
+SELECT diff('default', 1000, 1050,
+            '[:find ?e ?name :where [?e :person/name ?name]]', '{}');
 ```
 
-**Returns:** Object with `added` and `retracted` arrays showing the net changes between the two transactions.
+**Returns:** Object with `added` and `removed`, the rows of the query's result that are new or gone at the second transaction, and `unchanged_count`.
 
 ## How Time Travel Works Internally
 
@@ -211,7 +185,12 @@ SELECT edn_pull('[:person/name :person/age {:person/friend [:person/name]}]',
 SELECT edn_pull('[*]', 10001, '{"since": 1000}');
 ```
 
-A pull in the `:find` of a historical query reads the query's basis:
+A pull in the `:find` of a historical query, and `fulltext`, `rum-fulltext`,
+`fuzzy-match`, `similar-to` and `infer-near` in its `:where`, read the query's
+basis. (Before 1.23.0 the searches read current values.) `bm25-match`,
+`vector-near`, `turbovec-near` and the `geom-` functions use an index or a
+table that holds current values only, so with `asOf` or `since` they are an
+error, `:db.error/unsupported-basis`.
 
 ```sql
 SELECT edn_q('[:find (pull ?e [:person/age]) :where [?e :person/name "Alice"]]',

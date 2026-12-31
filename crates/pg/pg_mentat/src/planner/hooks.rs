@@ -14,13 +14,13 @@
 //! - SQL helper functions for index hints and query analysis
 //! - Cost estimation utilities
 //! - GUC configuration parameters for optimizer hints
-//! - Automatic SET LOCAL hints applied during query execution
+//! - Planner settings applied while a query runs
 //!
 //! GUC Parameters:
 //! - `mentat.enable_optimizer_hints` (bool, default true): Enable/disable automatic
-//!   optimizer hints (SET LOCAL enable_seqscan, work_mem) during query execution.
-//! - `mentat.default_work_mem` (string, default "64MB"): The work_mem value to
-//!   SET LOCAL for complex Mentat queries (those with joins, aggregates, or CTEs).
+//!   optimizer hints (enable_seqscan, work_mem) during query execution.
+//! - `mentat.default_work_mem` (string, default "64MB"): The work_mem of
+//!   complex Mentat queries (those with joins, aggregates, or CTEs).
 
 use std::ffi::CString;
 
@@ -174,7 +174,7 @@ fn get_index_info() -> Result<
 // GUC Configuration Parameters
 // ============================================================================
 
-/// Whether to apply optimizer hints (SET LOCAL enable_seqscan, work_mem)
+/// Whether to apply optimizer hints (enable_seqscan, work_mem)
 /// during Mentat query execution.
 pub static ENABLE_OPTIMIZER_HINTS: GucSetting<bool> = GucSetting::<bool>::new(false);
 
@@ -186,7 +186,7 @@ pub static ENABLE_OPTIMIZER_HINTS: GucSetting<bool> = GucSetting::<bool>::new(fa
 /// pay zero RLS overhead.
 pub static ENABLE_MULTI_TENANT_RLS: GucSetting<bool> = GucSetting::<bool>::new(false);
 
-/// The work_mem value to SET LOCAL for complex Mentat queries.
+/// The work_mem of complex Mentat queries.
 /// Only applied when `mentat.enable_optimizer_hints` is true and the query
 /// involves multiple joins, aggregates, or CTEs.
 pub static DEFAULT_WORK_MEM: GucSetting<Option<CString>> =
@@ -201,13 +201,16 @@ pub static QUERY_TIMEOUT_MS: GucSetting<i32> = GucSetting::<i32>::new(30_000);
 /// Prevents cartesian explosion from consuming all memory.
 pub static MAX_RESULT_ROWS: GucSetting<i32> = GucSetting::<i32>::new(100_000);
 
-/// Maximum recursion depth for recursive rule evaluation (WITH RECURSIVE).
-/// Limits CTE depth to prevent infinite loops from self-referential rules.
-/// Default 100. Applied via SET LOCAL max_recursive_iterations.
+/// The most levels an unbounded pull recursion (`{:attr ...}`) follows. A
+/// deeper one is an error. Default 100.
+///
+/// It does not apply to rules. A recursive rule ends when a round finds no
+/// new rows, so a cycle in the data does not make it endless. Only a rule that
+/// computes new values can run on, and mentat.query_timeout_ms stops that.
 pub static MAX_RECURSION_DEPTH: GucSetting<i32> = GucSetting::<i32>::new(100);
 
 /// Temp file limit for intermediate results during query execution.
-/// Applied via SET LOCAL temp_file_limit. Default "1GB".
+/// Applied as temp_file_limit while a query runs. Default "1GB".
 /// Prevents disk exhaustion from large sorts or hash joins.
 pub static TEMP_FILE_LIMIT: GucSetting<Option<CString>> =
     GucSetting::<Option<CString>>::new(Some(c"1GB"));
@@ -254,10 +257,6 @@ pub fn max_result_rows() -> i32 {
 }
 
 /// Read the current value of `mentat.max_recursion_depth`.
-#[expect(
-    dead_code,
-    reason = "GUC reader; may be used by future rule invocation paths"
-)]
 pub fn max_recursion_depth() -> i32 {
     MAX_RECURSION_DEPTH.get()
 }
@@ -288,7 +287,7 @@ pub unsafe fn init_planner_hooks() {
     GucRegistry::define_bool_guc(
         c"mentat.enable_optimizer_hints",
         c"Enable automatic optimizer hints for Mentat queries.",
-        c"When enabled, Mentat applies SET LOCAL enable_seqscan = off and SET LOCAL work_mem before every query. DEFAULT: off. This was a workaround for the planner picking seqscans on the old wide-row storage; the narrow per-type tables in sql/10_narrow_storage.sql plus the CREATE STATISTICS there usually make the planner pick the right index on its own. Flip this on if you see EXPLAIN picking seqscan on a small, selective query that has an obvious index.",
+        c"When enabled, Mentat sets enable_seqscan = off and work_mem while a query runs. DEFAULT: off. This was a workaround for the planner picking seqscans on the old wide-row storage; the narrow per-type tables in sql/10_narrow_storage.sql plus the CREATE STATISTICS there usually make the planner pick the right index on its own. Flip this on if you see EXPLAIN picking seqscan on a small, selective query that has an obvious index.",
         &ENABLE_OPTIMIZER_HINTS,
         GucContext::Userset,
         GucFlags::default(),
@@ -306,7 +305,7 @@ pub unsafe fn init_planner_hooks() {
     GucRegistry::define_string_guc(
         c"mentat.default_work_mem",
         c"Work memory for complex Mentat queries.",
-        c"The value passed to SET LOCAL work_mem before executing Mentat queries that involve multiple pattern joins, aggregates, or CTEs. Only effective when mentat.enable_optimizer_hints is on.",
+        c"The work_mem that Mentat queries run with if they involve multiple pattern joins, aggregates, or CTEs. Only effective when mentat.enable_optimizer_hints is on.",
         &DEFAULT_WORK_MEM,
         GucContext::Userset,
         GucFlags::default(),
@@ -315,7 +314,7 @@ pub unsafe fn init_planner_hooks() {
     GucRegistry::define_int_guc(
         c"mentat.query_timeout_ms",
         c"Query timeout in milliseconds.",
-        c"Maximum execution time for Mentat queries. Default 30000 (30s). Set to 0 to disable. Enforced via SET LOCAL statement_timeout.",
+        c"Maximum execution time for Mentat queries. Default 30000 (30s). Set to 0 to disable. statement_timeout applies too, whichever comes first.",
         &QUERY_TIMEOUT_MS,
         0,
         i32::MAX,
@@ -336,8 +335,8 @@ pub unsafe fn init_planner_hooks() {
 
     GucRegistry::define_int_guc(
         c"mentat.max_recursion_depth",
-        c"Maximum recursion depth for rules.",
-        c"Limits WITH RECURSIVE CTE depth to prevent infinite loops from self-referential rules. Default 100.",
+        c"Maximum depth of an unbounded recursion in a pull pattern.",
+        c"A pull with {:attr ...} that goes deeper than this is an error. Default 100. Recursive rules are not limited by it: they end when they find no new rows, and mentat.query_timeout_ms stops one that computes new values for ever.",
         &MAX_RECURSION_DEPTH,
         1,
         10_000,
@@ -348,7 +347,7 @@ pub unsafe fn init_planner_hooks() {
     GucRegistry::define_string_guc(
         c"mentat.temp_file_limit",
         c"Temp file limit for query execution.",
-        c"Maximum disk space for temporary files during query execution. Default '1GB'. Applied via SET LOCAL temp_file_limit. Prevents disk exhaustion from large sorts or hash joins.",
+        c"Maximum disk space for temporary files during query execution. Default '1GB'; '-1' for no limit. Applied as temp_file_limit while the query runs. Prevents disk exhaustion from large sorts or hash joins.",
         &TEMP_FILE_LIMIT,
         GucContext::Userset,
         GucFlags::default(),

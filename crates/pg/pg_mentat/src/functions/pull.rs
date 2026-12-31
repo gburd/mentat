@@ -1,426 +1,86 @@
+//! Pull: an entity, and the entities it refers to, as nested JSON.
+//!
+//! [`Puller::fetch`] walks the pattern level by level and reads what a level
+//! needs for all of its entities at once, so the number of SQL queries grows
+//! with the depth of the pattern, not with the number of entities.
+//! [`Puller::entity`] then builds the maps from memory.
+
 use crate::error::MentatError;
-use crate::functions::store_management::{get_schema_for_store, quote_ident};
-use pgrx::datum::DatumWithOid;
+use crate::functions::compile::Compiler;
+use crate::functions::limits;
+use crate::functions::query::{
+    resolve_schema_prefix, resolve_store_id, select_cached, TemporalOption,
+};
+use crate::functions::term::Term;
+use crate::functions::value::{Scalar, Style, Ty};
 use pgrx::prelude::*;
 use pgrx::spi::SpiClient;
 use pgrx::JsonB;
-use serde_json::json;
-use std::collections::{HashMap, HashSet};
-
-// ---------------------------------------------------------------------------
-// Store ID resolution
-// ---------------------------------------------------------------------------
-
-/// Get store_id from a PostgreSQL schema name (e.g. "mentat" -> 0, "mentat_foo" -> lookup).
-/// This mirrors the logic in transact.rs but is local to pull.
-fn get_store_id_from_schema(schema: &str) -> Result<i64, PullError> {
-    let schema = schema.trim_matches('"');
-    let store_name = if schema == "mentat" {
-        "default"
-    } else if let Some(name) = schema.strip_prefix("mentat_") {
-        name
-    } else {
-        return Err(MentatError::InvalidStoreName {
-            store_name: schema.to_string(),
-            reason: "Schema must be 'mentat' or 'mentat_*'".to_string(),
-        }
-        .into());
-    };
-
-    let store_id: Option<i64> = crate::functions::query::select_one_i64_ro(
-        "SELECT store_id FROM mentat.stores WHERE store_name = $1",
-        &[DatumWithOid::from(store_name)],
-    );
-
-    store_id.ok_or_else(|| {
-        MentatError::StoreNotFound {
-            store_name: store_name.to_string(),
-        }
-        .into()
-    })
-}
-
-// ---------------------------------------------------------------------------
-// UNION ALL query builders for type-specific tables
-// ---------------------------------------------------------------------------
-
-/// The basis a pull reads (`None` = current state, the `current_<type>`
-/// projection): as of tx `as_of` and/or only what was transacted after
-/// `since`, with Datomic's meaning (see [`basis_table`]). Set for the
-/// duration of one `pull` call by [`with_basis`]; every pull read goes
-/// through [`basis_table`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PullBasis {
-    as_of: Option<i64>,
-    since: Option<i64>,
-}
-
-thread_local! {
-    static PULL_BASIS: std::cell::Cell<Option<PullBasis>> = const { std::cell::Cell::new(None) };
-}
-
-/// Run `f` with the pull basis set, restoring the previous one after (pull
-/// may run re-entrantly via `edn_q`'s find-pull).
-fn with_basis<T>(basis: Option<PullBasis>, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<PullBasis>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            PULL_BASIS.with(|b| b.set(self.0));
-        }
-    }
-    let _restore = Restore(PULL_BASIS.with(|b| b.replace(basis)));
-    f()
-}
-
-/// Parse `{"asOf": T}` / `{"since": S}` pull options (edn_q's temporal keys;
-/// both together are `S < tx <= T`).
-fn basis_from_options(options: &serde_json::Value) -> Result<Option<PullBasis>, PullError> {
-    let get = |k: &str| match options.get(k) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(v) => v.as_i64().map(Some).ok_or_else(|| -> PullError {
-            format!(":db.error/invalid-pull-options \"{k}\" must be an integer tx id, got {v}")
-                .into()
-        }),
-    };
-    if !options.is_object() && !options.is_null() {
-        return Err(":db.error/invalid-pull-options options must be a JSON object".into());
-    }
-    // An unknown key (e.g. time-travel.md's old `as_of` spelling) would
-    // otherwise pull current values silently.
-    for k in options.as_object().into_iter().flat_map(|o| o.keys()) {
-        match k.as_str() {
-            "asOf" | "since" => {}
-            "history" => {
-                return Err(
-                    ":db.error/invalid-pull-options \"history\" does not apply to \
-                            pull (a pull shows one basis, not the log); use edn_q with a \
-                            [?e ?a ?v ?tx ?added] pattern"
-                        .into(),
-                )
-            }
-            other => {
-                return Err(format!(
-                ":db.error/invalid-pull-options unknown option \"{other}\" (expected asOf, since)"
-            )
-                .into())
-            }
-        }
-    }
-    // Both: Datomic's `(since (as-of db T) S)`.
-    let (as_of, since) = (get("asOf")?, get("since")?);
-    Ok((as_of.is_some() || since.is_some()).then_some(PullBasis { as_of, since }))
-}
-
-/// The table (or subquery) of live `(store_id, e, a, v, tx)` rows for value
-/// type `ty` (`ref`, `text`, ...) under schema `tables_schema` (the pulled
-/// store's schema, quoted) on the current pull basis, with Datomic's meaning (edn_q's
-/// rule, issue #364). As of T: the assertions with tx <= T that no
-/// retraction with a later tx <= T cancels. Since S: the current datoms
-/// transacted after S. Both: the as-of rule with tx > S too.
-fn basis_table(tables_schema: &str, ty: &str) -> String {
-    let basis = PULL_BASIS.with(|b| b.get());
-    live_table(
-        tables_schema,
-        ty,
-        basis.and_then(|b| b.as_of),
-        basis.and_then(|b| b.since),
-    )
-}
-
-/// [`basis_table`] for an explicit basis: the live `(store_id, e, a, v, tx)`
-/// rows of type `ty` under `tables_schema` as of `as_of` and/or since
-/// `since` (both `None`: the `current_<type>` projection). Shared with
-/// edn_q's `:in` lookup refs, which resolve on the query's basis.
-pub(crate) fn live_table(
-    tables_schema: &str,
-    ty: &str,
-    as_of: Option<i64>,
-    since: Option<i64>,
-) -> String {
-    let (log, cur) = (
-        format!("{tables_schema}.datoms_{ty}_new"),
-        format!("{tables_schema}.current_{ty}"),
-    );
-    match (as_of, since) {
-        (None, None) => cur,
-        (None, Some(s)) => format!("(SELECT store_id, e, a, v, tx FROM {cur} WHERE tx > {s})"),
-        (as_of, since) => {
-            let t = as_of.unwrap_or(i64::MAX);
-            let lower = since
-                .map(|s| format!(" AND g.tx > {s}"))
-                .unwrap_or_default();
-            format!(
-                "(SELECT g.store_id, g.e, g.a, g.v, g.tx FROM {log} g \
-                 WHERE g.added AND g.tx <= {t}{lower} AND NOT EXISTS (SELECT 1 FROM {log} r \
-                 WHERE r.store_id = g.store_id AND r.e = g.e AND r.a = g.a AND r.v = g.v \
-                 AND NOT r.added AND r.tx > g.tx AND r.tx <= {t}))"
-            )
-        }
-    }
-}
-
-/// Build a UNION ALL query across all type-specific tables that returns rows
-/// in the same column layout as the old wide datoms table:
-///   (value_type_tag, v_ref, v_bool, v_long, v_double, v_text, v_keyword,
-///    v_instant_micros, v_uuid_text, v_bytes)
-///
-/// Each sub-query filters by store_id and applies the given WHERE clause suffix
-/// (which should reference `e`, `a`, `added` etc.).
-///
-/// `extra_select_prefix` allows prepending columns (e.g., "e, " for multi-entity queries).
-/// `where_clause` is the filter applied to each sub-select (excluding store_id which is always added).
-fn build_union_all_datoms_query(
-    db_schema: &str,
-    store_id: i64,
-    extra_select_prefix: &str,
-    where_clause: &str,
-    order_clause: &str,
-) -> String {
-    // pull resolves CURRENT attribute values. In the append-only model the
-    // log retains every historical assertion plus its later retraction, so a
-    // `... added = true` scan of the log would return superseded and
-    // retracted values. Read the current-state projection
-    // (mentat.current_<type>) instead: it holds exactly the live datoms, has
-    // no `added` column, and is maintained in lock-step with the log.
-    // Callers still pass `added = true` for the legacy log shape, so strip
-    // that predicate (invalid against the projection, which has no `added`).
-    let whr = sanitize_added_predicate(where_clause);
-    // Every arm's tag must be cast to ::SMALLINT. Casting only the first arm
-    // does NOT force the UNION column type: Postgres resolves the common type
-    // across ALL arms, and untyped integer literals elsewhere promote the
-    // result to INTEGER. That produced 'integer (Oid 23) is not compatible
-    // with Rust type i16' at row.get::<i16>() time in pull_wildcard and
-    // friends. Cast per-arm, defensively.
-    format!(
-        "SELECT * FROM (\
-            SELECT {pfx}{ref_tag}::SMALLINT AS value_type_tag, \
-                   v AS v_ref, NULL::BOOLEAN AS v_bool, NULL::BIGINT AS v_long, \
-                   NULL::DOUBLE PRECISION AS v_double, NULL::TEXT AS v_text, \
-                   NULL::TEXT AS v_keyword, \
-                   NULL::BIGINT AS v_instant_micros, NULL::TEXT AS v_uuid, NULL::BYTEA AS v_bytes \
-            FROM {t_ref} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-            UNION ALL \
-            SELECT {pfx}{bool_tag}::SMALLINT, \
-                   NULL, v, NULL, NULL, NULL, NULL, NULL, NULL, NULL \
-            FROM {t_boolean} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-            UNION ALL \
-            SELECT {pfx}{long_tag}::SMALLINT, \
-                   NULL, NULL, v, NULL, NULL, NULL, NULL, NULL, NULL \
-            FROM {t_long} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-            UNION ALL \
-            SELECT {pfx}{double_tag}::SMALLINT, \
-                   NULL, NULL, NULL, v, NULL, NULL, NULL, NULL, NULL \
-            FROM {t_double} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-            UNION ALL \
-            SELECT {pfx}{instant_tag}::SMALLINT, \
-                   NULL, NULL, NULL, NULL, NULL, NULL, \
-                   {instant_micros}, NULL, NULL \
-            FROM {t_instant} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-            UNION ALL \
-            SELECT {pfx}{text_tag}::SMALLINT, \
-                   NULL, NULL, NULL, NULL, v, NULL, NULL, NULL, NULL \
-            FROM {t_text} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-            UNION ALL \
-            SELECT {pfx}{kw_tag}::SMALLINT, \
-                   NULL, NULL, NULL, NULL, NULL, v, NULL, NULL, NULL \
-            FROM {t_keyword} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-            UNION ALL \
-            SELECT {pfx}{uuid_tag}::SMALLINT, \
-                   NULL, NULL, NULL, NULL, NULL, NULL, NULL, v::TEXT, NULL \
-            FROM {t_uuid} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-            UNION ALL \
-            SELECT {pfx}{bytes_tag}::SMALLINT, \
-                   NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, v \
-            FROM {t_bytes} AS _t \
-            WHERE store_id = {sid} AND {whr} \
-        ) AS _datoms {order}",
-        pfx = extra_select_prefix,
-        t_ref = basis_table(db_schema, "ref"),
-        t_boolean = basis_table(db_schema, "boolean"),
-        t_long = basis_table(db_schema, "long"),
-        t_double = basis_table(db_schema, "double"),
-        t_instant = basis_table(db_schema, "instant"),
-        t_text = basis_table(db_schema, "text"),
-        t_keyword = basis_table(db_schema, "keyword"),
-        t_uuid = basis_table(db_schema, "uuid"),
-        t_bytes = basis_table(db_schema, "bytes"),
-        sid = store_id,
-        whr = whr,
-        order = order_clause,
-        ref_tag = type_tag::REF,
-        bool_tag = type_tag::BOOLEAN,
-        long_tag = type_tag::LONG,
-        double_tag = type_tag::DOUBLE,
-        instant_tag = type_tag::INSTANT,
-        instant_micros = crate::types::instant::sql_micros_from_instant("v"),
-        text_tag = type_tag::STRING,
-        kw_tag = type_tag::KEYWORD,
-        uuid_tag = type_tag::UUID,
-        bytes_tag = type_tag::BYTES,
-    )
-}
-
-/// Strip an `added = true` predicate (in its common forms) from a where
-/// clause built for the legacy log tables, so the same clause is valid
-/// against the current-state projection (which has no `added` column).
-/// Leaves all other predicates intact. If removing the predicate would
-/// leave an empty clause, returns `true` so the WHERE stays well-formed.
-fn sanitize_added_predicate(where_clause: &str) -> String {
-    let mut s = where_clause.to_string();
-    for pat in [
-        "",
-        " AND added = true",
-        "d.added = true AND ",
-        "added = true AND ",
-        "d.added = true",
-        "added = true",
-    ] {
-        s = s.replace(pat, "");
-    }
-    let trimmed = s
-        .trim()
-        .trim_end_matches("AND")
-        .trim_start_matches("AND")
-        .trim();
-    if trimmed.is_empty() {
-        "true".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Schema cache — loaded once per pull call to eliminate repeated SPI lookups
-// ---------------------------------------------------------------------------
-
-/// Cached schema information for an attribute, loaded in bulk.
-#[derive(Debug, Clone)]
-#[expect(
-    dead_code,
-    reason = "All fields populated during load; not all read yet"
-)]
-struct SchemaAttrInfo {
-    entid: i64,
-    ident: String,
-    cardinality: String,
-    is_component: bool,
-}
-
-/// A cache of all schema attributes, keyed by ident.
-/// Loaded with a single SPI query at the start of a pull call.
-struct SchemaCache {
-    by_ident: HashMap<String, SchemaAttrInfo>,
-    /// Reverse lookup: entid -> ident. Used to render ref values as their
-    /// `:db/ident` keyword (e.g. `:db.type/ref`) instead of a raw entid,
-    /// matching Datomic's `d/entity` display.
-    ident_by_entid: HashMap<i64, String>,
-}
-
-impl SchemaCache {
-    /// Load all schema attributes in one query from the given store schema.
-    fn load(client: &SpiClient<'_>, db_schema: &str) -> Result<Self, PullError> {
-        let query = format!(
-            "SELECT entid, ident, cardinality::TEXT, component \
-             FROM {}.schema",
-            db_schema
-        );
-        let mut by_ident = HashMap::new();
-        let mut ident_by_entid = HashMap::new();
-        for row in client.select(&query, None, &[])? {
-            let entid: i64 = row.get(1)?.ok_or("Missing entid in schema")?;
-            let ident: String = row.get(2)?.ok_or("Missing ident in schema")?;
-            let cardinality: String = row.get(3)?.ok_or("Missing cardinality in schema")?;
-            let is_component: bool = row.get(4)?.unwrap_or(false);
-            by_ident.insert(
-                ident.clone(),
-                SchemaAttrInfo {
-                    entid,
-                    ident: ident.clone(),
-                    cardinality,
-                    is_component,
-                },
-            );
-            ident_by_entid.insert(entid, ident);
-        }
-        Ok(SchemaCache {
-            by_ident,
-            ident_by_entid,
-        })
-    }
-
-    #[expect(dead_code, reason = "Public API for attribute lookup by ident")]
-    fn get(&self, ident: &str) -> Option<&SchemaAttrInfo> {
-        self.by_ident.get(ident)
-    }
-
-    fn cardinality(&self, ident: &str) -> String {
-        self.by_ident
-            .get(ident)
-            .map(|a| a.cardinality.clone())
-            .unwrap_or_else(|| "one".to_string())
-    }
-
-    /// Resolve a ref-target entid to its `:db/ident` keyword, if the target
-    /// is a named schema entity. Returns `None` for refs to user-level entities
-    /// (which should render as `{":db/id": N}`).
-    fn ident_for_entid(&self, entid: i64) -> Option<&str> {
-        self.ident_by_entid.get(&entid).map(String::as_str)
-    }
-}
-
-use crate::types::constants::type_tag;
+use serde_json::{json, Value as Json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Default limit for cardinality-many results (Datomic default is 1000).
 const DEFAULT_MANY_LIMIT: usize = 1000;
 
-/// Maximum recursion depth to prevent runaway queries.
-const MAX_RECURSION_DEPTH: usize = 100;
+/// The most entities one pulled entity can expand to.  Recursion over a graph
+/// follows every path, and the paths can grow without end.
+const MAX_EXPANSIONS: usize = 1_000_000;
 
 // ---------------------------------------------------------------------------
 // Pull pattern AST
 // ---------------------------------------------------------------------------
 
+/// An attribute of a pull pattern and its options.
+#[derive(Debug, Clone)]
+struct AttrSpec {
+    /// As the user wrote it: the key in the result, unless renamed.
+    ident: String,
+    /// True if this is a reverse lookup (underscore prefix on name).
+    reverse: bool,
+    /// The forward ident used for schema lookups when `reverse` is true.
+    forward_ident: String,
+    rename: Option<String>,
+    default: Option<edn::Value>,
+    limit: Option<LimitSpec>,
+}
+
+impl AttrSpec {
+    fn key(&self) -> &str {
+        self.rename.as_deref().unwrap_or(&self.ident)
+    }
+
+    fn limit(&self) -> usize {
+        match self.limit {
+            Some(LimitSpec::Count(n)) => n,
+            Some(LimitSpec::Unlimited) => usize::MAX,
+            None => DEFAULT_MANY_LIMIT,
+        }
+    }
+}
+
 /// A single element in a pull pattern.
 #[derive(Debug, Clone)]
 enum PullAttrSpec {
-    /// Simple keyword attribute, e.g. `:person/name`
-    Attribute {
-        ident: String,
-        /// True if this is a reverse lookup (underscore prefix on name).
-        reverse: bool,
-        /// The forward ident used for schema lookups when `reverse` is true.
-        forward_ident: String,
-        rename: Option<String>,
-        default: Option<serde_json::Value>,
-        limit: Option<LimitSpec>,
-    },
-    /// Map specification for following refs, e.g. `{:person/friends [:person/name]}`
-    MapSpec {
-        ident: String,
-        reverse: bool,
-        forward_ident: String,
-        sub_pattern: Vec<PullAttrSpec>,
-        rename: Option<String>,
-        limit: Option<LimitSpec>,
-    },
-    /// Recursive specification, e.g. `{:person/friends ...}` or `{:person/friends 6}`
-    RecursiveSpec {
-        ident: String,
-        reverse: bool,
-        forward_ident: String,
-        depth: RecursionDepth,
-        rename: Option<String>,
-    },
-    /// Wildcard `*` — pull all attributes.
+    /// An attribute, e.g. `:person/name` or `(:person/name :as "Name")`.
+    Attribute(AttrSpec),
+    /// Follow a ref, e.g. `{:person/friends [:person/name]}`.
+    MapSpec(AttrSpec, Vec<PullAttrSpec>),
+    /// Follow a ref with the pattern this stands in, e.g. `{:person/friends
+    /// ...}` or `{:person/friends 6}`.
+    RecursiveSpec(AttrSpec, RecursionDepth),
+    /// Wildcard `*`: every attribute.
     Wildcard,
+}
+
+impl PullAttrSpec {
+    fn attr(&self) -> Option<&AttrSpec> {
+        match self {
+            PullAttrSpec::Attribute(a)
+            | PullAttrSpec::MapSpec(a, _)
+            | PullAttrSpec::RecursiveSpec(a, _) => Some(a),
+            PullAttrSpec::Wildcard => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -442,8 +102,54 @@ enum RecursionDepth {
 type PullError = Box<dyn std::error::Error + Send + Sync>;
 
 // ---------------------------------------------------------------------------
-// Public entry point
+// SQL functions
 // ---------------------------------------------------------------------------
+
+/// The options of a pull: edn_q's temporal keys and `"tagged"`.
+fn parse_options(options: &Json) -> Result<(TemporalOption, Style), PullError> {
+    let invalid = |message: String| -> PullError {
+        format!(":db.error/invalid-pull-options {message}").into()
+    };
+    let mut temporal = TemporalOption::default();
+    let mut style = Style::Pull;
+    if options.is_null() {
+        return Ok((temporal, style));
+    }
+    let Some(options) = options.as_object() else {
+        return Err(invalid("options must be a JSON object".to_string()));
+    };
+    for (k, v) in options {
+        match (k.as_str(), v) {
+            (_, Json::Null) => {}
+            ("asOf" | "since", v) => {
+                let t = v
+                    .as_i64()
+                    .ok_or_else(|| invalid(format!("\"{k}\" must be an integer tx id, got {v}")))?;
+                if k == "asOf" {
+                    temporal.as_of = Some(t);
+                } else {
+                    temporal.since = Some(t);
+                }
+            }
+            ("tagged", Json::Bool(false)) => {}
+            ("tagged", Json::Bool(true)) => style = Style::Tagged,
+            ("tagged", v) => return Err(invalid(format!("\"tagged\" must be a boolean, got {v}"))),
+            ("history", _) => {
+                return Err(invalid(
+                    "\"history\" does not apply to pull (a pull shows one basis, not the log); \
+                     use edn_q with a [?e ?a ?v ?tx ?added] pattern"
+                        .to_string(),
+                ))
+            }
+            (other, _) => {
+                return Err(invalid(format!(
+                    "unknown option \"{other}\" (expected asOf, since, tagged)"
+                )))
+            }
+        }
+    }
+    Ok((temporal, style))
+}
 
 /// Pull entity data using a pull pattern.
 ///
@@ -452,7 +158,7 @@ type PullError = Box<dyn std::error::Error + Send + Sync>;
 ///   - Wildcard: `[*]`
 ///   - Nested/map specs: `[{:person/friends [:person/name]}]`
 ///   - Reverse lookups: `[:person/_friends]`
-///   - Recursion: `[{:person/friends ...}]` or `[{:person/friends 6}]`
+///   - Recursion: `[:person/name {:person/friends ...}]` or `{:person/friends 6}`
 ///   - Limits: `[(:person/friends :limit 5)]`
 ///   - Defaults: `[(:person/email :default "none")]`
 ///   - Rename: `[(:person/name :as "Name")]`
@@ -466,21 +172,18 @@ pub fn mentat_pull(pattern: &str, entity_id: i64) -> Result<JsonB, PullError> {
 /// basis. `options` takes edn_q's temporal keys: `{"asOf": T}` pulls the state
 /// after tx T, `{"since": S}` only the current datoms transacted after S, both
 /// the assertions with S < tx <= T not retracted by T; `{}` is the current
-/// state. (New in 1.18.0; before it pull always read current
-/// state.)
+/// state. `{"tagged": true}` returns values with their types, as in edn_q.
 #[pg_extern(name = "edn_pull")]
 pub fn mentat_pull_with_options(
     pattern: &str,
     entity_id: i64,
     options: JsonB,
 ) -> Result<JsonB, PullError> {
-    let basis = basis_from_options(&options.0)?;
-    with_basis(basis, || pull("default", pattern, entity_id))
+    pull_with_options("default", pattern, entity_id, options)
 }
 
-/// `pull(store, pattern, entity_id, options)`: [`pull`] on a historical basis,
-/// with [`mentat_pull_with_options`]'s options. edn_q's find-pull on a named
-/// store calls it under an asOf / since query.
+/// `pull(store, pattern, entity_id, options)`: [`pull`] with
+/// [`mentat_pull_with_options`]'s options.
 #[pg_extern(name = "pull")]
 pub fn pull_with_options(
     store: &str,
@@ -488,8 +191,11 @@ pub fn pull_with_options(
     entity_id: i64,
     options: JsonB,
 ) -> Result<JsonB, PullError> {
-    let basis = basis_from_options(&options.0)?;
-    with_basis(basis, || pull(store, pattern, entity_id))
+    limits::run(|| {
+        let (temporal, style) = parse_options(&options.0)?;
+        let mut maps = pull_entities(store, pattern, &[entity_id], &temporal, style)?;
+        Ok(JsonB(maps.pop().unwrap_or(Json::Null)))
+    })
 }
 
 /// Pull entity data using a pull pattern from a named store.
@@ -502,59 +208,15 @@ pub fn pull_with_options(
 /// ```
 #[pg_extern]
 pub fn pull(store: &str, pattern: &str, entity_id: i64) -> Result<JsonB, PullError> {
-    let db_schema = quote_ident(&get_schema_for_store(store));
-    let store_id = get_store_id_from_schema(&db_schema)?;
-    let parsed = edn::parse::value(pattern).map_err(|e| -> PullError {
-        MentatError::InvalidPullPattern {
-            message: format!(
-                "Failed to parse pull pattern as EDN: {e}. \
-                 Expected a vector like [:person/name :person/age] or [*]."
-            ),
-        }
-        .into()
-    })?;
-    let pattern_value = parsed.without_spans();
-
-    let specs = match &pattern_value {
-        edn::Value::Vector(items) => parse_pull_pattern(items)?,
-        _ => return Err(MentatError::InvalidPullPattern {
-            message: "Pull pattern must be a vector. \
-                      Expected: [:person/name :person/age] or [*] or [{:person/friends [:person/name]}]. \
-                      Got a non-vector EDN value.".to_string(),
-        }.into()),
-    };
-
-    let mut result_map = serde_json::Map::new();
-    result_map.insert(":db/id".to_string(), json!(entity_id));
-
-    let mut visited = HashSet::new();
-    visited.insert(entity_id);
-
-    Spi::connect(|client| {
-        let schema = SchemaCache::load(&client, &db_schema)?;
-        execute_pull(
-            &client,
-            &schema,
-            &db_schema,
-            store_id,
-            entity_id,
-            &specs,
-            &mut result_map,
-            &mut visited,
-            0,
-        )
-    })?;
-
-    Ok(JsonB(serde_json::Value::Object(result_map)))
+    pull_with_options(store, pattern, entity_id, JsonB(Json::Null))
 }
 
 /// Pull entity data for multiple entities using a pull pattern.
 ///
-/// This is the batched counterpart to `edn_pull`. Instead of pulling one entity
-/// at a time (N+1 queries), this function batches attribute lookups for all entities,
-/// resulting in significantly fewer database round-trips.
+/// This is the batched counterpart to `edn_pull`: a level of the pattern is
+/// read with the same few queries for one entity or for thousands.
 ///
-/// Returns a JSONB array with one result per entity ID.
+/// Returns a JSONB array with one result per entity ID, in their order.
 ///
 /// Example:
 /// ```sql
@@ -575,300 +237,60 @@ pub fn mentat_pull_many(pattern: &str, entity_ids: Vec<i64>) -> Result<JsonB, Pu
 /// ```
 #[pg_extern]
 pub fn pull_many(store: &str, pattern: &str, entity_ids: Vec<i64>) -> Result<JsonB, PullError> {
-    let db_schema = quote_ident(&get_schema_for_store(store));
-    let store_id = get_store_id_from_schema(&db_schema)?;
-    let parsed = edn::parse::value(pattern).map_err(|e| -> PullError {
-        MentatError::InvalidPullPattern {
-            message: format!(
-                "Failed to parse pull pattern as EDN: {e}. \
-                 Expected a vector like [:person/name :person/age] or [*]."
-            ),
-        }
-        .into()
-    })?;
-    let pattern_value = parsed.without_spans();
-
-    let specs = match &pattern_value {
-        edn::Value::Vector(items) => parse_pull_pattern(items)?,
-        _ => {
-            return Err(MentatError::InvalidPullPattern {
-                message: "Pull pattern must be a vector.".to_string(),
-            }
-            .into())
-        }
-    };
-
-    let has_wildcard = specs.iter().any(|s| matches!(s, PullAttrSpec::Wildcard));
-    let has_map_or_recursive = specs.iter().any(|s| {
-        matches!(
-            s,
-            PullAttrSpec::MapSpec { .. } | PullAttrSpec::RecursiveSpec { .. }
-        )
-    });
-
-    // For simple patterns (no wildcard, no map specs, no recursion), use a
-    // batched query that fetches all entities' attributes in one round-trip.
-    if !has_wildcard && !has_map_or_recursive {
-        return pull_many_batched(&db_schema, store_id, &specs, &entity_ids);
-    }
-
-    // For complex patterns, fall back to per-entity pull (still sharing one SPI connection).
-    let mut results = Vec::with_capacity(entity_ids.len());
-
-    Spi::connect(|client| {
-        let schema = SchemaCache::load(&client, &db_schema)?;
-        for &eid in &entity_ids {
-            let mut result_map = serde_json::Map::new();
-            result_map.insert(":db/id".to_string(), json!(eid));
-            let mut visited = HashSet::new();
-            visited.insert(eid);
-            execute_pull(
-                &client,
-                &schema,
-                &db_schema,
-                store_id,
-                eid,
-                &specs,
-                &mut result_map,
-                &mut visited,
-                0,
-            )?;
-            results.push(serde_json::Value::Object(result_map));
-        }
-        Ok::<(), PullError>(())
-    })?;
-
-    Ok(JsonB(serde_json::Value::Array(results)))
+    limits::run(|| {
+        let now = TemporalOption::default();
+        let maps = pull_entities(store, pattern, &entity_ids, &now, Style::Pull)?;
+        Ok(JsonB(Json::Array(maps)))
+    })
 }
 
-/// Batched pull for simple attribute-only patterns.
-///
-/// Fetches all requested attributes for all entities in a single SQL query
-/// using `WHERE d.e IN (...)`, then groups the results client-side.
-/// This eliminates the N+1 query problem when pulling many entities.
-///
-/// Component ref attributes are automatically expanded by issuing a second
-/// batched query for referenced component entities.
-fn pull_many_batched(
-    db_schema: &str,
-    store_id: i64,
-    specs: &[PullAttrSpec],
-    entity_ids: &[i64],
-) -> Result<JsonB, PullError> {
-    if entity_ids.is_empty() {
-        return Ok(JsonB(json!([])));
-    }
-
-    // Collect the idents we need.
-    let mut ident_list: Vec<String> = Vec::new();
-    let mut spec_map: HashMap<String, &PullAttrSpec> = HashMap::new();
-    for spec in specs {
-        if let PullAttrSpec::Attribute { forward_ident, .. } = spec {
-            ident_list.push(forward_ident.clone());
-            spec_map.insert(forward_ident.clone(), spec);
-        }
-    }
-
-    // Build per-entity result maps.
-    let mut results_by_eid: HashMap<i64, serde_json::Map<String, serde_json::Value>> =
-        HashMap::with_capacity(entity_ids.len());
-    for &eid in entity_ids {
-        let mut m = serde_json::Map::new();
-        m.insert(":db/id".to_string(), json!(eid));
-        results_by_eid.insert(eid, m);
-    }
-
-    // Build the IN clause from entity IDs (integers, safe from injection).
-    let eid_csv: String = entity_ids
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-
-    // Build the IN clause for idents (escape single quotes for safety).
-    let ident_csv: String = ident_list
-        .iter()
-        .map(|s| format!("'{}'", s.replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",");
-
-    Spi::connect(|client| {
-        let datoms_subquery = build_union_all_datoms_query(
-            db_schema,
-            store_id,
-            "e, a, ",
-            &format!("e IN ({eid_csv}) AND added = true"),
-            "",
-        );
-        let query = format!(
-            "SELECT d.e, s.ident, s.cardinality::TEXT, s.component, d.value_type_tag, \
-                    d.v_ref, d.v_bool, d.v_long, d.v_double, \
-                    d.v_text, d.v_keyword, \
-                    d.v_instant_micros, d.v_uuid, d.v_bytes \
-             FROM ({datoms_subquery}) AS d \
-             JOIN {schema}.schema s ON d.a = s.entid \
-             WHERE s.ident IN ({ident_csv}) \
-             ORDER BY d.e, s.ident",
-            schema = db_schema
-        );
-
-        // Track component ref IDs for a second-pass expansion.
-        struct PendingComponentRef {
-            parent_eid: i64,
-            output_key: String,
-            cardinality: String,
-            ref_id: i64,
-        }
-        let mut pending_components: Vec<PendingComponentRef> = Vec::new();
-
-        for row in client.select(&query, None, &[])? {
-            let eid: i64 = row.get(1)?.ok_or("Missing entity id")?;
-            let ident: String = row.get(2)?.ok_or("Missing ident")?;
-            let cardinality: String = row.get(3)?.ok_or("Missing cardinality")?;
-            let is_component: bool = row.get(4)?.unwrap_or(false);
-            let v_type_tag: i16 = row.get(5)?.ok_or("Missing type tag")?;
-
-            let (decoded_val, ref_id) = decode_row_typed_value(&row, v_type_tag, 6)?;
-
-            // Determine the output key (handle :as renames).
-            let output_key = if let Some(spec) = spec_map.get(&ident) {
-                if let PullAttrSpec::Attribute {
-                    rename,
-                    forward_ident,
-                    ..
-                } = spec
-                {
-                    rename.as_deref().unwrap_or(forward_ident).to_string()
-                } else {
-                    ident.clone()
-                }
-            } else {
-                ident.clone()
-            };
-
-            if v_type_tag == type_tag::REF {
-                let rid = ref_id.ok_or("Missing ref ID")?;
-                if is_component {
-                    // Defer component expansion to a batched second pass.
-                    pending_components.push(PendingComponentRef {
-                        parent_eid: eid,
-                        output_key,
-                        cardinality,
-                        ref_id: rid,
-                    });
-                } else {
-                    let ref_obj = json!({":db/id": rid});
-                    if let Some(result_map) = results_by_eid.get_mut(&eid) {
-                        insert_value(result_map, &output_key, ref_obj, &cardinality);
-                    }
-                }
-            } else {
-                if let Some(result_map) = results_by_eid.get_mut(&eid) {
-                    insert_value(result_map, &output_key, decoded_val, &cardinality);
-                }
-            }
-        }
-
-        // Second pass: batch-expand component refs.
-        if !pending_components.is_empty() {
-            let component_ids: HashSet<i64> = pending_components.iter().map(|p| p.ref_id).collect();
-            let comp_eid_csv: String = component_ids
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-
-            let comp_datoms_subquery = build_union_all_datoms_query(
-                db_schema,
-                store_id,
-                "e, a, ",
-                &format!("e IN ({comp_eid_csv}) AND added = true"),
-                "",
-            );
-            let comp_query = format!(
-                "SELECT d.e, s.ident, s.cardinality::TEXT, s.component, d.value_type_tag, \
-                        d.v_ref, d.v_bool, d.v_long, d.v_double, \
-                        d.v_text, d.v_keyword, \
-                        d.v_instant_micros, d.v_uuid, d.v_bytes \
-                 FROM ({comp_datoms_subquery}) AS d \
-                 JOIN {schema}.schema s ON d.a = s.entid \
-                 ORDER BY d.e, s.ident",
-                schema = db_schema
-            );
-
-            // Build sub-maps for each component entity.
-            let mut comp_maps: HashMap<i64, serde_json::Map<String, serde_json::Value>> =
-                HashMap::new();
-            for &cid in &component_ids {
-                let mut m = serde_json::Map::new();
-                m.insert(":db/id".to_string(), json!(cid));
-                comp_maps.insert(cid, m);
-            }
-
-            for row in client.select(&comp_query, None, &[])? {
-                let cid: i64 = row.get(1)?.ok_or("Missing entity id")?;
-                let c_ident: String = row.get(2)?.ok_or("Missing ident")?;
-                let c_cardinality: String = row.get(3)?.ok_or("Missing cardinality")?;
-                let c_type_tag: i16 = row.get(5)?.ok_or("Missing type tag")?;
-                let (c_decoded, c_ref_id) = decode_row_typed_value(&row, c_type_tag, 6)?;
-
-                let value = if c_type_tag == type_tag::REF {
-                    let rid = c_ref_id.ok_or("Missing ref ID")?;
-                    json!({":db/id": rid})
-                } else {
-                    c_decoded
-                };
-
-                if let Some(cm) = comp_maps.get_mut(&cid) {
-                    insert_value(cm, &c_ident, value, &c_cardinality);
-                }
-            }
-
-            // Attach expanded component maps to parent results.
-            for pc in &pending_components {
-                if let Some(parent_map) = results_by_eid.get_mut(&pc.parent_eid) {
-                    let comp_val = comp_maps
-                        .get(&pc.ref_id)
-                        .map(|m| serde_json::Value::Object(m.clone()))
-                        .unwrap_or_else(|| json!({":db/id": pc.ref_id}));
-                    insert_value(parent_map, &pc.output_key, comp_val, &pc.cardinality);
-                }
-            }
-        }
-
-        // Apply defaults for missing attributes.
-        for spec in specs {
-            if let PullAttrSpec::Attribute {
-                forward_ident,
-                rename,
-                default: Some(def),
-                ..
-            } = spec
-            {
-                let output_key = rename.as_deref().unwrap_or(forward_ident);
-                for result_map in results_by_eid.values_mut() {
-                    if !result_map.contains_key(output_key) {
-                        result_map.insert(output_key.to_string(), def.clone());
-                    }
-                }
-            }
-        }
-
-        Ok::<(), PullError>(())
+/// Pull `pattern` on each of `ids`, on the given basis; also edn_q's
+/// find-pull.
+pub(crate) fn pull_entities(
+    store: &str,
+    pattern: &str,
+    ids: &[i64],
+    temporal: &TemporalOption,
+    style: Style,
+) -> Result<Vec<Json>, PullError> {
+    let invalid =
+        |message: String| -> PullError { MentatError::InvalidPullPattern { message }.into() };
+    let parsed = edn::parse::value(pattern).map_err(|e| {
+        invalid(format!(
+            "Failed to parse pull pattern as EDN: {e}. \
+             Expected a vector like [:person/name :person/age] or [*]."
+        ))
     })?;
-
-    // Preserve input order.
-    let results: Vec<serde_json::Value> = entity_ids
-        .iter()
-        .map(|eid| {
-            results_by_eid
-                .remove(eid)
-                .map(serde_json::Value::Object)
-                .unwrap_or_else(|| json!({":db/id": eid}))
+    let edn::Value::Vector(items) = parsed.without_spans() else {
+        return Err(invalid(
+            "Pull pattern must be a vector. Expected: [:person/name :person/age] or [*] or \
+             [{:person/friends [:person/name]}]. Got a non-vector EDN value."
+                .to_string(),
+        ));
+    };
+    let pattern = parse_pull_pattern(&items)?;
+    let wildcard = [PullAttrSpec::Wildcard];
+    let prefix = resolve_schema_prefix(store);
+    let store_id = resolve_store_id(&prefix)?;
+    let mut puller = Puller {
+        compiler: Compiler::new(&prefix, store, store_id, temporal, &[]),
+        style,
+        wildcard: &wildcard,
+        attrs: HashMap::new(),
+        by_ident: HashMap::new(),
+        forward: HashMap::new(),
+        reverse: HashMap::new(),
+        idents: HashMap::new(),
+    };
+    Spi::connect(|client| puller.fetch(client, &pattern, ids))?;
+    let left = recursions(&pattern);
+    ids.iter()
+        .map(|id| {
+            let mut expansions = 0;
+            let map = puller.entity(&pattern, &left, *id, &mut Vec::new(), &mut expansions)?;
+            Ok(Json::Object(map))
         })
-        .collect();
-
-    Ok(JsonB(serde_json::Value::Array(results)))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -878,237 +300,156 @@ fn pull_many_batched(
 /// Parse a pull pattern vector into a list of PullAttrSpec.
 fn parse_pull_pattern(items: &[edn::Value]) -> Result<Vec<PullAttrSpec>, PullError> {
     let mut specs = Vec::new();
-
-    for item in items {
+    let mut items = items.iter().peekable();
+    while let Some(item) = items.next() {
         match item {
-            edn::Value::PlainSymbol(ref sym) if sym.name() == "*" => {
+            edn::Value::PlainSymbol(sym) if sym.name() == "*" => {
                 specs.push(PullAttrSpec::Wildcard);
             }
-            edn::Value::Keyword(kw) => {
-                let (ident, reverse, forward_ident) = parse_keyword(kw);
-                specs.push(PullAttrSpec::Attribute {
-                    ident,
-                    reverse,
-                    forward_ident,
-                    rename: None,
-                    default: None,
-                    limit: None,
-                });
-            }
             edn::Value::Map(map) => {
-                // Map spec: {keyword pattern-or-recursion}
                 for (k, v) in map {
-                    let kw = match k {
-                        edn::Value::Keyword(kw) => kw,
-                        _ => return Err(format!(
-                            ":db.error/invalid-pull-pattern Map spec keys must be keyword attributes, \
-                             got: {k}. Expected format: {{:attribute [:sub-pattern]}}",
-                        ).into()),
-                    };
-                    let (ident, reverse, forward_ident) = parse_keyword(kw);
-
-                    match v {
-                        edn::Value::Vector(sub_items) => {
-                            let sub_pattern = parse_pull_pattern(sub_items)?;
-                            specs.push(PullAttrSpec::MapSpec {
-                                ident,
-                                reverse,
-                                forward_ident,
-                                sub_pattern,
-                                rename: None,
-                                limit: None,
-                            });
+                    let attr = parse_attribute(k)?;
+                    specs.push(match v {
+                        edn::Value::Vector(sub) => {
+                            PullAttrSpec::MapSpec(attr, parse_pull_pattern(sub)?)
                         }
-                        edn::Value::PlainSymbol(ref sym) if sym.name() == "..." => {
-                            specs.push(PullAttrSpec::RecursiveSpec {
-                                ident,
-                                reverse,
-                                forward_ident,
-                                depth: RecursionDepth::Unbounded,
-                                rename: None,
-                            });
+                        edn::Value::PlainSymbol(sym) if sym.name() == "..." => {
+                            PullAttrSpec::RecursiveSpec(attr, RecursionDepth::Unbounded)
                         }
-                        edn::Value::Integer(n) => {
-                            let depth = if *n < 0 { 0 } else { *n as usize };
-                            specs.push(PullAttrSpec::RecursiveSpec {
-                                ident,
-                                reverse,
-                                forward_ident,
-                                depth: RecursionDepth::Bounded(depth),
-                                rename: None,
-                            });
-                        }
+                        edn::Value::Integer(n) => PullAttrSpec::RecursiveSpec(
+                            attr,
+                            RecursionDepth::Bounded(usize::try_from(*n).unwrap_or(0)),
+                        ),
                         _ => {
                             return Err(format!(
-                                ":db.error/invalid-pull-pattern Map spec value must be a sub-pattern vector, \
-                                 '...' (unbounded recursion), or integer depth limit, got: {v}. \
+                                ":db.error/invalid-pull-pattern Map spec value must be a \
+                                 sub-pattern vector, '...' (unbounded recursion), or integer \
+                                 depth limit, got: {v}. \
                                  Examples: {{:attr [:sub-attr]}}, {{:attr ...}}, {{:attr 3}}"
                             )
                             .into());
                         }
-                    }
+                    });
                 }
             }
-            edn::Value::Vector(ref inner) if !inner.is_empty() => {
-                // Attribute expression: (keyword :limit N :default V :as "name")
-                // EDN parses (:person/name :limit 5) as a List, but [...] inside a vector
-                // would be a nested vector. In Datomic, attribute expressions are actually
-                // lists. Let's handle both forms.
-                parse_attribute_expression(inner, &mut specs)?;
-            }
-            edn::Value::List(ref inner) if !inner.is_empty() => {
-                let items_vec: Vec<edn::Value> = inner.iter().cloned().collect();
-                parse_attribute_expression(&items_vec, &mut specs)?;
-            }
-            _ => {
-                return Err(format!(
-                    ":db.error/invalid-pull-pattern Unsupported pull pattern element: {item}. \
-                     Valid elements: keyword attributes (:ns/name), wildcard (*), \
-                     map specs ({{:attr [...]}}), or attribute expressions ((:attr :limit N))"
-                )
-                .into());
+            item => {
+                let mut attr = parse_attribute(item)?;
+                // `:attr :as :name`, the form of a pull in :find.
+                if matches!(item, edn::Value::Keyword(_))
+                    && matches!(items.peek(), Some(edn::Value::Keyword(k)) if is_word(k, "as"))
+                {
+                    items.next();
+                    attr.rename = Some(parse_name(items.next())?);
+                }
+                specs.push(PullAttrSpec::Attribute(attr));
             }
         }
     }
-
     Ok(specs)
 }
 
-/// Parse an attribute expression like `(:person/name :limit 5 :default "none" :as "Name")`.
-fn parse_attribute_expression(
-    items: &[edn::Value],
-    specs: &mut Vec<PullAttrSpec>,
-) -> Result<(), PullError> {
-    if items.is_empty() {
-        return Err(
-            ":db.error/invalid-pull-pattern Empty attribute expression. \
-                    Expected: (:attribute :limit N :default V :as \"name\")"
-                .into(),
-        );
-    }
+/// Whether `k` is the keyword `:<word>`, with no namespace.
+fn is_word(k: &edn::symbols::Keyword, word: &str) -> bool {
+    k.namespace().is_none() && k.name() == word
+}
 
-    let kw = match &items[0] {
-        edn::Value::Keyword(kw) => kw,
-        _ => {
-            return Err(format!(
-                ":db.error/invalid-pull-pattern Attribute expression must start with a keyword \
-                 attribute, got: {}. Expected: (:attr-keyword :limit N :default V :as \"name\")",
-                items[0]
-            )
-            .into())
-        }
+/// Parse an attribute: `:person/name`, an expression like `(:person/name
+/// :limit 5 :default "none" :as "Name")`, or its older forms `(limit
+/// :person/name 5)` and `(default :person/name "none")`.
+fn parse_attribute(item: &edn::Value) -> Result<AttrSpec, PullError> {
+    let items: Vec<edn::Value> = match item {
+        edn::Value::Keyword(_) => vec![item.clone()],
+        edn::Value::List(l) => l.iter().cloned().collect(),
+        edn::Value::Vector(v) => v.clone(),
+        _ => Vec::new(),
     };
-    let (ident, reverse, forward_ident) = parse_keyword(kw);
-
-    let mut rename = None;
-    let mut default = None;
-    let mut limit = None;
-
-    // Parse modifier pairs: :limit N, :default V, :as "name"
-    let mut i = 1;
-    while i < items.len() {
-        match &items[i] {
-            edn::Value::Keyword(mod_kw) => {
-                let mod_name = mod_kw.name();
-                match mod_name {
-                    "limit" => {
-                        i += 1;
-                        if i >= items.len() {
-                            return Err(":db.error/invalid-pull-pattern :limit modifier requires \
-                                        a value (integer or nil). Example: (:attr :limit 10)"
-                                .into());
-                        }
-                        limit = Some(parse_limit_value(&items[i])?);
-                    }
-                    "default" => {
-                        i += 1;
-                        if i >= items.len() {
-                            return Err(
-                                ":db.error/invalid-pull-pattern :default modifier requires \
-                                        a value. Example: (:attr :default \"none\")"
-                                    .into(),
-                            );
-                        }
-                        default = Some(edn_to_json(&items[i]));
-                    }
-                    "as" => {
-                        i += 1;
-                        if i >= items.len() {
-                            return Err(":db.error/invalid-pull-pattern :as modifier requires a \
-                                        string value. Example: (:attr :as \"Display Name\")"
-                                .into());
-                        }
-                        match &items[i] {
-                            edn::Value::Text(ref s) => {
-                                rename = Some(s.to_string());
-                            }
-                            _ => {
-                                return Err(":db.error/invalid-pull-pattern :as value must be \
-                                            a string. Example: (:attr :as \"Display Name\")"
-                                    .into())
-                            }
-                        }
-                    }
-                    _ => {
+    match items.as_slice() {
+        [edn::Value::PlainSymbol(f), edn::Value::Keyword(k), value]
+            if matches!(f.name(), "limit" | "default") =>
+        {
+            let mut attr = parse_keyword(k);
+            if f.name() == "limit" {
+                attr.limit = Some(parse_limit_value(value)?);
+            } else {
+                attr.default = Some(value.clone());
+            }
+            Ok(attr)
+        }
+        [edn::Value::Keyword(k), options @ ..] => {
+            let mut attr = parse_keyword(k);
+            for option in options.chunks(2) {
+                let edn::Value::Keyword(name) = &option[0] else {
+                    return Err(format!(
+                        ":db.error/invalid-pull-pattern Expected keyword modifier (:limit, \
+                         :default, or :as) in attribute expression, got: {}",
+                        option[0]
+                    )
+                    .into());
+                };
+                let value = option.get(1);
+                match (name.name(), value) {
+                    ("as", value) => attr.rename = Some(parse_name(value)?),
+                    ("limit", Some(value)) => attr.limit = Some(parse_limit_value(value)?),
+                    ("default", Some(value)) => attr.default = Some(value.clone()),
+                    ("limit" | "default", None) => {
                         return Err(format!(
-                            ":db.error/invalid-pull-pattern Unknown attribute modifier :{mod_name}. \
+                            ":db.error/invalid-pull-pattern :{} requires a value. \
+                             Example: (:attr :limit 10)",
+                            name.name()
+                        )
+                        .into())
+                    }
+                    (other, _) => {
+                        return Err(format!(
+                            ":db.error/invalid-pull-pattern Unknown attribute modifier :{other}. \
                              Valid modifiers: :limit, :default, :as"
-                        ).into());
+                        )
+                        .into())
                     }
                 }
             }
-            _ => {
-                return Err(format!(
-                    ":db.error/invalid-pull-pattern Expected keyword modifier (:limit, :default, \
-                     or :as) in attribute expression, got: {}",
-                    items[i]
-                )
-                .into());
-            }
+            Ok(attr)
         }
-        i += 1;
+        _ => Err(format!(
+            ":db.error/invalid-pull-pattern Unsupported pull pattern element: {item}. \
+             Valid elements: keyword attributes (:ns/name), wildcard (*), \
+             map specs ({{:attr [...]}}), or attribute expressions ((:attr :limit N))"
+        )
+        .into()),
     }
-
-    specs.push(PullAttrSpec::Attribute {
-        ident,
-        reverse,
-        forward_ident,
-        rename,
-        default,
-        limit,
-    });
-
-    Ok(())
 }
 
-/// Parse a keyword into (display_ident, is_reverse, forward_ident).
-/// For `:person/_friends`, returns (":person/_friends", true, ":person/friends").
-fn parse_keyword(kw: &edn::symbols::Keyword) -> (String, bool, String) {
-    let name = kw.name();
-    let ns = kw.namespace();
+/// The name an `:as` gives: a string, or a keyword, whose name has its colon.
+fn parse_name(value: Option<&edn::Value>) -> Result<String, PullError> {
+    match value {
+        Some(edn::Value::Text(s)) => Ok(s.to_string()),
+        Some(edn::Value::Keyword(k)) => Ok(k.to_string()),
+        _ => Err(
+            ":db.error/invalid-pull-pattern :as value must be a string or a keyword. \
+                  Example: (:attr :as \"Display Name\")"
+                .into(),
+        ),
+    }
+}
 
-    let is_reverse = name.starts_with('_');
-
-    if is_reverse {
-        let forward_name = &name[1..];
-        let ident = if let Some(ns) = ns {
-            format!(":{ns}/{name}")
-        } else {
-            format!(":{name}")
-        };
-        let forward_ident = if let Some(ns) = ns {
-            format!(":{ns}/{forward_name}")
-        } else {
-            format!(":{forward_name}")
-        };
-        (ident, true, forward_ident)
-    } else {
-        let ident = if let Some(ns) = ns {
-            format!(":{ns}/{name}")
-        } else {
-            format!(":{name}")
-        };
-        (ident.clone(), false, ident)
+/// The attribute a keyword names. `:person/_friends` is the reverse of
+/// `:person/friends`.
+fn parse_keyword(kw: &edn::symbols::Keyword) -> AttrSpec {
+    let ident = kw.to_string();
+    let forward = kw
+        .name()
+        .strip_prefix('_')
+        .map(|name| match kw.namespace() {
+            Some(ns) => format!(":{ns}/{name}"),
+            None => format!(":{name}"),
+        });
+    AttrSpec {
+        reverse: forward.is_some(),
+        forward_ident: forward.unwrap_or_else(|| ident.clone()),
+        ident,
+        rename: None,
+        default: None,
+        limit: None,
     }
 }
 
@@ -1134,1169 +475,543 @@ fn parse_limit_value(val: &edn::Value) -> Result<LimitSpec, PullError> {
     }
 }
 
-/// Convert an EDN value to a serde_json::Value (for :default values).
-fn edn_to_json(val: &edn::Value) -> serde_json::Value {
-    match val {
-        edn::Value::Nil => serde_json::Value::Null,
-        edn::Value::Boolean(b) => json!(*b),
-        edn::Value::Integer(n) => json!(*n),
-        edn::Value::Float(f) => json!(f.into_inner()),
-        edn::Value::Text(ref s) => json!(s),
-        edn::Value::Keyword(kw) => json!(format!("{kw}")),
-        _ => json!(format!("{val}")),
-    }
+/// A `:default` value as JSON.
+fn edn_to_json(val: &edn::Value, style: Style) -> Json {
+    let scalar = match val {
+        edn::Value::Nil => return Json::Null,
+        edn::Value::Boolean(b) => Scalar::Bool(*b),
+        edn::Value::Integer(n) => Scalar::Long(*n),
+        edn::Value::Float(f) => Scalar::Double(f.into_inner()),
+        edn::Value::Text(s) => Scalar::Str(s.to_string()),
+        edn::Value::Keyword(kw) => Scalar::Kw(kw.to_string().trim_start_matches(':').to_string()),
+        edn::Value::Instant(t) => Scalar::Instant(t.timestamp_micros()),
+        edn::Value::Uuid(u) => Scalar::Uuid(*u),
+        _ => return json!(val.to_string()),
+    };
+    scalar.json(style)
 }
 
 // ---------------------------------------------------------------------------
 // Pull execution engine
 // ---------------------------------------------------------------------------
 
-/// Execute a pull pattern against an entity.
-///
-/// Collected info for a forward attribute to be fetched in a batch.
-struct ForwardAttrSpec<'a> {
-    forward_ident: &'a str,
-    rename: Option<&'a str>,
-    default: Option<&'a serde_json::Value>,
-    limit: Option<&'a LimitSpec>,
+struct AttrInfo {
+    ident: String,
+    ty: Ty,
+    many: bool,
+    component: bool,
 }
 
-/// Collected info for a reverse attribute to be fetched in a batch.
-struct ReverseAttrSpec<'a> {
-    display_ident: &'a str,
-    forward_ident: &'a str,
-    rename: Option<&'a str>,
-    default: Option<&'a serde_json::Value>,
-    limit: Option<&'a LimitSpec>,
+/// A pattern to pull on an entity. `left`: how many more steps each of the
+/// pattern's recursions may take ([`recursions`]).
+struct Demand<'p> {
+    pattern: &'p [PullAttrSpec],
+    left: Vec<usize>,
+    entity: i64,
 }
 
-/// **Batched approach**: Instead of issuing one SPI query per attribute (N+1),
-/// this function collects all simple forward attributes, fetches them in a
-/// single query, and then handles complex specs (wildcard, map, recursive,
-/// reverse) individually. This reduces the common case of pulling 50 simple
-/// attributes from ~50 SPI calls down to 1.
-fn execute_pull(
-    client: &SpiClient<'_>,
-    schema: &SchemaCache,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    specs: &[PullAttrSpec],
-    result_map: &mut serde_json::Map<String, serde_json::Value>,
-    visited: &mut HashSet<i64>,
-    depth: usize,
-) -> Result<(), PullError> {
-    // Collect wildcard overrides: map specs and attribute expressions that follow
-    // a wildcard should override the wildcard's default handling for those attributes.
-    let has_wildcard = specs.iter().any(|s| matches!(s, PullAttrSpec::Wildcard));
-    let mut override_idents: HashSet<String> = HashSet::new();
-
-    if has_wildcard {
-        for spec in specs {
-            match spec {
-                PullAttrSpec::Attribute { forward_ident, .. } => {
-                    override_idents.insert(forward_ident.clone());
-                }
-                PullAttrSpec::MapSpec { forward_ident, .. } => {
-                    override_idents.insert(forward_ident.clone());
-                }
-                PullAttrSpec::RecursiveSpec { forward_ident, .. } => {
-                    override_idents.insert(forward_ident.clone());
-                }
-                PullAttrSpec::Wildcard => {}
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase 1: Collect all simple forward (non-reverse) attributes and fetch
-    //          them in ONE batched query.
-    // -----------------------------------------------------------------------
-    let mut forward_attrs: Vec<ForwardAttrSpec<'_>> = Vec::new();
-    let mut reverse_attrs: Vec<ReverseAttrSpec<'_>> = Vec::new();
-
-    for spec in specs {
-        match spec {
-            PullAttrSpec::Attribute {
-                ident,
-                reverse,
-                forward_ident,
-                rename,
-                default,
-                limit,
-            } => {
-                if *reverse {
-                    reverse_attrs.push(ReverseAttrSpec {
-                        display_ident: ident,
-                        forward_ident,
-                        rename: rename.as_deref(),
-                        default: default.as_ref(),
-                        limit: limit.as_ref(),
-                    });
-                } else {
-                    forward_attrs.push(ForwardAttrSpec {
-                        forward_ident,
-                        rename: rename.as_deref(),
-                        default: default.as_ref(),
-                        limit: limit.as_ref(),
-                    });
-                }
-            }
-            _ => {} // Handled below
-        }
-    }
-
-    // Batch-fetch all forward attributes in a single query.
-    if !forward_attrs.is_empty() {
-        pull_forward_attributes_batched(
-            client,
-            schema,
-            db_schema,
-            store_id,
-            entity_id,
-            &forward_attrs,
-            result_map,
-            visited,
-            depth,
-        )?;
-    }
-
-    // Batch-fetch all reverse attributes in a single query.
-    if !reverse_attrs.is_empty() {
-        pull_reverse_attributes_batched(
-            client,
-            schema,
-            db_schema,
-            store_id,
-            entity_id,
-            &reverse_attrs,
-            result_map,
-        )?;
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase 2: Handle wildcard, map specs, and recursive specs individually.
-    //          These are less common and inherently complex; they still benefit
-    //          from the schema cache eliminating per-lookup queries.
-    // -----------------------------------------------------------------------
-    for spec in specs {
-        match spec {
-            PullAttrSpec::Wildcard => {
-                pull_wildcard(
-                    client,
-                    schema,
-                    db_schema,
-                    store_id,
-                    entity_id,
-                    result_map,
-                    &override_idents,
-                    visited,
-                    depth,
-                )?;
-            }
-            PullAttrSpec::MapSpec {
-                ident,
-                reverse,
-                forward_ident,
-                sub_pattern,
-                rename,
-                limit,
-            } => {
-                if *reverse {
-                    pull_reverse_map_spec(
-                        client,
-                        schema,
-                        db_schema,
-                        store_id,
-                        entity_id,
-                        ident,
-                        forward_ident,
-                        sub_pattern,
-                        rename.as_deref(),
-                        limit.as_ref(),
-                        result_map,
-                        visited,
-                        depth,
-                    )?;
-                } else {
-                    pull_forward_map_spec(
-                        client,
-                        schema,
-                        db_schema,
-                        store_id,
-                        entity_id,
-                        forward_ident,
-                        sub_pattern,
-                        rename.as_deref(),
-                        limit.as_ref(),
-                        result_map,
-                        visited,
-                        depth,
-                    )?;
-                }
-            }
-            PullAttrSpec::RecursiveSpec {
-                ident,
-                reverse,
-                forward_ident,
-                depth: rec_depth,
-                rename,
-            } => {
-                pull_recursive(
-                    client,
-                    schema,
-                    db_schema,
-                    store_id,
-                    entity_id,
-                    ident,
-                    forward_ident,
-                    *reverse,
-                    rec_depth,
-                    rename.as_deref(),
-                    result_map,
-                    visited,
-                    depth,
-                )?;
-            }
-            // Attributes already handled in Phase 1.
-            PullAttrSpec::Attribute { .. } => {}
-        }
-    }
-
-    Ok(())
-}
-
-/// Fetch ALL forward attributes for a single entity in ONE query.
-///
-/// This is the core N+1 fix: instead of issuing one SPI call per attribute,
-/// we build a single `WHERE e = $1 AND s.ident IN (...)` query that returns
-/// all requested attribute values at once. The results are then distributed
-/// to the appropriate output keys.
-fn pull_forward_attributes_batched(
-    client: &SpiClient<'_>,
-    schema: &SchemaCache,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    attrs: &[ForwardAttrSpec<'_>],
-    result_map: &mut serde_json::Map<String, serde_json::Value>,
-    visited: &mut HashSet<i64>,
-    depth: usize,
-) -> Result<(), PullError> {
-    if attrs.is_empty() {
-        return Ok(());
-    }
-
-    // Build the IN clause for idents (escape single quotes for safety).
-    let ident_csv: String = attrs
+/// The steps of each spec of `pattern` that is a recursion, when the pattern
+/// is entered anew.
+fn recursions(pattern: &[PullAttrSpec]) -> Vec<usize> {
+    let max = crate::planner::max_recursion_depth();
+    pattern
         .iter()
-        .map(|a| format!("'{}'", a.forward_ident.replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",");
+        .map(|spec| match spec {
+            PullAttrSpec::RecursiveSpec(_, RecursionDepth::Bounded(n)) => *n,
+            PullAttrSpec::RecursiveSpec(_, RecursionDepth::Unbounded) => {
+                usize::try_from(max).unwrap_or(0)
+            }
+            _ => 0,
+        })
+        .collect()
+}
 
-    let datoms_subquery = build_union_all_datoms_query(
-        db_schema,
-        store_id,
-        "a, ",
-        &format!("e = {} AND added = true", entity_id),
-        "",
-    );
-    let query = format!(
-        "SELECT s.ident, s.cardinality::TEXT, s.component, d.value_type_tag, \
-                d.v_ref, d.v_bool, d.v_long, d.v_double, \
-                d.v_text, d.v_keyword, \
-                d.v_instant_micros, d.v_uuid, d.v_bytes \
-         FROM ({datoms_subquery}) AS d \
-         JOIN {schema}.schema s ON d.a = s.entid \
-         WHERE s.ident IN ({ident_csv}) \
-         ORDER BY s.ident",
-        schema = db_schema
-    );
+struct Puller<'p> {
+    compiler: Compiler<'p>,
+    style: Style,
+    /// The pattern a component is pulled with.
+    wildcard: &'p [PullAttrSpec],
+    attrs: HashMap<i64, AttrInfo>,
+    by_ident: HashMap<String, i64>,
+    /// The values read, by entity and attribute.
+    forward: HashMap<i64, BTreeMap<i64, Vec<Scalar>>>,
+    /// The entities that refer to an entity with an attribute.
+    reverse: HashMap<(i64, i64), Vec<i64>>,
+    /// The idents of schema entities that are the value of a ref.
+    idents: HashMap<i64, String>,
+}
 
-    // Build a lookup from forward_ident -> spec for output key resolution and limits.
-    let mut spec_by_ident: HashMap<&str, &ForwardAttrSpec<'_>> = HashMap::new();
-    for attr in attrs {
-        spec_by_ident.insert(attr.forward_ident, attr);
-    }
-
-    // Track which idents we found, and per-ident row counts for limit enforcement.
-    let mut found_idents: HashSet<String> = HashSet::new();
-    let mut ident_counts: HashMap<String, usize> = HashMap::new();
-
-    // Collect rows that need component expansion (deferred to avoid nested SPI issues).
-    struct PendingComponentRef {
-        output_key: String,
-        cardinality: String,
-        ref_id: i64,
-    }
-    let mut pending_components: Vec<PendingComponentRef> = Vec::new();
-
-    for row in client.select(&query, None, &[])? {
-        let ident: String = row.get(1)?.ok_or("Missing ident")?;
-        let cardinality: String = row.get(2)?.ok_or("Missing cardinality")?;
-        let is_component: bool = row.get(3)?.unwrap_or(false);
-        let v_type_tag: i16 = row.get(4)?.ok_or("Missing type tag")?;
-
-        // Enforce per-attribute limit.
-        let spec = spec_by_ident.get(ident.as_str());
-        let max_rows = spec
-            .map(|s| resolve_limit(s.limit))
-            .unwrap_or(DEFAULT_MANY_LIMIT);
-        let count = ident_counts.entry(ident.clone()).or_insert(0);
-        if *count >= max_rows {
-            continue;
+impl<'p> Puller<'p> {
+    /// Read everything that pulling `pattern` on `ids` needs.
+    fn fetch(
+        &mut self,
+        client: &SpiClient<'_>,
+        pattern: &'p [PullAttrSpec],
+        ids: &[i64],
+    ) -> Result<(), PullError> {
+        self.load_named_attrs(client, pattern)?;
+        let mut done: HashMap<(*const PullAttrSpec, i64), Vec<Vec<usize>>> = HashMap::new();
+        let mut level: Vec<Demand<'p>> = ids
+            .iter()
+            .map(|id| Demand {
+                pattern,
+                left: recursions(pattern),
+                entity: *id,
+            })
+            .collect();
+        loop {
+            pgrx::check_for_interrupts!();
+            // An entity met again needs nothing more, unless one of the
+            // pattern's recursions may now go further.
+            level.retain(|d| {
+                let before = done.entry((d.pattern.as_ptr(), d.entity)).or_default();
+                let covered = |b: &Vec<usize>| b.iter().zip(&d.left).all(|(b, l)| b >= l);
+                let new = !before.iter().any(covered);
+                if new {
+                    before.push(d.left.clone());
+                }
+                new
+            });
+            if level.is_empty() {
+                return self.load_ref_idents(client);
+            }
+            let mut patterns: Vec<(&'p [PullAttrSpec], Vec<i64>)> = Vec::new();
+            for d in &level {
+                let same =
+                    |p: &&mut (&[PullAttrSpec], Vec<i64>)| p.0.as_ptr() == d.pattern.as_ptr();
+                match patterns.iter_mut().find(same) {
+                    Some((_, ids)) => ids.push(d.entity),
+                    None => patterns.push((d.pattern, vec![d.entity])),
+                }
+            }
+            for (pattern, mut ids) in patterns {
+                // An entity is here once for each depth it is asked for with.
+                ids.sort_unstable();
+                ids.dedup();
+                self.read_forward(client, pattern, &ids)?;
+                self.read_reverse(client, pattern, &ids)?;
+            }
+            let mut next = Vec::new();
+            for d in &level {
+                self.follow(d, &mut next);
+            }
+            level = next;
         }
-        *count += 1;
+    }
 
-        found_idents.insert(ident.clone());
+    /// What pulling `d` pulls on the entities `d.entity` refers to.
+    fn follow(&self, d: &Demand<'p>, next: &mut Vec<Demand<'p>>) {
+        let mut push = |pattern: &'p [PullAttrSpec], left: &[usize], refs: &[i64]| {
+            next.extend(refs.iter().map(|entity| Demand {
+                pattern,
+                left: left.to_vec(),
+                entity: *entity,
+            }));
+        };
+        for (i, spec) in d.pattern.iter().enumerate() {
+            let Some(attr) = spec.attr() else {
+                for a in self.unnamed(d.pattern, d.entity) {
+                    if self.attrs[&a].component {
+                        push(self.wildcard, &[0], &self.refs(d.entity, a));
+                    }
+                }
+                continue;
+            };
+            if let Some((pattern, left)) = self.sub_pull(d.pattern, &d.left, i) {
+                push(pattern, &left, &self.spec_refs(attr, d.entity));
+            }
+        }
+    }
 
-        let (decoded_val, ref_id) = decode_row_typed_value(&row, v_type_tag, 5)?;
+    /// The pattern that spec `i` pulls on the entities it refers to, or None
+    /// if it shows them as they are.
+    fn sub_pull(
+        &self,
+        pattern: &'p [PullAttrSpec],
+        left: &[usize],
+        i: usize,
+    ) -> Option<(&'p [PullAttrSpec], Vec<usize>)> {
+        match &pattern[i] {
+            PullAttrSpec::Attribute(a) => {
+                let info = self.info(a)?;
+                (info.component && !a.reverse).then(|| (self.wildcard, vec![0]))
+            }
+            PullAttrSpec::MapSpec(_, sub) => Some((sub, recursions(sub))),
+            PullAttrSpec::RecursiveSpec(..) => {
+                let mut left = left.to_vec();
+                left[i] = left[i].checked_sub(1)?;
+                Some((pattern, left))
+            }
+            PullAttrSpec::Wildcard => None,
+        }
+    }
 
-        // Determine the output key (handle :as renames).
-        let output_key = spec.and_then(|s| s.rename).unwrap_or(&ident).to_string();
+    fn info(&self, attr: &AttrSpec) -> Option<&AttrInfo> {
+        self.by_ident
+            .get(&attr.forward_ident)
+            .and_then(|a| self.attrs.get(a))
+    }
 
-        if v_type_tag == type_tag::REF {
-            let rid = ref_id.ok_or("Missing ref ID")?;
-            if is_component && depth < MAX_RECURSION_DEPTH && !visited.contains(&rid) {
-                // Defer component expansion.
-                pending_components.push(PendingComponentRef {
-                    output_key,
-                    cardinality,
-                    ref_id: rid,
+    /// The attributes of `entity` that a `*` in `pattern` shows: those the
+    /// pattern does not name itself.
+    fn unnamed(&self, pattern: &[PullAttrSpec], entity: i64) -> Vec<i64> {
+        let named: HashSet<i64> = pattern
+            .iter()
+            .filter_map(PullAttrSpec::attr)
+            .filter(|a| !a.reverse)
+            .filter_map(|a| self.by_ident.get(&a.forward_ident).copied())
+            .collect();
+        let known = |a: &i64| self.attrs.contains_key(a) && !named.contains(a);
+        self.forward
+            .get(&entity)
+            .map(|attrs| attrs.keys().copied().filter(known).collect())
+            .unwrap_or_default()
+    }
+
+    fn values(&self, entity: i64, attr: i64) -> &[Scalar] {
+        self.forward
+            .get(&entity)
+            .and_then(|attrs| attrs.get(&attr))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn refs(&self, entity: i64, attr: i64) -> Vec<i64> {
+        let id = |v: &Scalar| match v {
+            Scalar::Ref(id) => Some(*id),
+            _ => None,
+        };
+        self.values(entity, attr).iter().filter_map(id).collect()
+    }
+
+    /// The entities `attr` leads to from `entity`, up to its limit.
+    fn spec_refs(&self, attr: &AttrSpec, entity: i64) -> Vec<i64> {
+        let Some(a) = self.by_ident.get(&attr.forward_ident) else {
+            return Vec::new();
+        };
+        let mut refs = if attr.reverse {
+            self.reverse.get(&(entity, *a)).cloned().unwrap_or_default()
+        } else {
+            self.refs(entity, *a)
+        };
+        refs.truncate(attr.limit());
+        refs
+    }
+
+    // -----------------------------------------------------------------------
+    // Reading
+    // -----------------------------------------------------------------------
+
+    /// Load what the schema says of the attributes `pattern` names.
+    fn load_named_attrs(
+        &mut self,
+        client: &SpiClient<'_>,
+        pattern: &[PullAttrSpec],
+    ) -> Result<(), PullError> {
+        fn names(pattern: &[PullAttrSpec], out: &mut Vec<String>) {
+            for spec in pattern {
+                out.extend(spec.attr().map(|a| a.forward_ident.clone()));
+                if let PullAttrSpec::MapSpec(_, sub) = spec {
+                    names(sub, out);
+                }
+            }
+        }
+        let mut idents = Vec::new();
+        names(pattern, &mut idents);
+        self.load_attrs(client, "ident", idents.into())
+    }
+
+    fn load_attrs(
+        &mut self,
+        client: &SpiClient<'_>,
+        column: &str,
+        keys: pgrx::datum::DatumWithOid<'static>,
+    ) -> Result<(), PullError> {
+        let sql = format!(
+            "SELECT entid, ident, value_type::pg_catalog.text, cardinality::pg_catalog.text, component \
+             FROM {}schema WHERE {column} = ANY($1)",
+            self.compiler.prefix
+        );
+        for row in select_cached(client, &sql, &[keys])? {
+            let entid: i64 = row.get(1)?.ok_or("Missing entid in schema")?;
+            let ident: String = row.get(2)?.ok_or("Missing ident in schema")?;
+            let ty: String = row.get(3)?.ok_or("Missing value type in schema")?;
+            let info = AttrInfo {
+                ident: ident.clone(),
+                ty: Ty::from_name(&ty).ok_or("Unknown value type in schema")?,
+                many: row.get::<String>(4)?.as_deref() == Some("many"),
+                component: row.get(5)?.unwrap_or(false),
+            };
+            self.by_ident.insert(ident, entid);
+            self.attrs.insert(entid, info);
+        }
+        Ok(())
+    }
+
+    /// Read the values of `ids` for the attributes of `pattern`, or for all
+    /// if it has a `*`.
+    fn read_forward(
+        &mut self,
+        client: &SpiClient<'_>,
+        pattern: &[PullAttrSpec],
+        ids: &[i64],
+    ) -> Result<(), PullError> {
+        let all = pattern.iter().any(|s| matches!(s, PullAttrSpec::Wildcard));
+        let attrs: Vec<i64> = pattern
+            .iter()
+            .filter_map(PullAttrSpec::attr)
+            .filter(|a| !a.reverse)
+            .filter_map(|a| self.by_ident.get(&a.forward_ident).copied())
+            .collect();
+        let types: Vec<Ty> = Ty::ALL
+            .into_iter()
+            .filter(|t| all || attrs.iter().any(|a| self.attrs[a].ty == *t))
+            .collect();
+        if types.is_empty() {
+            return Ok(());
+        }
+        let mark = self.compiler.params.0.len();
+        let ids = self.compiler.params.bind(ids.to_vec());
+        let only = if all {
+            String::new()
+        } else {
+            format!(" AND t.a = ANY({})", self.compiler.params.bind(attrs))
+        };
+        let arms: Vec<String> = types
+            .into_iter()
+            .map(|ty| {
+                format!(
+                    "(SELECT t.e, t.a, {} FROM ({}) AS t WHERE t.e = ANY({ids}){only} \
+                     ORDER BY t.e, t.a, t.v)",
+                    Term::One("t.v".to_string(), ty).encoded(),
+                    self.compiler.datoms(ty, None, false)
+                )
+            })
+            .collect();
+        let sql = arms.join(" UNION ALL ");
+        let mut read: HashMap<(i64, i64), Vec<Scalar>> = HashMap::new();
+        for row in select_cached(client, &sql, &self.compiler.params.0)? {
+            let e: i64 = row.get(1)?.ok_or("Missing entity")?;
+            let a: i64 = row.get(2)?.ok_or("Missing attribute")?;
+            let v: String = row.get(3)?.ok_or("Missing value")?;
+            read.entry((e, a)).or_default().push(Scalar::decode(&v)?);
+        }
+        self.compiler.params.0.truncate(mark);
+        let unknown: HashSet<i64> = read
+            .keys()
+            .map(|(_, a)| *a)
+            .filter(|a| !self.attrs.contains_key(a))
+            .collect();
+        for ((e, a), values) in read {
+            self.forward.entry(e).or_default().insert(a, values);
+        }
+        if !unknown.is_empty() {
+            let unknown: Vec<i64> = unknown.into_iter().collect();
+            self.load_attrs(client, "entid", unknown.into())?;
+        }
+        Ok(())
+    }
+
+    /// Read which entities refer to `ids` with the reverse attributes of
+    /// `pattern`.  Each is read up to the limit: many entities can refer to
+    /// one.
+    fn read_reverse(
+        &mut self,
+        client: &SpiClient<'_>,
+        pattern: &[PullAttrSpec],
+        ids: &[i64],
+    ) -> Result<(), PullError> {
+        let mut attrs = Vec::new();
+        let mut limit = 0;
+        for a in pattern.iter().filter_map(PullAttrSpec::attr) {
+            if let (true, Some(entid)) = (a.reverse, self.by_ident.get(&a.forward_ident)) {
+                attrs.push(*entid);
+                limit = limit.max(a.limit());
+            }
+        }
+        if attrs.is_empty() {
+            return Ok(());
+        }
+        let mark = self.compiler.params.0.len();
+        let ids = self.compiler.params.bind(ids.to_vec());
+        let attrs = self.compiler.params.bind(attrs);
+        let limit = self.compiler.params.bind(i64::try_from(limit).ok());
+        let sql = format!(
+            "SELECT i.id, x.a, r.e FROM pg_catalog.unnest({ids}) AS i(id), pg_catalog.unnest({attrs}) AS x(a), \
+             LATERAL (SELECT t.e FROM ({}) AS t WHERE t.v = i.id AND t.a = x.a \
+             ORDER BY t.e LIMIT {limit}) AS r",
+            self.compiler.datoms(Ty::Ref, None, false)
+        );
+        let mut read: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+        for row in select_cached(client, &sql, &self.compiler.params.0)? {
+            let id: i64 = row.get(1)?.ok_or("Missing entity")?;
+            let a: i64 = row.get(2)?.ok_or("Missing attribute")?;
+            let e: i64 = row.get(3)?.ok_or("Missing referring entity")?;
+            read.entry((id, a)).or_default().push(e);
+        }
+        self.compiler.params.0.truncate(mark);
+        self.reverse.extend(read);
+        Ok(())
+    }
+
+    /// Load the idents of the schema entities that a `*` shows as a value.
+    fn load_ref_idents(&mut self, client: &SpiClient<'_>) -> Result<(), PullError> {
+        let refs: HashSet<i64> = self
+            .forward
+            .values()
+            .flat_map(BTreeMap::values)
+            .flatten()
+            .filter_map(|v| match v {
+                Scalar::Ref(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let refs: Vec<i64> = refs.into_iter().collect();
+        let sql = format!(
+            "SELECT entid, ident FROM {}schema WHERE entid = ANY($1)",
+            self.compiler.prefix
+        );
+        for row in select_cached(client, &sql, &[refs.into()])? {
+            if let (Some(id), Some(ident)) = (row.get(1)?, row.get(2)?) {
+                self.idents.insert(id, ident);
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Building the result
+    // -----------------------------------------------------------------------
+
+    /// The map of `entity`. `path`: the entities whose maps this one is in. An
+    /// entity on the path is not expanded again by a recursion or as a
+    /// component, only shown as `{":db/id": n}`.
+    fn entity(
+        &self,
+        pattern: &'p [PullAttrSpec],
+        left: &[usize],
+        entity: i64,
+        path: &mut Vec<i64>,
+        expansions: &mut usize,
+    ) -> Result<serde_json::Map<String, Json>, PullError> {
+        pgrx::check_for_interrupts!();
+        // SAFETY: raises an ERROR if the stack is nearly used up.
+        unsafe { pg_sys::check_stack_depth() };
+        *expansions += 1;
+        if *expansions > MAX_EXPANSIONS {
+            return Err(format!(
+                ":db.error/pull-too-large This pull expands more than {MAX_EXPANSIONS} entities \
+                 below one. Give the recursion a depth ({{:attr 3}}) or a limit \
+                 ({{(:attr :limit 10) ...}})."
+            )
+            .into());
+        }
+        path.push(entity);
+        let mut map = serde_json::Map::new();
+        map.insert(":db/id".to_string(), json!(entity));
+        for (i, spec) in pattern.iter().enumerate() {
+            let Some(attr) = spec.attr() else {
+                for a in self.unnamed(pattern, entity) {
+                    let info = &self.attrs[&a];
+                    let mut values = Vec::new();
+                    for v in self.values(entity, a) {
+                        values.push(match v {
+                            Scalar::Ref(id) if info.component => {
+                                self.expand(self.wildcard, &[0], *id, path, expansions)?
+                            }
+                            Scalar::Ref(id) => match self.idents.get(id) {
+                                Some(ident) => json!(ident),
+                                None => json!({":db/id": id}),
+                            },
+                            v => v.json(self.style),
+                        });
+                    }
+                    insert(&mut map, &info.ident, values, info.many);
+                }
+                continue;
+            };
+            let info = self.info(attr);
+            let mut values = Vec::new();
+            if let (PullAttrSpec::Attribute(_), Some(info), false) = (spec, info, attr.reverse) {
+                if info.ty != Ty::Ref {
+                    let stored = self.values(entity, self.by_ident[&attr.forward_ident]);
+                    let shown = stored.iter().take(attr.limit());
+                    values.extend(shown.map(|v| v.json(self.style)));
+                }
+            }
+            let refs = self.spec_refs(attr, entity);
+            let deeper = self.sub_pull(pattern, left, i);
+            if let (PullAttrSpec::RecursiveSpec(_, depth), None) = (spec, &deeper) {
+                // The end of the recursion.
+                if let (RecursionDepth::Unbounded, false) = (depth, refs.is_empty()) {
+                    return Err(too_deep(attr));
+                }
+                continue;
+            }
+            for id in refs {
+                values.push(match (&deeper, spec) {
+                    (Some((pattern, left)), PullAttrSpec::MapSpec(..)) => {
+                        Json::Object(self.entity(pattern, left, id, path, expansions)?)
+                    }
+                    (Some((pattern, left)), _) => {
+                        self.expand(pattern, left, id, path, expansions)?
+                    }
+                    (None, _) => json!({":db/id": id}),
                 });
-            } else {
-                let ref_obj = json!({":db/id": rid});
-                insert_value(result_map, &output_key, ref_obj, &cardinality);
             }
-        } else {
-            insert_value(result_map, &output_key, decoded_val, &cardinality);
-        }
-    }
-
-    // Expand component refs (recursive wildcard pull).
-    for pc in pending_components {
-        let mut sub_map = serde_json::Map::new();
-        sub_map.insert(":db/id".to_string(), json!(pc.ref_id));
-        visited.insert(pc.ref_id);
-        pull_wildcard(
-            client,
-            schema,
-            db_schema,
-            store_id,
-            pc.ref_id,
-            &mut sub_map,
-            &HashSet::new(),
-            visited,
-            depth + 1,
-        )?;
-        let value = serde_json::Value::Object(sub_map);
-        insert_value(result_map, &pc.output_key, value, &pc.cardinality);
-    }
-
-    // Apply defaults for missing attributes.
-    for attr in attrs {
-        if !found_idents.contains(attr.forward_ident) {
-            if let Some(def) = attr.default {
-                let output_key = attr.rename.unwrap_or(attr.forward_ident);
-                result_map.insert(output_key.to_string(), def.clone());
-            }
-        }
-    }
-
-    Ok(())
-}
-
-/// Fetch ALL reverse attributes for a single entity in ONE query.
-///
-/// Instead of issuing one SPI call per reverse attribute, this collects all
-/// forward idents for reverse lookups and issues a single query.
-fn pull_reverse_attributes_batched(
-    client: &SpiClient<'_>,
-    _schema: &SchemaCache,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    attrs: &[ReverseAttrSpec<'_>],
-    result_map: &mut serde_json::Map<String, serde_json::Value>,
-) -> Result<(), PullError> {
-    if attrs.is_empty() {
-        return Ok(());
-    }
-
-    // Build the IN clause for forward idents.
-    let ident_csv: String = attrs
-        .iter()
-        .map(|a| format!("'{}'", a.forward_ident.replace('\'', "''")))
-        .collect::<Vec<_>>()
-        .join(",");
-
-    // Reverse lookups are always ref-type, so query only datoms_ref_new.
-    let query = format!(
-        "SELECT s.ident, d.e \
-         FROM {ref_table} d \
-         JOIN {schema}.schema s ON d.a = s.entid \
-         WHERE d.store_id = {store_id} AND s.ident IN ({ident_csv}) \
-               AND d.v = {entity_id} \
-         ORDER BY s.ident, d.e",
-        schema = db_schema,
-        ref_table = basis_table(db_schema, "ref"),
-        store_id = store_id,
-        entity_id = entity_id,
-    );
-
-    // Build lookup for limit/rename per forward_ident.
-    let mut spec_by_ident: HashMap<&str, &ReverseAttrSpec<'_>> = HashMap::new();
-    for attr in attrs {
-        spec_by_ident.insert(attr.forward_ident, attr);
-    }
-
-    // Collect results grouped by ident.
-    let mut refs_by_ident: HashMap<String, Vec<i64>> = HashMap::new();
-    let mut ident_counts: HashMap<String, usize> = HashMap::new();
-
-    for row in client.select(&query, None, &[])? {
-        let ident: String = row.get(1)?.ok_or("Missing ident")?;
-        let e: i64 = row.get(2)?.ok_or("Missing entity")?;
-
-        let spec = spec_by_ident.get(ident.as_str());
-        let max_rows = spec
-            .map(|s| resolve_limit(s.limit))
-            .unwrap_or(DEFAULT_MANY_LIMIT);
-        let count = ident_counts.entry(ident.clone()).or_insert(0);
-        if *count >= max_rows {
-            continue;
-        }
-        *count += 1;
-        refs_by_ident.entry(ident).or_default().push(e);
-    }
-
-    // Insert results into the output map.
-    for attr in attrs {
-        let output_key = attr.rename.unwrap_or(attr.display_ident);
-        if let Some(ref_ids) = refs_by_ident.get(attr.forward_ident) {
-            let arr: Vec<serde_json::Value> =
-                ref_ids.iter().map(|id| json!({":db/id": *id})).collect();
-            result_map.insert(output_key.to_string(), json!(arr));
-        } else if let Some(def) = attr.default {
-            result_map.insert(output_key.to_string(), def.clone());
-        }
-    }
-
-    Ok(())
-}
-
-/// Pull all attributes for an entity (wildcard).
-/// For ref attributes: non-component refs return just {:db/id N},
-/// component refs recursively pull all nested attributes.
-fn pull_wildcard(
-    client: &SpiClient<'_>,
-    schema: &SchemaCache,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    result_map: &mut serde_json::Map<String, serde_json::Value>,
-    override_idents: &HashSet<String>,
-    visited: &mut HashSet<i64>,
-    depth: usize,
-) -> Result<(), PullError> {
-    let datoms_subquery = build_union_all_datoms_query(
-        db_schema,
-        store_id,
-        "a, ",
-        &format!("e = {} AND added = true", entity_id),
-        "",
-    );
-    let query = format!(
-        "SELECT s.ident, s.cardinality::TEXT, s.value_type::TEXT, s.component, \
-                d.value_type_tag, d.v_ref, d.v_bool, d.v_long, d.v_double, \
-                d.v_text, d.v_keyword, \
-                d.v_instant_micros, d.v_uuid, d.v_bytes \
-         FROM ({datoms_subquery}) AS d \
-         JOIN {schema}.schema s ON d.a = s.entid \
-         WHERE true \
-         ORDER BY s.ident",
-        schema = db_schema
-    );
-
-    // Collect all datom rows first so we can process refs after gathering all values.
-    struct DatomRow {
-        ident: String,
-        cardinality: String,
-        _value_type: String,
-        component: bool,
-        v_type_tag: i16,
-        decoded: serde_json::Value,
-        ref_id: Option<i64>,
-    }
-
-    let mut rows = Vec::new();
-    for row in client.select(&query, None, &[])? {
-        let v_type_tag: i16 = row.get(5)?.ok_or("Missing type tag")?;
-        let (decoded, ref_id) = decode_row_typed_value(&row, v_type_tag, 6)?;
-        rows.push(DatomRow {
-            ident: row.get(1)?.ok_or("Missing ident")?,
-            cardinality: row.get(2)?.ok_or("Missing cardinality")?,
-            _value_type: row.get(3)?.ok_or("Missing value_type")?,
-            component: row.get(4)?.unwrap_or(false),
-            v_type_tag,
-            decoded,
-            ref_id,
-        });
-    }
-
-    for datom in &rows {
-        // Skip attributes that have explicit overrides in the pattern.
-        if override_idents.contains(&datom.ident) {
-            continue;
-        }
-
-        if datom.v_type_tag == type_tag::REF {
-            let ref_id = datom.ref_id.ok_or("Missing ref ID")?;
-            if datom.component {
-                let mut sub_map = serde_json::Map::new();
-                sub_map.insert(":db/id".to_string(), json!(ref_id));
-                if depth < MAX_RECURSION_DEPTH && !visited.contains(&ref_id) {
-                    visited.insert(ref_id);
-                    pull_wildcard(
-                        client,
-                        schema,
-                        db_schema,
-                        store_id,
-                        ref_id,
-                        &mut sub_map,
-                        &HashSet::new(),
-                        visited,
-                        depth + 1,
-                    )?;
+            if values.is_empty() {
+                if let Some(default) = &attr.default {
+                    map.insert(attr.key().to_string(), edn_to_json(default, self.style));
                 }
-                let value = serde_json::Value::Object(sub_map);
-                insert_value(result_map, &datom.ident, value, &datom.cardinality);
-            } else {
-                // If the ref target is a named schema entity (has `:db/ident`),
-                // render its keyword instead of the raw entid. Matches Datomic's
-                // `d/entity` display and makes `:db/valueType` look like
-                // `:db.type/ref` rather than the integer `70`.
-                let value = match schema.ident_for_entid(ref_id) {
-                    Some(ident) => json!(ident),
-                    None => json!({":db/id": ref_id}),
-                };
-                insert_value(result_map, &datom.ident, value, &datom.cardinality);
+                continue;
             }
-        } else {
-            insert_value(
-                result_map,
-                &datom.ident,
-                datom.decoded.clone(),
-                &datom.cardinality,
-            );
+            let many = attr.reverse || info.is_some_and(|i| i.many);
+            insert(&mut map, attr.key(), values, many);
         }
+        path.pop();
+        Ok(map)
     }
 
-    Ok(())
+    fn expand(
+        &self,
+        pattern: &'p [PullAttrSpec],
+        left: &[usize],
+        entity: i64,
+        path: &mut Vec<i64>,
+        expansions: &mut usize,
+    ) -> Result<Json, PullError> {
+        if path.contains(&entity) {
+            return Ok(json!({":db/id": entity}));
+        }
+        self.entity(pattern, left, entity, path, expansions)
+            .map(Json::Object)
+    }
 }
 
-/// Pull a forward map spec: follow ref values and recursively pull sub-pattern.
-fn pull_forward_map_spec(
-    client: &SpiClient<'_>,
-    schema: &SchemaCache,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    ident: &str,
-    sub_pattern: &[PullAttrSpec],
-    rename: Option<&str>,
-    limit: Option<&LimitSpec>,
-    result_map: &mut serde_json::Map<String, serde_json::Value>,
-    visited: &mut HashSet<i64>,
-    depth: usize,
-) -> Result<(), PullError> {
-    let ref_ids = query_forward_refs(client, db_schema, store_id, entity_id, ident, limit)?;
-    let output_key = rename.unwrap_or(ident);
+fn too_deep(attr: &AttrSpec) -> PullError {
+    let max = crate::planner::max_recursion_depth();
+    format!(
+        ":db.error/pull-recursion-limit {{{} ...}} goes deeper than mentat.max_recursion_depth = \
+         {max}. Raise it for this transaction with SET LOCAL mentat.max_recursion_depth = {}, or \
+         give the recursion a depth: {{{} {max}}}.",
+        attr.ident,
+        max.saturating_mul(10).min(10_000),
+        attr.ident
+    )
+    .into()
+}
 
-    if ref_ids.is_empty() {
-        return Ok(());
-    }
-
-    let cardinality = schema.cardinality(ident);
-
-    if cardinality == "one" {
-        // Cardinality one: return a single map.
-        let ref_id = ref_ids[0];
-        let mut sub_map = serde_json::Map::new();
-        sub_map.insert(":db/id".to_string(), json!(ref_id));
-        let was_new = visited.insert(ref_id);
-        if depth < MAX_RECURSION_DEPTH {
-            execute_pull(
-                client,
-                schema,
-                db_schema,
-                store_id,
-                ref_id,
-                sub_pattern,
-                &mut sub_map,
-                visited,
-                depth + 1,
-            )?;
-        }
-        if was_new {
-            visited.remove(&ref_id);
-        }
-        result_map.insert(output_key.to_string(), serde_json::Value::Object(sub_map));
+/// Set `key` to the values: a list if the attribute has many, else the value.
+fn insert(map: &mut serde_json::Map<String, Json>, key: &str, mut values: Vec<Json>, many: bool) {
+    let value = if many {
+        Some(Json::Array(values))
     } else {
-        // Cardinality many: return an array of maps.
-        let mut arr = Vec::new();
-        for ref_id in &ref_ids {
-            let mut sub_map = serde_json::Map::new();
-            sub_map.insert(":db/id".to_string(), json!(*ref_id));
-            let was_new = visited.insert(*ref_id);
-            if depth < MAX_RECURSION_DEPTH {
-                execute_pull(
-                    client,
-                    schema,
-                    db_schema,
-                    store_id,
-                    *ref_id,
-                    sub_pattern,
-                    &mut sub_map,
-                    visited,
-                    depth + 1,
-                )?;
-            }
-            if was_new {
-                visited.remove(ref_id);
-            }
-            arr.push(serde_json::Value::Object(sub_map));
-        }
-        result_map.insert(output_key.to_string(), json!(arr));
-    }
-
-    Ok(())
-}
-
-/// Pull a reverse map spec: find entities referencing this one, then sub-pull.
-fn pull_reverse_map_spec(
-    client: &SpiClient<'_>,
-    schema: &SchemaCache,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    display_ident: &str,
-    forward_ident: &str,
-    sub_pattern: &[PullAttrSpec],
-    rename: Option<&str>,
-    limit: Option<&LimitSpec>,
-    result_map: &mut serde_json::Map<String, serde_json::Value>,
-    visited: &mut HashSet<i64>,
-    depth: usize,
-) -> Result<(), PullError> {
-    let ref_ids = query_reverse_refs(client, db_schema, store_id, entity_id, forward_ident, limit)?;
-    let output_key = rename.unwrap_or(display_ident);
-
-    if ref_ids.is_empty() {
-        return Ok(());
-    }
-
-    // Reverse lookups always return arrays.
-    let mut arr = Vec::new();
-    for ref_id in &ref_ids {
-        let mut sub_map = serde_json::Map::new();
-        sub_map.insert(":db/id".to_string(), json!(*ref_id));
-        let was_new = visited.insert(*ref_id);
-        if depth < MAX_RECURSION_DEPTH {
-            execute_pull(
-                client,
-                schema,
-                db_schema,
-                store_id,
-                *ref_id,
-                sub_pattern,
-                &mut sub_map,
-                visited,
-                depth + 1,
-            )?;
-        }
-        if was_new {
-            visited.remove(ref_id);
-        }
-        arr.push(serde_json::Value::Object(sub_map));
-    }
-    result_map.insert(output_key.to_string(), json!(arr));
-
-    Ok(())
-}
-
-/// Handle recursive pull specs.
-///
-/// For `{:person/friends ...}`, recursively follows the attribute, pulling the same
-/// pattern at each level. Cycle detection returns just `{:db/id N}` for previously
-/// seen entities.
-fn pull_recursive(
-    client: &SpiClient<'_>,
-    schema: &SchemaCache,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    display_ident: &str,
-    forward_ident: &str,
-    reverse: bool,
-    rec_depth: &RecursionDepth,
-    rename: Option<&str>,
-    result_map: &mut serde_json::Map<String, serde_json::Value>,
-    visited: &mut HashSet<i64>,
-    current_depth: usize,
-) -> Result<(), PullError> {
-    let max_depth = match rec_depth {
-        RecursionDepth::Bounded(d) => *d,
-        RecursionDepth::Unbounded => MAX_RECURSION_DEPTH,
+        values.pop()
     };
-
-    if current_depth >= max_depth {
-        return Ok(());
-    }
-
-    let ref_ids = if reverse {
-        query_reverse_refs(client, db_schema, store_id, entity_id, forward_ident, None)?
-    } else {
-        query_forward_refs(client, db_schema, store_id, entity_id, forward_ident, None)?
-    };
-
-    let output_key = rename.unwrap_or(display_ident);
-
-    if ref_ids.is_empty() {
-        return Ok(());
-    }
-
-    let cardinality = if reverse {
-        // Reverse lookups are always multi-valued.
-        "many".to_string()
-    } else {
-        schema.cardinality(forward_ident)
-    };
-
-    // Build a self-referencing recursive spec for sub-pulls.
-    let self_spec = PullAttrSpec::RecursiveSpec {
-        ident: display_ident.to_string(),
-        reverse,
-        forward_ident: forward_ident.to_string(),
-        depth: rec_depth.clone(),
-        rename: rename.map(|s| s.to_string()),
-    };
-
-    if cardinality == "one" {
-        let ref_id = ref_ids[0];
-        if visited.contains(&ref_id) {
-            // Cycle detected: return just {:db/id N} per Datomic behavior.
-            result_map.insert(output_key.to_string(), json!({":db/id": ref_id}));
-        } else {
-            let was_new = visited.insert(ref_id);
-            let mut sub_map = serde_json::Map::new();
-            sub_map.insert(":db/id".to_string(), json!(ref_id));
-            // Pull all attributes of the target (excluding the recursive one), plus recurse.
-            pull_all_attributes_for_recursive(
-                client,
-                schema,
-                db_schema,
-                store_id,
-                ref_id,
-                forward_ident,
-                &mut sub_map,
-                visited,
-                current_depth + 1,
-            )?;
-            execute_pull(
-                client,
-                schema,
-                db_schema,
-                store_id,
-                ref_id,
-                &[self_spec],
-                &mut sub_map,
-                visited,
-                current_depth + 1,
-            )?;
-            if was_new {
-                visited.remove(&ref_id);
-            }
-            result_map.insert(output_key.to_string(), serde_json::Value::Object(sub_map));
-        }
-    } else {
-        let mut arr = Vec::new();
-        for ref_id in &ref_ids {
-            if visited.contains(ref_id) {
-                // Cycle detected: return just {:db/id N} per Datomic behavior.
-                arr.push(json!({":db/id": *ref_id}));
-            } else {
-                let was_new = visited.insert(*ref_id);
-                let mut sub_map = serde_json::Map::new();
-                sub_map.insert(":db/id".to_string(), json!(*ref_id));
-                pull_all_attributes_for_recursive(
-                    client,
-                    schema,
-                    db_schema,
-                    store_id,
-                    *ref_id,
-                    forward_ident,
-                    &mut sub_map,
-                    visited,
-                    current_depth + 1,
-                )?;
-                execute_pull(
-                    client,
-                    schema,
-                    db_schema,
-                    store_id,
-                    *ref_id,
-                    &[self_spec.clone()],
-                    &mut sub_map,
-                    visited,
-                    current_depth + 1,
-                )?;
-                if was_new {
-                    visited.remove(ref_id);
-                }
-                arr.push(serde_json::Value::Object(sub_map));
-            }
-        }
-        result_map.insert(output_key.to_string(), json!(arr));
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Database query helpers
-// ---------------------------------------------------------------------------
-
-/// Query forward ref values for an entity's attribute.
-/// Returns the referenced entity IDs.
-fn query_forward_refs(
-    client: &SpiClient<'_>,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    ident: &str,
-    limit: Option<&LimitSpec>,
-) -> Result<Vec<i64>, PullError> {
-    // Forward refs only come from datoms_ref_new.
-    let escaped_ident = ident.replace('\'', "''");
-    let query = format!(
-        "SELECT d.v \
-         FROM {ref_table} d \
-         JOIN {schema}.schema s ON d.a = s.entid \
-         WHERE d.store_id = {store_id} AND d.e = {entity_id} \
-               AND s.ident = '{escaped_ident}'",
-        schema = db_schema,
-        ref_table = basis_table(db_schema, "ref"),
-        store_id = store_id,
-        entity_id = entity_id,
-    );
-
-    let max_rows = resolve_limit(limit);
-    let mut ref_ids = Vec::new();
-
-    for row in client.select(&query, None, &[])? {
-        if ref_ids.len() >= max_rows {
-            break;
-        }
-        let ref_id: i64 = row.get(1)?.ok_or("Missing v_ref")?;
-        ref_ids.push(ref_id);
-    }
-
-    Ok(ref_ids)
-}
-
-/// Query reverse refs: find all entities whose `forward_ident` attribute points to `entity_id`.
-fn query_reverse_refs(
-    client: &SpiClient<'_>,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    forward_ident: &str,
-    limit: Option<&LimitSpec>,
-) -> Result<Vec<i64>, PullError> {
-    // Reverse refs only come from datoms_ref_new.
-    let escaped_ident = forward_ident.replace('\'', "''");
-    let query = format!(
-        "SELECT d.e \
-         FROM {ref_table} d \
-         JOIN {schema}.schema s ON d.a = s.entid \
-         WHERE d.store_id = {store_id} AND s.ident = '{escaped_ident}' \
-               AND d.v = {entity_id}",
-        schema = db_schema,
-        ref_table = basis_table(db_schema, "ref"),
-        store_id = store_id,
-        entity_id = entity_id,
-    );
-
-    let max_rows = resolve_limit(limit);
-    let mut ref_ids = Vec::new();
-
-    for row in client.select(&query, None, &[])? {
-        if ref_ids.len() >= max_rows {
-            break;
-        }
-        let e: i64 = row.get(1)?.ok_or("Missing entity")?;
-        ref_ids.push(e);
-    }
-
-    Ok(ref_ids)
-}
-
-/// Batch query forward ref values for multiple entities at once.
-/// Returns a map from source entity ID to the list of referenced entity IDs.
-///
-/// This eliminates the N+1 problem when following refs across many entities,
-/// e.g., for map specs in `pull_many`.
-#[expect(dead_code)]
-fn query_forward_refs_batched(
-    client: &SpiClient<'_>,
-    db_schema: &str,
-    store_id: i64,
-    entity_ids: &[i64],
-    ident: &str,
-    limit: Option<&LimitSpec>,
-) -> Result<HashMap<i64, Vec<i64>>, PullError> {
-    if entity_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let max_rows = resolve_limit(limit);
-    let eid_csv: String = entity_ids
-        .iter()
-        .map(|id| id.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let escaped_ident = ident.replace('\'', "''");
-
-    // Batched forward refs only come from datoms_ref_new.
-    let query = format!(
-        "SELECT d.e, d.v \
-         FROM {ref_table} d \
-         JOIN {schema}.schema s ON d.a = s.entid \
-         WHERE d.store_id = {store_id} AND d.e IN ({eid_csv}) \
-               AND s.ident = '{escaped_ident}' \
-         ORDER BY d.e",
-        schema = db_schema,
-        ref_table = basis_table(db_schema, "ref"),
-        store_id = store_id,
-    );
-
-    let mut result: HashMap<i64, Vec<i64>> = HashMap::new();
-    for row in client.select(&query, None, &[])? {
-        let eid: i64 = row.get(1)?.ok_or("Missing entity id")?;
-        let ref_id: i64 = row.get(2)?.ok_or("Missing v_ref")?;
-        let entry = result.entry(eid).or_default();
-        if entry.len() < max_rows {
-            entry.push(ref_id);
-        }
-    }
-
-    Ok(result)
-}
-
-/// Pull all attributes for an entity during recursive pulls.
-///
-/// Non-ref attributes are included directly. Ref attributes that are NOT the
-/// recursive attribute itself are included as `{:db/id N}` stubs (or
-/// recursively expanded if the attribute is `:db/isComponent`). The recursive
-/// attribute is excluded because the caller handles it via its own
-/// `RecursiveSpec`.
-fn pull_all_attributes_for_recursive(
-    client: &SpiClient<'_>,
-    schema: &SchemaCache,
-    db_schema: &str,
-    store_id: i64,
-    entity_id: i64,
-    recursive_forward_ident: &str,
-    result_map: &mut serde_json::Map<String, serde_json::Value>,
-    visited: &mut HashSet<i64>,
-    depth: usize,
-) -> Result<(), PullError> {
-    let datoms_subquery = build_union_all_datoms_query(
-        db_schema,
-        store_id,
-        "a, ",
-        &format!("e = {} AND added = true", entity_id),
-        "",
-    );
-    let query = format!(
-        "SELECT s.ident, s.cardinality::TEXT, s.component, d.value_type_tag, \
-                d.v_ref, d.v_bool, d.v_long, d.v_double, \
-                d.v_text, d.v_keyword, \
-                d.v_instant_micros, d.v_uuid, d.v_bytes \
-         FROM ({datoms_subquery}) AS d \
-         JOIN {schema}.schema s ON d.a = s.entid \
-         WHERE true \
-         ORDER BY s.ident",
-        schema = db_schema
-    );
-
-    // Collect rows first so we can process component refs after releasing the cursor.
-    struct AttrRow {
-        ident: String,
-        cardinality: String,
-        is_component: bool,
-        v_type_tag: i16,
-        decoded: serde_json::Value,
-        ref_id: Option<i64>,
-    }
-
-    let mut rows = Vec::new();
-    for row in client.select(&query, None, &[])? {
-        let ident: String = row.get(1)?.ok_or("Missing ident")?;
-        let cardinality: String = row.get(2)?.ok_or("Missing cardinality")?;
-        let is_component: bool = row.get(3)?.unwrap_or(false);
-        let v_type_tag: i16 = row.get(4)?.ok_or("Missing type tag")?;
-        let (decoded, ref_id) = decode_row_typed_value(&row, v_type_tag, 5)?;
-        rows.push(AttrRow {
-            ident,
-            cardinality,
-            is_component,
-            v_type_tag,
-            decoded,
-            ref_id,
-        });
-    }
-
-    for attr_row in &rows {
-        // Skip the recursive attribute -- the caller handles it.
-        if attr_row.ident == recursive_forward_ident {
-            continue;
-        }
-
-        if attr_row.v_type_tag == type_tag::REF {
-            let rid = attr_row.ref_id.ok_or("Missing ref ID")?;
-            if attr_row.is_component && depth < MAX_RECURSION_DEPTH && !visited.contains(&rid) {
-                // Component ref: recursively pull all attributes.
-                let mut sub_map = serde_json::Map::new();
-                sub_map.insert(":db/id".to_string(), json!(rid));
-                visited.insert(rid);
-                pull_wildcard(
-                    client,
-                    schema,
-                    db_schema,
-                    store_id,
-                    rid,
-                    &mut sub_map,
-                    &HashSet::new(),
-                    visited,
-                    depth + 1,
-                )?;
-                let value = serde_json::Value::Object(sub_map);
-                insert_value(result_map, &attr_row.ident, value, &attr_row.cardinality);
-            } else {
-                // Non-component ref: return as {:db/id N}.
-                let ref_obj = json!({":db/id": rid});
-                insert_value(result_map, &attr_row.ident, ref_obj, &attr_row.cardinality);
-            }
-        } else {
-            insert_value(
-                result_map,
-                &attr_row.ident,
-                attr_row.decoded.clone(),
-                &attr_row.cardinality,
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// Resolve a LimitSpec to a concrete maximum row count.
-fn resolve_limit(limit: Option<&LimitSpec>) -> usize {
-    match limit {
-        Some(LimitSpec::Count(n)) => *n,
-        Some(LimitSpec::Unlimited) => usize::MAX,
-        None => DEFAULT_MANY_LIMIT,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Value decoding
-// ---------------------------------------------------------------------------
-
-/// Insert a decoded value into the result map, handling cardinality.
-/// For cardinality "many", values are accumulated into a JSON array.
-/// For cardinality "one", the last value wins.
-fn insert_value(
-    map: &mut serde_json::Map<String, serde_json::Value>,
-    key: &str,
-    value: serde_json::Value,
-    cardinality: &str,
-) {
-    if cardinality == "many" {
-        if let Some(existing) = map.get_mut(key) {
-            if let Some(arr) = existing.as_array_mut() {
-                arr.push(value);
-            } else {
-                let prev = existing.clone();
-                *existing = json!([prev, value]);
-            }
-        } else {
-            map.insert(key.to_string(), json!([value]));
-        }
-    } else {
+    if let Some(value) = value {
         map.insert(key.to_string(), value);
-    }
-}
-
-/// Decode a typed value from an SPI row based on value_type_tag.
-///
-/// The row is expected to have the typed value columns starting at `col_offset`:
-///   col_offset + 0 = v_ref (BIGINT)
-///   col_offset + 1 = v_bool (BOOLEAN)
-///   col_offset + 2 = v_long (BIGINT)
-///   col_offset + 3 = v_double (DOUBLE PRECISION)
-///   col_offset + 4 = v_text (TEXT)
-///   col_offset + 5 = v_keyword (TEXT)
-///   col_offset + 6 = v_instant_micros (BIGINT, pre-extracted in SQL)
-///   col_offset + 7 = v_uuid (TEXT, cast in SQL)
-///   col_offset + 8 = v_bytes (BYTEA)
-///
-/// Returns (decoded_json_value, optional_ref_id).
-fn decode_row_typed_value(
-    row: &pgrx::spi::SpiHeapTupleData<'_>,
-    type_tag: i16,
-    col_offset: usize,
-) -> Result<(serde_json::Value, Option<i64>), PullError> {
-    match type_tag {
-        type_tag::REF => {
-            let ref_id: i64 = row.get(col_offset)?.ok_or("Missing v_ref")?;
-            Ok((json!(ref_id), Some(ref_id)))
-        }
-        type_tag::BOOLEAN => {
-            let b: bool = row.get(col_offset + 1)?.ok_or("Missing v_bool")?;
-            Ok((json!(b), None))
-        }
-        type_tag::LONG => {
-            let n: i64 = row.get(col_offset + 2)?.ok_or("Missing v_long")?;
-            Ok((json!(n), None))
-        }
-        type_tag::DOUBLE => {
-            let f: f64 = row.get(col_offset + 3)?.ok_or("Missing v_double")?;
-            Ok((json!(f), None))
-        }
-        type_tag::STRING => {
-            let s: String = row.get(col_offset + 4)?.ok_or("Missing v_text")?;
-            Ok((json!(s), None))
-        }
-        type_tag::KEYWORD => {
-            let s: String = row.get(col_offset + 5)?.ok_or("Missing v_keyword")?;
-            Ok((json!(format!(":{s}")), None))
-        }
-        type_tag::INSTANT => {
-            let micros: i64 = row.get(col_offset + 6)?.ok_or("Missing v_instant_micros")?;
-            Ok((json!(micros), None))
-        }
-        type_tag::UUID => {
-            let s: String = row.get(col_offset + 7)?.ok_or("Missing v_uuid")?;
-            Ok((json!(s), None))
-        }
-        type_tag::BYTES => {
-            let b: Vec<u8> = row.get(col_offset + 8)?.ok_or("Missing v_bytes")?;
-            Ok((json!(hex::encode(b)), None))
-        }
-        _ => Err(MentatError::UnsupportedType { type_tag }.into()),
     }
 }
 
@@ -2308,35 +1023,6 @@ fn decode_row_typed_value(
 #[pg_schema]
 mod tests {
     use super::*;
-
-    /// basis_table reads the tables under the schema it is given, on every
-    /// basis (the named-stores merge passes the store's schema).
-    #[pg_test]
-    fn test_basis_table_uses_the_given_schema() {
-        crate::ensure_extension_loaded();
-        assert_eq!(basis_table("mentat", "ref"), "mentat.current_ref");
-        for (as_of, since) in [(Some(5), None), (None, Some(3)), (Some(5), Some(3))] {
-            let sql = with_basis(Some(PullBasis { as_of, since }), || {
-                basis_table("\"mentat_s\"", "text")
-            });
-            assert!(
-                sql.contains("\"mentat_s\".") && !sql.contains("mentat."),
-                "{sql}"
-            );
-        }
-        let both = with_basis(
-            Some(PullBasis {
-                as_of: Some(5),
-                since: Some(3),
-            }),
-            || basis_table("mentat", "long"),
-        );
-        assert!(both.contains("FROM mentat.datoms_long_new g"), "{both}");
-        assert!(both.contains("g.tx <= 5 AND g.tx > 3"), "{both}");
-        assert!(both.contains("r.tx <= 5"), "{both}");
-        // The basis is scoped to with_basis.
-        assert_eq!(basis_table("mentat", "long"), "mentat.current_long");
-    }
 
     #[pg_test]
     fn test_parse_simple_pattern() -> Result<(), PullError> {
@@ -2350,9 +1036,9 @@ mod tests {
         let specs = parse_pull_pattern(&items)?;
         assert_eq!(specs.len(), 2);
         match &specs[0] {
-            PullAttrSpec::Attribute { ident, reverse, .. } => {
-                assert_eq!(ident, ":person/name");
-                assert!(!reverse);
+            PullAttrSpec::Attribute(a) => {
+                assert_eq!(a.ident, ":person/name");
+                assert!(!a.reverse);
             }
             _ => panic!("expected Attribute"),
         }
@@ -2386,15 +1072,10 @@ mod tests {
         let specs = parse_pull_pattern(&items)?;
         assert_eq!(specs.len(), 1);
         match &specs[0] {
-            PullAttrSpec::Attribute {
-                ident,
-                reverse,
-                forward_ident,
-                ..
-            } => {
-                assert_eq!(ident, ":person/_friends");
-                assert!(reverse);
-                assert_eq!(forward_ident, ":person/friends");
+            PullAttrSpec::Attribute(a) => {
+                assert_eq!(a.ident, ":person/_friends");
+                assert!(a.reverse);
+                assert_eq!(a.forward_ident, ":person/friends");
             }
             _ => panic!("expected Attribute"),
         }
@@ -2413,10 +1094,8 @@ mod tests {
         let specs = parse_pull_pattern(&items)?;
         assert_eq!(specs.len(), 1);
         match &specs[0] {
-            PullAttrSpec::MapSpec {
-                ident, sub_pattern, ..
-            } => {
-                assert_eq!(ident, ":person/friends");
+            PullAttrSpec::MapSpec(a, sub_pattern) => {
+                assert_eq!(a.ident, ":person/friends");
                 assert_eq!(sub_pattern.len(), 1);
             }
             _ => panic!("expected MapSpec"),
@@ -2436,7 +1115,7 @@ mod tests {
         let specs = parse_pull_pattern(&items)?;
         assert_eq!(specs.len(), 1);
         match &specs[0] {
-            PullAttrSpec::RecursiveSpec { depth, .. } => {
+            PullAttrSpec::RecursiveSpec(_, depth) => {
                 assert!(matches!(depth, RecursionDepth::Unbounded));
             }
             _ => panic!("expected RecursiveSpec"),
@@ -2456,7 +1135,7 @@ mod tests {
         let specs = parse_pull_pattern(&items)?;
         assert_eq!(specs.len(), 1);
         match &specs[0] {
-            PullAttrSpec::RecursiveSpec { depth, .. } => {
+            PullAttrSpec::RecursiveSpec(_, depth) => {
                 assert!(matches!(depth, RecursionDepth::Bounded(3)));
             }
             _ => panic!("expected RecursiveSpec"),
@@ -2467,34 +1146,22 @@ mod tests {
     #[pg_test]
     fn test_edn_to_json() {
         crate::ensure_extension_loaded();
-        assert_eq!(edn_to_json(&edn::Value::Integer(42)), json!(42));
-        assert_eq!(edn_to_json(&edn::Value::Boolean(true)), json!(true));
         assert_eq!(
-            edn_to_json(&edn::Value::Text("hello".into())),
+            edn_to_json(&edn::Value::Integer(42), Style::Pull),
+            json!(42)
+        );
+        assert_eq!(
+            edn_to_json(&edn::Value::Boolean(true), Style::Pull),
+            json!(true)
+        );
+        assert_eq!(
+            edn_to_json(&edn::Value::Text("hello".into()), Style::Pull),
             json!("hello")
         );
-        assert_eq!(edn_to_json(&edn::Value::Nil), serde_json::Value::Null);
-    }
-
-    #[pg_test]
-    fn test_insert_value_cardinality_one() {
-        crate::ensure_extension_loaded();
-        let mut map = serde_json::Map::new();
-        insert_value(&mut map, ":name", json!("Alice"), "one");
-        assert_eq!(map.get(":name"), Some(&json!("Alice")));
-        // Second insert overwrites.
-        insert_value(&mut map, ":name", json!("Bob"), "one");
-        assert_eq!(map.get(":name"), Some(&json!("Bob")));
-    }
-
-    #[pg_test]
-    fn test_insert_value_cardinality_many() {
-        crate::ensure_extension_loaded();
-        let mut map = serde_json::Map::new();
-        insert_value(&mut map, ":tags", json!("a"), "many");
-        assert_eq!(map.get(":tags"), Some(&json!(["a"])));
-        insert_value(&mut map, ":tags", json!("b"), "many");
-        assert_eq!(map.get(":tags"), Some(&json!(["a", "b"])));
+        assert_eq!(
+            edn_to_json(&edn::Value::Nil, Style::Pull),
+            serde_json::Value::Null
+        );
     }
 
     /// Test that cycle detection prevents infinite loops on circular references.
@@ -2800,23 +1467,16 @@ mod tests {
             ]'::TEXT)",
         )?;
 
-        let result = Spi::get_one::<JsonB>("SELECT edn_pull('[{:person/friend ...}]', 5000)")?;
+        let result =
+            Spi::get_one::<JsonB>("SELECT edn_pull('[:person/name {:person/friend ...}]', 5000)")?;
 
         assert!(result.is_some(), "Mixed recursive pull should succeed");
         if let Some(JsonB(json_val)) = result {
             let obj = json_val.as_object().expect("root should be object");
             assert_eq!(obj.get(":db/id"), Some(&json!(5000)));
 
-            // The pattern [{:person/friend ...}] requests only :person/friend at
-            // the root, so the root carries :db/id + :person/friend and not
-            // :person/name. Recursed children, however, are expanded with all of
-            // their attributes (this is what test_recursive_bounded_depth also
-            // relies on).
-            assert!(
-                obj.get(":person/name").is_none(),
-                "Root should not carry :person/name for a bare recursive spec, got: {:?}",
-                obj
-            );
+            // The recursion pulls the pattern it stands in at every level.
+            assert_eq!(obj.get(":person/name"), Some(&json!("Alice")));
 
             // Follow to Bob
             let bob = obj
@@ -2876,7 +1536,8 @@ mod tests {
         )?;
 
         // Depth 2: should get N0 -> N1 -> N2, but N2 should NOT have :node/next
-        let result = Spi::get_one::<JsonB>("SELECT edn_pull('[{:node/next 2}]', 6000)")?;
+        let result =
+            Spi::get_one::<JsonB>("SELECT edn_pull('[:node/label {:node/next 2}]', 6000)")?;
 
         assert!(result.is_some(), "Bounded depth pull should succeed");
         if let Some(JsonB(json_val)) = result {
@@ -2937,7 +1598,8 @@ mod tests {
         )?;
 
         // Reverse recursive: from VP, find who reports to them recursively
-        let result = Spi::get_one::<JsonB>("SELECT edn_pull('[{:mgr/_reports-to 3}]', 7000)")?;
+        let result =
+            Spi::get_one::<JsonB>("SELECT edn_pull('[:mgr/name {:mgr/_reports-to 3}]', 7000)")?;
 
         assert!(result.is_some(), "Reverse recursive pull should succeed");
         if let Some(JsonB(json_val)) = result {
@@ -2975,7 +1637,8 @@ mod tests {
     /// Test component with recursive combined: component attribute within a recursively-pulled entity.
     ///
     /// Setup: Person has :person/friend (recursive) and :person/address (component).
-    /// Pattern: `{:person/friend ...}` should at each level include addresses as expanded components.
+    /// Pattern: `[:person/name :person/address {:person/friend ...}]` includes the
+    /// address at each level as an expanded component.
     #[pg_test]
     fn test_component_within_recursive_pull() -> spi::Result<()> {
         crate::ensure_extension_loaded();
@@ -3004,25 +1667,19 @@ mod tests {
             ]'::TEXT)",
         )?;
 
-        let result = Spi::get_one::<JsonB>("SELECT edn_pull('[{:person/friend ...}]', 8000)")?;
+        let result = Spi::get_one::<JsonB>(
+            "SELECT edn_pull('[:person/name :person/address {:person/friend ...}]', 8000)",
+        )?;
 
         assert!(result.is_some(), "Component+recursive pull should succeed");
         if let Some(JsonB(json_val)) = result {
             let alice = json_val.as_object().expect("root should be object");
             assert_eq!(alice.get(":db/id"), Some(&json!(8000)));
 
-            // The bare recursive spec [{:person/friend ...}] requests only
-            // :person/friend at the root, so the root is not auto-expanded with
-            // its other attributes (:person/name, :person/address). The
-            // component expansion happens on the recursed child below.
-            assert!(
-                alice.get(":person/name").is_none(),
-                "Root should not carry :person/name for a bare recursive spec, got: {:?}",
-                alice
-            );
+            assert_eq!(alice.get(":person/name"), Some(&json!("Alice")));
 
-            // Bob is a recursed child, so he is expanded with all attributes,
-            // and his component :person/address is fully expanded.
+            // Bob is pulled with the same pattern, his component address
+            // expanded.
             let bob = alice
                 .get(":person/friend")
                 .expect("Alice should have :person/friend");
@@ -3047,8 +1704,7 @@ mod tests {
 
     /// Test pull_many with recursive map specs.
     ///
-    /// Verifies that mentat_pull_many correctly handles map specs
-    /// by falling back to per-entity pulls.
+    /// Verifies that mentat_pull_many correctly handles map specs.
     #[pg_test]
     fn test_pull_many_with_map_spec() -> spi::Result<()> {
         crate::ensure_extension_loaded();

@@ -302,30 +302,30 @@ pub fn log(
     let sql = format!(
         r"
         SELECT d.tx,
-               t.tx_instant::TEXT AS tx_instant,
+               t.tx_instant::pg_catalog.text AS tx_instant,
                d.e,
                d.a,
                d.type_tag,
                d.v_text,
                d.added
         FROM (
-            SELECT tx, e, a, 0::smallint AS type_tag, v::text AS v_text, added
+            SELECT tx, e, a, 0::smallint AS type_tag, v::pg_catalog.text AS v_text, added
               FROM {schema}.datoms_ref_new
              WHERE store_id = $1 AND tx > $2 AND tx <= $3
             UNION ALL
-            SELECT tx, e, a, 1::smallint, v::text, added
+            SELECT tx, e, a, 1::smallint, v::pg_catalog.text, added
               FROM {schema}.datoms_boolean_new
              WHERE store_id = $1 AND tx > $2 AND tx <= $3
             UNION ALL
-            SELECT tx, e, a, 2::smallint, v::text, added
+            SELECT tx, e, a, 2::smallint, v::pg_catalog.text, added
               FROM {schema}.datoms_long_new
              WHERE store_id = $1 AND tx > $2 AND tx <= $3
             UNION ALL
-            SELECT tx, e, a, 3::smallint, v::text, added
+            SELECT tx, e, a, 3::smallint, v::pg_catalog.text, added
               FROM {schema}.datoms_double_new
              WHERE store_id = $1 AND tx > $2 AND tx <= $3
             UNION ALL
-            SELECT tx, e, a, 4::smallint, v::text, added
+            SELECT tx, e, a, 4::smallint, v::pg_catalog.text, added
               FROM {schema}.datoms_instant_new
              WHERE store_id = $1 AND tx > $2 AND tx <= $3
             UNION ALL
@@ -337,11 +337,11 @@ pub fn log(
               FROM {schema}.datoms_keyword_new
              WHERE store_id = $1 AND tx > $2 AND tx <= $3
             UNION ALL
-            SELECT tx, e, a, 10::smallint, v::text, added
+            SELECT tx, e, a, 10::smallint, v::pg_catalog.text, added
               FROM {schema}.datoms_uuid_new
              WHERE store_id = $1 AND tx > $2 AND tx <= $3
             UNION ALL
-            SELECT tx, e, a, 11::smallint, encode(v, 'hex'), added
+            SELECT tx, e, a, 11::smallint, pg_catalog.encode(v, 'hex'), added
               FROM {schema}.datoms_bytes_new
              WHERE store_id = $1 AND tx > $2 AND tx <= $3
         ) d

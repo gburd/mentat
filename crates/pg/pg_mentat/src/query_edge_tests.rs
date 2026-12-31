@@ -817,8 +817,8 @@ mod tests {
             q(by_input, r#"{"inputs": ["abc"]}"#),
             serde_json::json!([["abc"]])
         );
-        // A string attribute against an integer: PostgreSQL's own error, not
-        // a crash, and the backend runs the next query.
+        // A string attribute against an integer is no match, not a crash, and
+        // the backend runs the next query.
         Spi::run(
             "CREATE OR REPLACE FUNCTION pg_temp.try_q(query TEXT, inputs JSONB) RETURNS TEXT \
              LANGUAGE plpgsql AS $$ BEGIN RETURN edn_q(query, inputs)::TEXT; \
@@ -830,7 +830,7 @@ mod tests {
         ))
         .expect("an integer input after a string one")
         .unwrap_or_default();
-        assert!(err.contains("operator does not exist"), "{err}");
+        assert!(err.contains("\"result\": []"), "{err}");
         assert_eq!(
             q(by_input, r#"{"inputs": ["abc"]}"#),
             serde_json::json!([["abc"]])

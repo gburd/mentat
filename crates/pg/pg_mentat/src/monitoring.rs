@@ -174,23 +174,6 @@ pub fn record_union_all_fallback() {
     });
 }
 
-/// The schema-aware / UNION ALL fallback counters, to put back with
-/// [`restore_plan_counts`] when a query is compiled a second time.
-pub fn plan_counts() -> (u64, u64) {
-    QUERY_STATS.with(|stats| {
-        let s = stats.borrow();
-        (s.schema_aware_hits, s.union_all_fallbacks)
-    })
-}
-
-pub fn restore_plan_counts((hits, fallbacks): (u64, u64)) {
-    QUERY_STATS.with(|stats| {
-        let mut s = stats.borrow_mut();
-        s.schema_aware_hits = hits;
-        s.union_all_fallbacks = fallbacks;
-    });
-}
-
 /// Record a prepared statement cache hit.
 pub fn record_stmt_cache_hit() {
     QUERY_STATS.with(|stats| {
@@ -302,25 +285,26 @@ pub fn mentat_index_health() -> Result<
     let rows = Spi::connect(|client| {
         let query = r"
             SELECT
-                i.schemaname || '.' || i.relname AS table_name,
-                i.indexrelname AS index_name,
-                pg_size_pretty(pg_relation_size(i.indexrelid)) AS index_size,
-                pg_size_pretty(pg_relation_size(i.relid)) AS table_size,
+                i.schemaname::pg_catalog.text || '.' || i.relname::pg_catalog.text AS table_name,
+                i.indexrelname::pg_catalog.text AS index_name,
+                pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.indexrelid)) AS index_size,
+                pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.relid)) AS table_size,
                 i.idx_scan AS index_scans,
                 i.idx_tup_fetch AS rows_fetched,
                 t.n_dead_tup AS dead_tuples,
                 CASE
-                    WHEN pg_relation_size(i.relid) > 8192 AND t.n_live_tup > 0 THEN
-                        ROUND(
-                            (t.n_dead_tup::FLOAT / GREATEST(t.n_live_tup + t.n_dead_tup, 1)) * 100,
+                    WHEN pg_catalog.pg_relation_size(i.relid) > 8192 AND t.n_live_tup > 0 THEN
+                        pg_catalog.round(
+                            (t.n_dead_tup::NUMERIC / GREATEST(t.n_live_tup + t.n_dead_tup, 1)::NUMERIC)
+                                * 100::NUMERIC,
                             1
                         )
                     ELSE 0
-                END AS bloat_estimate_pct
-            FROM pg_stat_user_indexes i
-            JOIN pg_stat_user_tables t ON t.relid = i.relid
+                END::DOUBLE PRECISION AS bloat_estimate_pct
+            FROM pg_catalog.pg_stat_user_indexes i
+            JOIN pg_catalog.pg_stat_user_tables t ON t.relid = i.relid
             WHERE i.schemaname = 'mentat'
-            ORDER BY pg_relation_size(i.indexrelid) DESC
+            ORDER BY pg_catalog.pg_relation_size(i.indexrelid) DESC
         ";
 
         let result = client.select(query, None, &[])?;
@@ -370,20 +354,28 @@ pub fn mentat_health_check() -> Result<pgrx::JsonB, Box<dyn std::error::Error + 
     let result = Spi::connect(|client| {
         // Check core tables
         let schema_count: i64 = client
-            .select("SELECT COUNT(*)::BIGINT FROM mentat.schema", None, &[])
+            .select(
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.schema",
+                None,
+                &[],
+            )
             .ok()
             .and_then(|mut rows| rows.next().and_then(|r| r.get::<i64>(1).ok().flatten()))
             .unwrap_or(0);
 
         let store_count: i64 = client
-            .select("SELECT COUNT(*)::BIGINT FROM mentat.stores", None, &[])
+            .select(
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.stores",
+                None,
+                &[],
+            )
             .ok()
             .and_then(|mut rows| rows.next().and_then(|r| r.get::<i64>(1).ok().flatten()))
             .unwrap_or(0);
 
         let tx_count: i64 = client
             .select(
-                "SELECT COUNT(*)::BIGINT FROM mentat.transactions",
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.transactions",
                 None,
                 &[],
             )
@@ -405,7 +397,7 @@ pub fn mentat_health_check() -> Result<pgrx::JsonB, Box<dyn std::error::Error + 
         for table in &type_tables {
             let count: i64 = client
                 .select(
-                    &format!("SELECT COUNT(*)::BIGINT FROM {} LIMIT 1", table),
+                    &format!("SELECT pg_catalog.count(*)::BIGINT FROM {} LIMIT 1", table),
                     None,
                     &[],
                 )
@@ -449,79 +441,4 @@ pub fn mentat_health_check() -> Result<pgrx::JsonB, Box<dyn std::error::Error + 
     })?;
 
     Ok(pgrx::JsonB(result))
-}
-
-// ============================================================================
-// Index Health SQL View Creation
-// ============================================================================
-
-/// Generate the SQL to create the `mentat.index_health` view.
-///
-/// This view provides a persistent, queryable interface to index bloat
-/// and usage statistics. It's created during `CREATE EXTENSION` and
-/// can be refreshed at any time.
-pub fn index_health_view_sql() -> &'static str {
-    r"
-    CREATE OR REPLACE VIEW mentat.index_health AS
-    SELECT
-        i.schemaname || '.' || i.relname AS table_name,
-        i.indexrelname AS index_name,
-        pg_size_pretty(pg_relation_size(i.indexrelid)) AS index_size,
-        pg_size_pretty(pg_relation_size(i.relid)) AS table_size,
-        i.idx_scan AS index_scans,
-        i.idx_tup_fetch AS rows_fetched,
-        t.n_dead_tup AS dead_tuples,
-        t.n_live_tup AS live_tuples,
-        CASE
-            WHEN t.n_live_tup + t.n_dead_tup > 0 THEN
-                ROUND(
-                    (t.n_dead_tup::FLOAT / (t.n_live_tup + t.n_dead_tup)) * 100,
-                    1
-                )
-            ELSE 0
-        END AS bloat_estimate_pct,
-        t.last_vacuum,
-        t.last_autovacuum,
-        t.last_analyze,
-        t.last_autoanalyze
-    FROM pg_stat_user_indexes i
-    JOIN pg_stat_user_tables t ON t.relid = i.relid
-    WHERE i.schemaname = 'mentat'
-    ORDER BY pg_relation_size(i.indexrelid) DESC
-    "
-}
-
-/// Generate the SQL to create the `mentat.table_health` view.
-///
-/// Shows table-level statistics including row counts, dead tuples,
-/// sizes, and maintenance timestamps.
-pub fn table_health_view_sql() -> &'static str {
-    r"
-    CREATE OR REPLACE VIEW mentat.table_health AS
-    SELECT
-        schemaname || '.' || relname AS table_name,
-        n_live_tup AS live_tuples,
-        n_dead_tup AS dead_tuples,
-        CASE
-            WHEN n_live_tup + n_dead_tup > 0 THEN
-                ROUND(
-                    (n_dead_tup::FLOAT / (n_live_tup + n_dead_tup)) * 100,
-                    1
-                )
-            ELSE 0
-        END AS dead_pct,
-        pg_size_pretty(pg_relation_size(relid)) AS table_size,
-        pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
-        last_vacuum,
-        last_autovacuum,
-        last_analyze,
-        last_autoanalyze,
-        vacuum_count,
-        autovacuum_count,
-        analyze_count,
-        autoanalyze_count
-    FROM pg_stat_user_tables
-    WHERE schemaname = 'mentat'
-    ORDER BY pg_total_relation_size(relid) DESC
-    "
 }

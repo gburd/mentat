@@ -4,6 +4,7 @@
 #[pgrx::pg_schema]
 mod tests {
     use pgrx::prelude::*;
+    use serde_json::json;
 
     fn setup() {
         crate::ensure_extension_loaded();
@@ -439,6 +440,61 @@ mod tests {
         assert!((s.as_f64().expect("f64") - 10.5).abs() < 1e-9, "sum {s}");
     }
 
+    /// min and max can read the end of an index instead of every value; beside
+    /// an aggregate that repeated tuples do change, the tuples are still a set.
+    #[pg_test]
+    fn test_agg_min_max_from_an_index() {
+        setup();
+        setup_monsters();
+        for (find, want) in [
+            ("(min ?h) (max ?h)", json!([[1, 3]])),
+            ("(min ?h) (count ?h)", json!([[1, 2]])),
+            ("(max ?h) (sum ?h)", json!([[3, 4]])),
+        ] {
+            let q = format!("[:find {find} :where [_ :monster/heads ?h]]");
+            assert_eq!(json!(rows(&q)), want, "{q}");
+        }
+        assert_eq!(
+            json!(rows(
+                "[:find ?h (max ?w) :where [?m :monster/heads ?h] [?m :monster/weight ?w]]"
+            )),
+            json!([[1, 2.5], [3, 4.0]])
+        );
+        let none = "[:find (min ?h) :where [_ :monster/heads ?h] [(> ?h 99)]]";
+        assert_eq!(json!(rows(none)), json!([]));
+        // Either would make PostgreSQL read all of them.
+        let sql = sql_of("[:find (min ?h) (max ?h) :where [_ :monster/heads ?h]]");
+        assert!(
+            !sql.contains("DISTINCT") && !sql.contains("count("),
+            "{sql}"
+        );
+    }
+
+    /// Among longs and doubles, longs above 2^53 that are one double are still
+    /// in order.
+    #[pg_test]
+    fn test_agg_order_of_large_longs_and_doubles() {
+        setup();
+        setup_monsters();
+        let high = 9_007_199_254_740_993_i64;
+        let longs: Vec<String> = (0..6).map(|i| (high - i).to_string()).collect();
+        for tx in [
+            "[{:db/ident :big/n :db/valueType :db.type/long :db/cardinality :db.cardinality/many}]"
+                .to_string(),
+            format!("[{{:db/id 9000 :big/n [{}]}}]", longs.join(" ")),
+        ] {
+            crate::functions::transact::mentat_transact(&tx).expect(&tx);
+        }
+        let both = ":where (or [_ :big/n ?v] [_ :monster/weight ?v])";
+        for (q, want) in [
+            (format!("(max 1 ?v) . {both}"), json!([high])),
+            (format!("(max 2 ?v) . {both}"), json!([high, high - 1])),
+            (format!("?v . {both} :order (desc ?v)"), json!(high)),
+        ] {
+            assert_eq!(scalar_result(&format!("[:find {q}]")), want, "{q}");
+        }
+    }
+
     #[pg_test]
     fn test_agg_count_value_var_with_and_without_with() {
         setup();
@@ -501,7 +557,7 @@ mod tests {
         // (?h, ?m) with ?m the entity of a cardinality-one pattern is a key of
         // the join: plain COUNT(*), no DISTINCT, no sort.
         let keyed = sql_of("[:find ?h (count ?m) :where [?m :monster/heads ?h]]");
-        assert!(keyed.contains("COUNT(*)"), "{keyed}");
+        assert!(keyed.contains("pg_catalog.count(*)"), "{keyed}");
         assert!(!keyed.contains("DISTINCT"), "{keyed}");
         // Chains through cardinality-one refs and :db/unique stay keyed.
         let keyed =

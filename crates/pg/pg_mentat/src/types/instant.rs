@@ -14,8 +14,8 @@
 /// 1969-12-31 23:59:59.999999.
 pub fn sql_instant_from_micros(micros: &str) -> String {
     format!(
-        "(to_timestamp(({micros})::bigint / 1000000) \
-         + (({micros})::bigint % 1000000) * interval '1 microsecond')"
+        "(pg_catalog.to_timestamp((({micros})::bigint / 1000000::bigint)::double precision) \
+         + (({micros})::bigint % 1000000::bigint)::double precision * interval '1 microsecond')"
     )
 }
 
@@ -24,7 +24,7 @@ pub fn sql_instant_from_micros(micros: &str) -> String {
 /// MICROSECONDS field is seconds * 1e6 + the non-negative fraction.
 pub fn sql_micros_from_instant(ts: &str) -> String {
     format!(
-        "(EXTRACT(EPOCH FROM date_trunc('second', {ts}))::bigint * 1000000 \
-         + EXTRACT(MICROSECONDS FROM {ts})::bigint % 1000000)"
+        "(EXTRACT(EPOCH FROM pg_catalog.date_trunc('second', {ts}))::bigint * 1000000::bigint \
+         + EXTRACT(MICROSECONDS FROM {ts})::bigint % 1000000::bigint)"
     )
 }

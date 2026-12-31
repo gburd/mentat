@@ -128,18 +128,30 @@ fn ensure_metadata_table() -> Result<(), pgrx::spi::SpiError> {
     Spi::run(
         r"
         CREATE TABLE IF NOT EXISTS mentat.recursive_views (
-            view_name   TEXT NOT NULL,
-            schema_name TEXT NOT NULL,
-            store_name  TEXT NOT NULL,
-            rule_name   TEXT NOT NULL,
-            base_query  TEXT NOT NULL,
-            recursive_query TEXT NOT NULL,
+            view_name   pg_catalog.text NOT NULL,
+            schema_name pg_catalog.text NOT NULL,
+            store_name  pg_catalog.text NOT NULL,
+            rule_name   pg_catalog.text NOT NULL,
+            base_query  pg_catalog.text NOT NULL,
+            recursive_query pg_catalog.text NOT NULL,
             max_depth   INTEGER NOT NULL DEFAULT 100,
-            created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+            created_at  pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now(),
             PRIMARY KEY (schema_name, view_name)
         )
         ",
     )
+}
+
+/// The column names of the caller's base query.
+fn base_columns(base_query: &str) -> Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>> {
+    Spi::connect(|client| {
+        let sql = format!("SELECT * FROM (\n{base_query}\n) AS b LIMIT 0");
+        let table = client.select(&sql, None, &[])?;
+        let columns = 1..=table.columns()?;
+        Ok(columns
+            .map(|i| table.column_name(i))
+            .collect::<Result<_, _>>()?)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -163,9 +175,10 @@ fn ensure_metadata_table() -> Result<(), pgrx::spi::SpiError> {
 /// - `recursive_query`: A `SELECT` statement providing the recursive step.
 ///   It should join against `rule_name` to extend results from the
 ///   previous iteration.
-/// - `max_depth`: Optional recursion depth limit (default: 100). Maps to
-///   a `LIMIT` on the recursive CTE to prevent infinite loops. Set to 0
-///   to disable (relies on PostgreSQL's `max_recursive_iterations` GUC).
+/// - `max_depth`: Optional recursion depth limit (default: 100), so that a
+///   cycle in the data does not make the view endless. The base query's rows
+///   have depth 1, and rows deeper than the limit are left out. Set to 0 for
+///   no limit.
 ///
 /// # Example: Organizational Hierarchy
 ///
@@ -274,7 +287,7 @@ pub fn recursive(
     Spi::connect(|client| {
         let schema_exists = client
             .select(
-                "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
+                "SELECT 1 FROM information_schema.schemata WHERE schema_name::pg_catalog.text = $1",
                 None,
                 &[DatumWithOid::from(schema_name.as_str())],
             )?
@@ -293,25 +306,34 @@ pub fn recursive(
 
     // 3. Generate the WITH RECURSIVE CTE SQL.
     //
-    // We let PostgreSQL infer column names from the base query's SELECT list
-    // rather than specifying an explicit column list on the CTE. This avoids
-    // requiring the caller to separately declare column names.
+    // The rows a recursive query joins with are those of the step before, so
+    // it is run for each of them with its depth at hand: inside the LATERAL,
+    // the rule's name is that one row. A query of the caller's that starts
+    // with WITH stays valid as a subquery.
+    let (base, step) = (base_query.trim(), recursive_query.trim());
     let cte_sql = if depth > 0 {
+        let columns = base_columns(base)?;
+        let names = |prefix: &str| {
+            let names: Vec<String> = columns
+                .iter()
+                .map(|c| format!("{prefix}{}", pgrx::spi::quote_identifier(c)))
+                .collect();
+            names.join(", ")
+        };
         format!(
-            "WITH RECURSIVE {} AS (\n{}\nUNION ALL\n{}\n)\nSELECT * FROM {} LIMIT {}",
-            quoted_rule,
-            base_query.trim(),
-            recursive_query.trim(),
-            quoted_rule,
-            depth,
+            "WITH RECURSIVE {rule} ({names}, \"mentat depth\") AS (\n\
+             SELECT b.*, 1 FROM (\n{base}\n) AS b\nUNION ALL\n\
+             SELECT r.*, w.\"mentat depth\" + 1 FROM {rule} AS w, \
+             LATERAL (WITH {rule} AS (SELECT {row}) SELECT * FROM (\n{step}\n) AS s) AS r \
+             WHERE w.\"mentat depth\" < {depth}\n)\nSELECT {names} FROM {rule}",
+            rule = quoted_rule,
+            names = names(""),
+            row = names("w."),
         )
     } else {
         format!(
-            "WITH RECURSIVE {} AS (\n{}\nUNION ALL\n{}\n)\nSELECT * FROM {}",
-            quoted_rule,
-            base_query.trim(),
-            recursive_query.trim(),
-            quoted_rule,
+            "WITH RECURSIVE {quoted_rule} AS (\n{base}\nUNION ALL\n{step}\n)\n\
+             SELECT * FROM {quoted_rule}"
         )
     };
 
@@ -335,7 +357,7 @@ pub fn recursive(
              base_query = EXCLUDED.base_query, \
              recursive_query = EXCLUDED.recursive_query, \
              max_depth = EXCLUDED.max_depth, \
-             created_at = now()",
+             created_at = pg_catalog.now()",
         &[
             DatumWithOid::from(view_name),
             DatumWithOid::from(schema_name.as_str()),
@@ -419,7 +441,7 @@ pub fn list_recursive(store_name: &str) -> Result<JsonB, Box<dyn std::error::Err
         let mut result = Vec::new();
 
         let rows = client.select(
-            "SELECT view_name, rule_name, max_depth, created_at::TEXT \
+            "SELECT view_name, rule_name, max_depth, created_at::pg_catalog.text \
              FROM mentat.recursive_views \
              WHERE store_name = $1 \
              ORDER BY created_at",

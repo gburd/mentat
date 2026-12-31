@@ -7,11 +7,11 @@ The Pull API provides a declarative way to retrieve structured data from entitie
 ```sql
 -- Pull specific attributes
 SELECT edn_pull('[:person/name :person/age]', 10001);
--- {"person/name": "Alice", "person/age": 30}
+-- {":person/name": "Alice", ":person/age": 30}
 
 -- Pull all attributes
 SELECT edn_pull('[*]', 10001);
--- {"db/id": 10001, "person/name": "Alice", "person/age": 30, "person/email": ["a@b.com"]}
+-- {":db/id": 10001, ":person/name": "Alice", ":person/age": 30, ":person/email": ["a@b.com"]}
 ```
 
 ## Pattern Syntax
@@ -31,10 +31,12 @@ Where each `<attr-spec>` can be:
 | `{:ref-attr <sub-pattern>}` | Map spec (navigate ref) |
 | `{:ref-attr N}` | Bounded recursion (N levels deep) |
 | `{:ref-attr ...}` | Unbounded recursion (with cycle detection) |
-| `(:attr :as :alias)` | Rename in output |
-| `(default :attr value)` | Default for missing attribute |
-| `(limit :attr N)` | Limit cardinality-many results |
-| `:_ref-attr` | Reverse reference lookup |
+| `:ns/_ref-attr` | Reverse reference lookup |
+| `(:attr :as "name")` | Rename in output |
+| `(:attr :default value)`, `(default :attr value)` | Default for missing attribute |
+| `(:attr :limit N)`, `(limit :attr N)` | Limit cardinality-many results |
+
+The options can be combined, `(:attr :as "name" :limit 5)`, and can be given to the attribute of a map spec, `{(:ref-attr :limit 5) [...]}`.
 
 ## Attribute Selection
 
@@ -44,7 +46,7 @@ Where each `<attr-spec>` can be:
 SELECT edn_pull('[:person/name :person/age :person/email]', 10001);
 ```
 
-Returns only the specified attributes. Missing attributes are omitted from the result.
+Returns only the specified attributes, and the entity's `:db/id`.  Missing attributes are omitted from the result.
 
 ### Wildcard
 
@@ -73,7 +75,7 @@ SELECT edn_pull(
   '[{:person/friends [:person/name :person/age]}]',
   10001
 );
--- {"person/friends": [{"person/name": "Bob", "person/age": 25}]}
+-- {":person/friends": [{":person/name": "Bob", ":person/age": 25}]}
 ```
 
 Map specs can be nested arbitrarily deep:
@@ -92,7 +94,7 @@ Use the `_` prefix on a reference attribute to find entities that reference the 
 ```sql
 -- Find who has entity 10001 as a friend
 SELECT edn_pull('[:person/name :person/_friends]', 10001);
--- {"person/name": "Alice", "person/_friends": [{"db/id": 10002}]}
+-- {":person/name": "Alice", ":person/_friends": [{":db/id": 10002}]}
 ```
 
 Reverse references can also use map specs:
@@ -105,19 +107,23 @@ SELECT edn_pull('[{:person/_friends [:person/name]}]', 10001);
 
 ### Unbounded Recursion
 
-Use `...` to traverse a reference attribute to arbitrary depth. Cycle detection prevents infinite loops.
+Use `...` to traverse a reference attribute to arbitrary depth.  Each entity on the way is pulled with the pattern that the recursion stands in, here `[:person/name {:person/manager ...}]`: only the attributes that you name are returned.
 
 ```sql
 SELECT edn_pull(
   '[:person/name {:person/manager ...}]',
   10001
 );
--- Returns the full management chain up to the root
+-- Returns the names of the full management chain up to the root
 ```
+
+A recursion that goes deeper than [`mentat.max_recursion_depth`](configuration.md#mentatmax_recursion_depth) (default 100) is an error.
+
+(Before 1.23.0 a recursion returned every attribute of the entities below the first, and stopped at 100 levels without notice.)
 
 ### Bounded Recursion
 
-Specify a maximum depth as an integer:
+Specify a maximum depth as an integer, counted from where the recursion stands:
 
 ```sql
 SELECT edn_pull(
@@ -129,9 +135,11 @@ SELECT edn_pull(
 
 ### Cycle Detection
 
-When traversing cyclic graphs (e.g., mutual friendships), pg_mentat tracks visited entity IDs and stops when a cycle is detected. Cyclic references appear as `{:db/id <id>}` without further expansion.
+When traversing cyclic graphs (e.g., mutual friendships), an entity is not expanded again below itself. Such a reference appears as `{:db/id <id>}` without further expansion.
 
 ## Modifiers
+
+They apply to the attribute they are given to, so one attribute can appear several times under different names.
 
 ### Default Values
 
@@ -139,31 +147,31 @@ Provide a fallback value when an attribute is missing:
 
 ```sql
 SELECT edn_pull(
-  '[(default :person/nickname "N/A") :person/name]',
+  '[(:person/nickname :default "N/A") :person/name]',
   10001
 );
--- {"person/nickname": "N/A", "person/name": "Alice"}
+-- {":person/nickname": "N/A", ":person/name": "Alice"}
 ```
 
 ### Rename (`:as`)
 
-Rename an attribute in the output:
+Rename an attribute in the output.  The name is a string, or a keyword, which keeps its colon:
 
 ```sql
 SELECT edn_pull(
-  '[(:person/name :as :name) (:person/age :as :years)]',
+  '[(:person/name :as "name") (:person/age :as :years)]',
   10001
 );
--- {"name": "Alice", "years": 30}
+-- {":db/id": 10001, "name": "Alice", ":years": 30}
 ```
 
 ### Limit
 
-Cap the number of values returned for cardinality-many attributes:
+Cap the number of values returned for cardinality-many attributes.  Without a limit it is 1000; `:limit nil` returns all, and so does `*`.  The values come in order.
 
 ```sql
 SELECT edn_pull(
-  '[(limit :person/email 3)]',
+  '[(:person/email :limit 3)]',
   10001
 );
 -- Returns at most 3 email addresses
@@ -188,33 +196,44 @@ SELECT mentat_pull_many(
   '[:person/name :person/age]',
   ARRAY[10001, 10002, 10003]
 );
--- [{"person/name":"Alice","person/age":30}, {"person/name":"Bob","person/age":25}, ...]
+-- [{":person/name":"Alice",":person/age":30}, {":person/name":"Bob",":person/age":25}, ...]
 ```
 
-Entities that do not exist return empty maps `{}` in their position.
+The results are in the order of the ids, and an id given twice has two.  An entity that does not exist returns only its id, `{":db/id": 999}`.
 
 ## Pull in Queries
 
-While pg_mentat does not currently support pull expressions directly inside `:find` clauses (as Datomic does), you can compose queries and pulls:
+A `:find` can pull each entity it finds:
 
 ```sql
--- First, find entity IDs
-WITH people AS (
-  SELECT jsonb_array_elements(
-    (SELECT edn_q('[:find [?e ...] :where [?e :person/age ?a] [(> ?a 21)]]', '{}'))->'results'
-  )::bigint AS eid
-)
--- Then pull full details
-SELECT edn_pull('[:person/name :person/age :person/email]', eid)
-FROM people;
+SELECT edn_q('[:find (pull ?e [:person/name {:person/friends [:person/name]}])
+               :where [?e :person/age ?a] [(> ?a 21)]
+               :limit 10]', '{}')->'result';
+```
+
+Each entity gives one row, and only the entities of the result are pulled.  A pattern in a `:find` has attributes, `*`, reverse attributes, map specs and `:attr :as :name`; for recursion and the other options, find the ids first and pass them to `mentat_pull_many`:
+
+```sql
+SELECT mentat_pull_many(
+  '[:person/name {:person/manager ...}]',
+  ARRAY(SELECT jsonb_array_elements_text(
+    edn_q('[:find [?e ...] :where [?e :person/age ?a] [(> ?a 21)]]', '{}')->'result')::bigint)
+);
+```
+
+## Options
+
+`edn_pull(pattern, id, options)` and `pull(store, pattern, id, options)` take `"asOf"` and `"since"`, to pull a [past state](time-travel.md#pull-with-as-of), and `"tagged"`.  A pull returns an instant as microseconds since 1970 and a uuid as a string; with `"tagged": true` they are [marked with their type](datalog.md#values-in-results):
+
+```sql
+SELECT edn_pull('[:person/name :person/born]', 10001, '{"tagged": true}');
+-- {":db/id": 10001, ":person/name": "Alice", ":person/born": {"_t": "inst", "v": 638928000000000}}
 ```
 
 ## Performance Considerations
 
 - **Wildcard** queries scan all nine type tables for the entity -- use specific attributes when you know what you need.
-- **Deep recursion** can generate many SPI calls. Use bounded recursion in production.
-- **Pull many** is more efficient than calling `edn_pull` in a loop because it batches schema lookups.
-- The pull implementation uses the schema cache, so the first call after a schema change may be slightly slower.
+- **Pulls are read level by level.**  Each level of the pattern takes a few SQL queries, whatever the number of entities, so `mentat_pull_many` and a pull in a `:find` cost far less than `edn_pull` in a loop.
 - **Reverse references on a historical basis (embedded SQLite and DuckDB).**
   On the current basis and under `since`, a reverse lookup (`:ns/_ref`) uses
   the value index on `datoms` (since 1.18.0; before, it searched every datom
