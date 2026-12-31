@@ -601,3 +601,35 @@ fn clauses_after_an_impossible_pattern() {
         &[],
     );
 }
+
+/// SQLite 3.54.1 lost rows of a UNION that joins a list of constants with `all_datoms`.  It takes
+/// some 200 datoms and a fulltext value for SQLite to choose the plan that did.
+#[test]
+fn constants_beside_values_of_any_attribute() {
+    let mut s = setup();
+    let more: String = (0..40)
+        .map(|i| format!("{{:v/id \"e{i}\" :v/l {i} :v/s \"s{i}\" :v/ft \"text {i}\"}}"))
+        .collect();
+    s.transact(&format!("[{more}]")).expect("more data");
+    let count = |query: &str, inputs: Option<QueryInputs>| {
+        let out = s.q_once(query, inputs);
+        rows(out.unwrap_or_else(|e| panic!("{query}: {e}")).results).len()
+    };
+    let values = count("[:find ?v :where [_ _ ?v]]", None);
+    let entities = count("[:find ?e :where [?e :v/l _]]", None);
+    let want = 2 * values * entities;
+    let constants =
+        || QueryInputs::with_collection(var("?w"), vec![TypedValue::Long(7), TypedValue::Long(8)]);
+
+    // The constants in an arm.
+    let ground = "[:find ?e ?v ?w :where
+                   (or-join [?e ?v ?w]
+                     (and [?e :v/l _] [_ _ ?v] [(ground [7 8]) [?w ...]])
+                     (and [?e :v/s \"none\"] [?e :v/l ?v] [?e :v/l ?w]))]";
+    assert_eq!(count(ground, None), want, "{ground}");
+    // And as an input.
+    let input = "[:find ?e ?v ?w :in [?w ...] :where [?e :v/l _] [_ _ ?v]]";
+    assert_eq!(count(input, Some(constants())), want, "{input}");
+    let ordered = "[:find ?e ?v ?w :in [?w ...] :where [?e :v/l _] [_ _ ?v] :order ?e ?v ?w]";
+    assert_eq!(count(ordered, Some(constants())), want, "{ordered}");
+}
