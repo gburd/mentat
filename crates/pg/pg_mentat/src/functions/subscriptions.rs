@@ -191,6 +191,10 @@ const TOKEN_ONLY_TEST: &str = "IF true OR pg_catalog.octet_length(payload)";
 /// result stays the same as long as none of these changes, and no ident or schema.
 fn query_attributes(query: &str) -> Option<BTreeSet<String>> {
     let parsed = mentat_core::parse_query(query).ok()?;
+    // Fails for want of an input, and has to say so.
+    if !parsed.in_bindings.is_empty() {
+        return None;
+    }
     let finds = match &parsed.find_spec {
         FindSpec::FindRel(finds) | FindSpec::FindTuple(finds) => finds.as_slice(),
         FindSpec::FindColl(find) | FindSpec::FindScalar(find) => std::slice::from_ref(find),
@@ -303,7 +307,8 @@ fn trigger_function_sql(
         TOKEN_ONLY_TEST.replace("true", "false")
     };
     // The query's attributes are looked up on each call, since an ident can move to
-    // another attribute. If one of them doesn't exist, the query has to say so.
+    // another attribute. In the schema table, as a query does: the idents row of an
+    // attribute can be wrong (#415). If one doesn't exist, the query has to say so.
     let unrelated_test = query_attributes(query).map_or(String::new(), |attrs| {
         let idents: Vec<String> = attrs.iter().map(|a| sql_literal(a)).collect();
         format!(
@@ -312,7 +317,7 @@ fn trigger_function_sql(
     changed := pg_catalog.string_to_array(pg_catalog.current_setting('mentat.changed_attributes', true), '/');
     IF changed[1] = pg_catalog.pg_trigger_depth()::TEXT THEN
         EXECUTE pg_catalog.format(
-            'SELECT pg_catalog.count(*) = {n} FROM %I.idents WHERE ident = ANY ($1) AND entid <> ALL ($2)',
+            'SELECT pg_catalog.count(*) = {n} FROM %I.schema WHERE ident = ANY ($1) AND entid <> ALL ($2)',
             TG_TABLE_SCHEMA) INTO unrelated USING ARRAY[{idents}]::TEXT[], changed[2]::BIGINT[];
         IF unrelated THEN
             RETURN NULL;
@@ -950,12 +955,18 @@ mod tests {
             of("[:find ?e :where [(fulltext $ :a/t \"w\") [[?e ?v]]]]"),
             some(":a/t :db/doc")
         );
+        assert_eq!(
+            of("[:find ?e :where [?e :a/x] (not [?e :a/r ?x] (not-join [?x] [?x :a/n ?y] (or [?y :a/o] [?y :a/p])))]"),
+            some(":a/n :a/o :a/p :a/r :a/x")
+        );
         for unknown in [
             "[:find ?a :where [?e ?a 1]]",
             "[:find ?a :where [?e 65 1]]",
             "[:find ?a :where [?e :a/x] (not [?e ?a 1])]",
             "[:find (pull ?e [:a/x]) :where [?e :a/x]]",
             "[:find ?e :where [(some-search $ :a/t \"w\") [[?e ?v]]]]",
+            "[:find ?e :in $ ?a :where [?e ?a 1]]",
+            "[:find ?v :in $ ?e :where [?e :a/x ?v]]",
             "not a query",
         ] {
             assert_eq!(of(unknown), None, "{unknown}");

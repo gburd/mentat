@@ -438,7 +438,9 @@ LISTEN mentat_new_people;
 ```
 
 **Which transactions notify.** One that changed an attribute the query reads, whether
-the result changed or not, and one that changed the schema or a `:db/ident`. Since
+the result changed or not, and one that changed the schema or a `:db/ident`. Repairs,
+and statements of your own on the store's tables, don't: run `DELETE FROM mentat.datoms WHERE false` after them (the view in
+the store's schema), which notifies every subscription of the store. Since
 1.23.0 a transaction that changed only other attributes sends nothing. It isn't
 known which attributes a query reads if it has a pull, a variable or an entity id
 in the place of an attribute, or a search function other than `fulltext`; then every
@@ -448,8 +450,15 @@ transaction notifies, and so does every one at REPEATABLE READ or SERIALIZABLE.
 time, each with its own flush of the log to disk. So all transactions that notify,
 in the whole database, together commit at the rate of one session: about 1,000 a
 second on a disk that flushes in 1 ms, however many clients write. Others are not
-held up. If that is too slow, name only the attributes you need in the query, or
-use `synchronous_commit = off` for those writers.
+held up. Measured with 24 clients and one subscription: 8,690 writes a second to an
+attribute the query doesn't read, 990 to one it does.
+
+If that is too slow, name only the attributes you need in the query. Or set
+`synchronous_commit = off` for those writers: they reached 16,800 a second then.
+The risk is that a crash of the server loses the last transactions, up to about
+three times `wal_writer_delay` (0.6 s by default), although the client was told that
+they had committed. What is left is consistent: no transaction is lost in part, and
+the store isn't damaged.
 
 **Who receives it.** PostgreSQL has no access control on `LISTEN`: every
 role that can connect to the database can `LISTEN mentat_<name>` and gets
