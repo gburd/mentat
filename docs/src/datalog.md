@@ -231,7 +231,9 @@ predicate set with pattern matching and Clojure's string tests:
 ```
 
 The first argument is a string value (a keyword value matches on its text
-without the leading `:`, e.g. `"k/alpha"`). The second is a string: a
+without the leading `:`, e.g. `"k/alpha"`). Where its type is not known in
+advance, as for `?v` in `[?e ?a ?v]`, only strings match; on pg_mentat add
+`[(type ?v :db.type/keyword)]` to match the keywords instead. The second is a string: a
 constant or a bound variable. On the embedded engine and DuckDB a `like` /
 `ilike` pattern must be a constant or an `:in` value. On the embedded engine
 `ilike` folds ASCII letters only (`"É"` does not match `"é"`); PostgreSQL and

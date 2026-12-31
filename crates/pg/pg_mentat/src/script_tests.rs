@@ -58,6 +58,30 @@ mod tests {
         assert_eq!(eval("(+ 1 2)"), "3");
     }
 
+    /// A double that JSON has no number for is one all the same.
+    #[pg_test]
+    fn nan_and_infinities_are_doubles() {
+        setup();
+        for tx in [
+            "[{:db/ident :nan/d :db/valueType :db.type/double :db/cardinality :db.cardinality/many}]",
+            "[[:db/add 9000 :nan/d #f NaN] [:db/add 9001 :nan/d #f +Infinity]
+              [:db/add 9001 :nan/d #f -Infinity]]",
+        ] {
+            crate::functions::transact::mentat_transact(tx).expect(tx);
+        }
+        let db = "(mentat.store/db (mentat.store/open))";
+        let q = |query: &str| eval(&format!("(mentat.store/q {db} '{query})"));
+        assert_eq!(q("[:find ?v . :where [9000 :nan/d ?v]]"), "##NaN");
+        assert_eq!(
+            q("[:find [?v ...] :where [9001 :nan/d ?v] :order ?v]"),
+            "[##-Inf ##Inf]"
+        );
+        assert_eq!(
+            eval(&format!("(:nan/d (mentat.store/pull {db} 9000 '[:nan/d]))")),
+            "[##NaN]"
+        );
+    }
+
     #[pg_test]
     fn prim_can_reach_postgres() {
         setup();

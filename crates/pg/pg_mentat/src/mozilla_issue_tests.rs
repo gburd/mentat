@@ -283,6 +283,13 @@ mod tests {
                 "{pred}"
             );
         }
+        assert_eq!(
+            coll(
+                r#"[:find [?v ...] :where [?e :ms/id "E"] [?e ?a ?v] [(ends-with? ?v "17")]
+                    [(type ?v :db.type/keyword)]]"#
+            ),
+            vec![":k/17"]
+        );
     }
 
     // #281: the tx report counts asserted and retracted datoms, as on the embedded engine.
