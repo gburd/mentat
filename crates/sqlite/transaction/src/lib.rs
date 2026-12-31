@@ -52,8 +52,8 @@ use mentat_core::{HasSchema, Schema, TxReport, ValueRc};
 use mentat_query_pull::{pull_attributes_for_entities, pull_attributes_for_entity};
 
 use mentat_db::{
-    transact, transact_terms, InProgressObserverTransactWatcher, PartitionMap, TransactWatcher,
-    TransactableValue, TxObservationService,
+    transact, transact_terms, InProgressObserverTransactWatcher, NullWatcher, PartitionMap,
+    TransactWatcher, TransactableValue, TxObservationService,
 };
 
 use mentat_db::internal_types::TermWithTempIds;
@@ -101,6 +101,18 @@ pub struct InProgress<'a, 'c> {
     pub use_caching: bool,
     pub tx_observer: &'a Mutex<TxObservationService>,
     pub tx_observer_watcher: InProgressObserverTransactWatcher,
+}
+
+/// The savepoint one transaction of an `InProgress` runs in: rolled back when dropped, unless
+/// committed.
+fn begin_savepoint<'t>(
+    transaction: &'t mut rusqlite::Transaction<'_>,
+) -> Result<rusqlite::Savepoint<'t>> {
+    // Outside a transaction SAVEPOINT would begin one, and releasing it would commit.
+    if transaction.is_autocommit() {
+        bail!(MentatError::TransactionRolledBack);
+    }
+    Ok(transaction.savepoint_with_name("mentat_transact")?)
 }
 
 /// Represents an in-progress set of reads to the store. Just like `InProgress`,
@@ -171,13 +183,14 @@ impl<'a, 'c> InProgress<'a, 'c> {
     where
         I: IntoIterator<Item = TermWithTempIds>,
     {
+        let savepoint = begin_savepoint(&mut self.transaction)?;
         let w = InProgressTransactWatcher::new(
             &mut self.tx_observer_watcher,
             self.cache.transact_watcher(),
             self.tx_observer,
         );
         let (report, next_partition_map, next_schema, _watcher) = transact_terms(
-            &self.transaction,
+            &*savepoint,
             self.partition_map.clone(),
             &self.schema,
             &self.schema,
@@ -185,17 +198,22 @@ impl<'a, 'c> InProgress<'a, 'c> {
             terms,
             tempid_set,
         )?;
-        self.partition_map = next_partition_map;
-        if let Some(schema) = next_schema {
-            self.schema = schema;
-        }
+        savepoint.commit()?;
+        self.did_transact(next_partition_map, next_schema);
         Ok(report)
     }
 
+    /// Transact `entities`.  A transaction that fails leaves nothing behind: its writes are
+    /// rolled back, and this `InProgress` is as it was before the call, so the caller can go on
+    /// (and `commit` the transactions that succeeded) or give up.
+    ///
+    /// The exception is an error on which SQLite ends the whole transaction (a full disk, an I/O
+    /// error, an interrupted write).  Every later `transact`, and `commit`, then fails too.
     pub fn transact_entities<I, V: TransactableValue>(&mut self, entities: I) -> Result<TxReport>
     where
         I: IntoIterator<Item = edn::entities::Entity<V>>,
     {
+        let savepoint = begin_savepoint(&mut self.transaction)?;
         // We clone the partition map here, rather than trying to use a Cell or using a mutable
         // reference, for two reasons:
         // 1. `transact` allocates new IDs in partitions before and while doing work that might
@@ -210,18 +228,24 @@ impl<'a, 'c> InProgress<'a, 'c> {
             self.tx_observer,
         );
         let (report, next_partition_map, next_schema, _watcher) = transact(
-            &self.transaction,
+            &*savepoint,
             self.partition_map.clone(),
             &self.schema,
             &self.schema,
             w,
             entities,
         )?;
-        self.partition_map = next_partition_map;
-        if let Some(schema) = next_schema {
+        savepoint.commit()?;
+        self.did_transact(next_partition_map, next_schema);
+        Ok(report)
+    }
+
+    /// Take over the metadata a transaction left.
+    fn did_transact(&mut self, partition_map: PartitionMap, schema: Option<Schema>) {
+        self.partition_map = partition_map;
+        if let Some(schema) = schema {
             self.schema = schema;
         }
-        Ok(report)
     }
 
     pub fn transact<B>(&mut self, transaction: B) -> Result<TxReport>
@@ -236,9 +260,9 @@ impl<'a, 'c> InProgress<'a, 'c> {
     /// persisting any changes -- the equivalent of Datomic's `d/with` and
     /// pg_mentat's `mentat.with`. Runs the transaction through the exact same
     /// code path as a real transact (so tempid resolution, constraint checking
-    /// and cardinality handling are identical), inside a SAVEPOINT, then rolls
-    /// back both the SQLite writes and the in-memory `partition_map`/`schema`
-    /// mutations so the `InProgress` is left exactly as it was.
+    /// and cardinality handling are identical), inside a savepoint that is then
+    /// rolled back. The `InProgress`, its attribute cache included, is left
+    /// exactly as it was, and observers don't hear of the transaction.
     ///
     /// The returned report's `tx_id`, `tempids` and datoms reflect what *would*
     /// have happened; a subsequent real transact will allocate fresh ids.
@@ -258,26 +282,18 @@ impl<'a, 'c> InProgress<'a, 'c> {
     where
         I: IntoIterator<Item = edn::entities::Entity<V>>,
     {
-        const SAVEPOINT: &str = "mentat_speculative";
-        // Snapshot the in-memory state that `transact_entities` mutates so we
-        // can restore it after rollback.
-        let saved_partition_map = self.partition_map.clone();
-        let saved_schema = self.schema.clone();
-
-        self.savepoint(SAVEPOINT)?;
-        let result = self.transact_entities(entities);
-
-        // Undo the SQLite writes regardless of success/failure, then restore
-        // the in-memory state. `ROLLBACK TO` leaves the savepoint active, so we
-        // also release it to discard it.
-        let rollback = self
-            .rollback_savepoint(SAVEPOINT)
-            .and_then(|()| self.release_savepoint(SAVEPOINT));
-        self.partition_map = saved_partition_map;
-        self.schema = saved_schema;
-        rollback?;
-
-        result
+        let savepoint = begin_savepoint(&mut self.transaction)?;
+        let (report, ..) = transact(
+            &*savepoint,
+            self.partition_map.clone(),
+            &self.schema,
+            &self.schema,
+            NullWatcher(),
+            entities,
+        )?;
+        // Rolls back.
+        savepoint.finish()?;
+        Ok(report)
     }
 
     pub fn import<P>(&mut self, path: P) -> Result<TxReport>
@@ -300,6 +316,10 @@ impl<'a, 'c> InProgress<'a, 'c> {
             .mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if self.transaction.is_autocommit() {
+            bail!(MentatError::TransactionRolledBack);
+        }
 
         if self.generation != metadata.generation {
             // Somebody else wrote!

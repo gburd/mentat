@@ -70,6 +70,10 @@ pub enum MentatError {
     #[error("Lost the transact() race!")]
     UnexpectedLostTransactRace,
 
+    /// SQLite ended the transaction on an earlier error (a full disk, an I/O error, an interrupt).
+    #[error("an earlier error rolled back this transaction; nothing in it was saved")]
+    TransactionRolledBack,
+
     #[error("missing core attribute {0}")]
     MissingCoreVocabulary(edn::query::Keyword),
 
