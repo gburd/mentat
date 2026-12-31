@@ -7,7 +7,8 @@ use edn::parse;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::CString;
 
 mod plan;
 mod rows;
@@ -15,7 +16,7 @@ mod tx_order;
 
 use crate::error::TX_PENDING;
 use plan::{is_placeholder, lookup_placeholder, Change, Op, Plan, Request, Stop};
-use rows::{by_index, Datom, Rows};
+use rows::{by_index, with_settings, Datom, Rows};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
@@ -1147,12 +1148,14 @@ fn schema_change(
     // :db/unique) checks that data: it locks the attribute exclusively first, so
     // no writer of it is in flight or can start until this transaction ends
     // (#376). one -> many too: which keys a writer of the attribute takes depends
-    // on its cardinality.
+    // on its cardinality. And a rename: a writer decides by the ident whether it
+    // notifies a subscription (subscriptions.rs).
     for (&entid, b) in &change.builders {
         let altered = store_cache().get_attribute(entid).is_some_and(|old| {
             b.cardinality
                 .as_ref()
                 .is_some_and(|c| *c != old.cardinality)
+                || b.ident.is_some() && b.ident != store_cache().get_ident(entid)
                 || (old.unique_constraint.is_none() && b.unique.is_some())
         });
         if altered {
@@ -1469,12 +1472,16 @@ fn write_plan(
     }
     // One zero-row statement through the store's `datoms` view, now that every
     // datom is written: it fires the view's statement triggers (subscriptions,
-    // on-write materialized views) once, on the transaction's own data.
-    Spi::run(&format!(
-        "INSERT INTO {}.datoms (e, a, value_type_tag, tx, added) \
-         SELECT 0, 0, 0::SMALLINT, 0, true WHERE false",
-        rows.qs
-    ))?;
+    // on-write materialized views) once, on the transaction's own data. The setting
+    // tells the trigger of a subscription what changed.
+    let changed = changed_attributes(&changes, schema_change);
+    with_settings(&[(c"mentat.changed_attributes", &changed)], || {
+        Spi::run(&format!(
+            "INSERT INTO {}.datoms (e, a, value_type_tag, tx, added) \
+             SELECT 0, 0, 0::SMALLINT, 0, true WHERE false",
+            rows.qs
+        ))
+    })?;
     if let Some(e) = tempids.get_mut(TX_TEMPID) {
         *e = tx;
     }
@@ -1484,6 +1491,27 @@ fn write_plan(
         changes,
         tempids,
     })
+}
+
+/// The attributes a transaction changed, for the trigger of a subscription, as
+/// `<trigger depth>/{<entid>,..}`. It holds for triggers at that depth, which this
+/// call's own statement fires, and not for those of a write that one of them makes.
+/// Empty, for "anything may have changed", if the transaction changed the schema or an
+/// ident, or has an old snapshot, which can hide such a change.
+fn changed_attributes(changes: &[Change], schema_change: &SchemaChange) -> CString {
+    use bootstrap_entids::{DB_IDENT, DB_IS_COMPONENT};
+    let attrs: BTreeSet<i64> = changes.iter().map(|c| c.a).collect();
+    // SAFETY: the backend's own state.
+    let old_snapshot = unsafe { pg_sys::XactIsoLevel } != pg_sys::XACT_READ_COMMITTED as i32;
+    let changes_names = attrs.range(DB_IDENT..=DB_IS_COMPONENT).next().is_some();
+    if schema_change.changed() || changes_names || old_snapshot {
+        return CString::default();
+    }
+    // SAFETY: takes no arguments and never fails.
+    let depth = unsafe { pgrx::direct_function_call::<i32>(pg_sys::pg_trigger_depth, &[]) };
+    let depth = depth.unwrap_or_default() + 1;
+    let attrs: Vec<String> = attrs.iter().map(i64::to_string).collect();
+    CString::new(format!("{depth}/{{{}}}", attrs.join(","))).unwrap_or_default()
 }
 
 /// The `:db/id` pseudo-attribute, which names the entity of a map.

@@ -9,6 +9,7 @@ use pgrx::prelude::*;
 use pgrx::spi::{OwnedPreparedStatement, SpiHeapTupleData};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::CStr;
 use std::num::NonZeroUsize;
 use std::rc::Rc;
 
@@ -200,18 +201,24 @@ fn pair_rows(table: &str, select: &str) -> String {
 /// Run `f` with settings for statements that look rows up by key, whose plans
 /// are kept: no sequential scans and no sorts, and one plan per statement.
 pub(super) fn by_index<R>(f: impl FnOnce() -> R) -> R {
+    let settings = [
+        (c"enable_seqscan", c"off"),
+        (c"enable_sort", c"off"),
+        (c"plan_cache_mode", c"force_generic_plan"),
+        // A scan with no index to use (the schema cache's load) costs 1e10
+        // with sequential scans off, enough for JIT to compile it.
+        (c"jit", c"off"),
+    ];
+    with_settings(&settings, f)
+}
+
+/// Run `f` with these settings, and set them back.
+pub(super) fn with_settings<R>(settings: &[(&CStr, &CStr)], f: impl FnOnce() -> R) -> R {
     // SAFETY: a GUC nest level opened and closed here; if `f` raises an ERROR,
     // the (sub)transaction's abort closes it.
     unsafe {
         let level = pg_sys::NewGUCNestLevel();
-        for (name, value) in [
-            (c"enable_seqscan", c"off"),
-            (c"enable_sort", c"off"),
-            (c"plan_cache_mode", c"force_generic_plan"),
-            // A scan with no index to use (the schema cache's load) costs 1e10
-            // with sequential scans off, enough for JIT to compile it.
-            (c"jit", c"off"),
-        ] {
+        for (name, value) in settings {
             pg_sys::set_config_option(
                 name.as_ptr(),
                 value.as_ptr(),

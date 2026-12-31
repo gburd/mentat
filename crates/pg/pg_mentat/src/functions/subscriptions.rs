@@ -3,10 +3,12 @@ use crate::functions::materialized_views::{
     create_datoms_trigger, create_refresh_trigger, validate_view_name, validate_view_store,
 };
 use crate::functions::store_management::{get_schema_for_store, quote_ident};
+use edn::query::{Element, FindSpec, FnArg, OrWhereClause, PatternNonValuePlace, WhereClause};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::JsonB;
 use serde_json::json;
+use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
 // Validation helpers
@@ -185,13 +187,91 @@ fn dollar_tag(body: &str) -> String {
 /// "IF false". `restore_triggers` looks for it.
 const TOKEN_ONLY_TEST: &str = "IF true OR pg_catalog.octet_length(payload)";
 
+/// The attributes whose datoms `query` reads, or None if it can read others: its
+/// result stays the same as long as none of these changes, and no ident or schema.
+fn query_attributes(query: &str) -> Option<BTreeSet<String>> {
+    let parsed = mentat_core::parse_query(query).ok()?;
+    let finds = match &parsed.find_spec {
+        FindSpec::FindRel(finds) | FindSpec::FindTuple(finds) => finds.as_slice(),
+        FindSpec::FindColl(find) | FindSpec::FindScalar(find) => std::slice::from_ref(find),
+    };
+    // A pull can follow refs to any attribute.
+    if finds.iter().any(|f| matches!(f, Element::Pull(_))) {
+        return None;
+    }
+    let mut out = BTreeSet::new();
+    let bodies = parsed
+        .rules
+        .iter()
+        .flat_map(|r| &r.clauses)
+        .map(|c| &c.body);
+    for clauses in bodies.chain([&parsed.where_clauses]) {
+        clause_attributes(clauses, &mut out)?;
+    }
+    Some(out)
+}
+
+fn clause_attributes(clauses: &[WhereClause], out: &mut BTreeSet<String>) -> Option<()> {
+    for clause in clauses {
+        match clause {
+            WhereClause::Pattern(p) => match &p.attribute {
+                PatternNonValuePlace::Ident(ident) => {
+                    out.insert(ident.to_string());
+                }
+                _ => return None,
+            },
+            WhereClause::NotJoin(not) => clause_attributes(&not.clauses, out)?,
+            WhereClause::OrJoin(or) => {
+                for arm in &or.clauses {
+                    match arm {
+                        OrWhereClause::Clause(c) => {
+                            clause_attributes(std::slice::from_ref(c), out)?;
+                        }
+                        OrWhereClause::And(cs) => clause_attributes(cs, out)?,
+                    }
+                }
+            }
+            WhereClause::Pred(p) => match p.operator.0.as_str() {
+                "missing?" => match p.args.as_slice() {
+                    [FnArg::SrcVar(_), _, FnArg::IdentOrKeyword(ident)] => {
+                        out.insert(ident.to_string());
+                    }
+                    _ => return None,
+                },
+                "<" | ">" | "<=" | ">=" | "=" | "!=" | "like" | "ilike" | "starts-with?"
+                | "ends-with?" | "includes?" => {}
+                _ => return None,
+            },
+            WhereClause::WhereFn(f) => match f.operator.0.as_str() {
+                "ground" | "+" | "-" | "*" | "/" => {}
+                op => match (op, f.args.as_slice()) {
+                    ("get-else", [FnArg::SrcVar(_), _, FnArg::IdentOrKeyword(ident), _]) => {
+                        out.insert(ident.to_string());
+                    }
+                    // The attribute's :db/doc can name its language.
+                    ("fulltext", [FnArg::SrcVar(_), FnArg::IdentOrKeyword(ident), _]) => {
+                        out.extend([ident.to_string(), ":db/doc".to_string()]);
+                    }
+                    _ => return None,
+                },
+            },
+            // The bodies of all rules are read.
+            WhereClause::RuleExpr(_) | WhereClause::TypeAnnotation(_) => {}
+        }
+    }
+    Some(())
+}
+
 /// Generate the SQL for the trigger function that re-evaluates a Datalog query
 /// after a write and issues NOTIFY.
 ///
-/// Every transaction that writes to the store notifies, whether its own result
-/// changed or not. A session can't tell: another one may have sent a different
-/// result since, and a listener must hear that it is the old one again. Only
-/// within one transaction is a repeated result skipped.
+/// Every transaction that changed an attribute the query reads notifies, whether its
+/// own result changed or not. A session can't tell: another one may have sent a
+/// different result since, or may be committing a change that only together with this
+/// one makes a difference. Only within one transaction is a repeated result skipped.
+/// A NOTIFY has a price, too: PostgreSQL lets transactions that send one commit one
+/// at a time. So those that changed nothing the query reads (`query_attributes`)
+/// send none.
 ///
 /// It runs as the writer, so its search_path is pinned and every call in it
 /// is qualified: `q_fn` is pg_mentat's q, named through its schema (#383).
@@ -222,9 +302,32 @@ fn trigger_function_sql(
     } else {
         TOKEN_ONLY_TEST.replace("true", "false")
     };
+    // The query's attributes are looked up on each call, since an ident can move to
+    // another attribute. If one of them doesn't exist, the query has to say so.
+    let unrelated_test = query_attributes(query).map_or(String::new(), |attrs| {
+        let idents: Vec<String> = attrs.iter().map(|a| sql_literal(a)).collect();
+        format!(
+            r"
+    -- What the t() / edn_t() that fires this changed (functions/transact.rs), if it says so.
+    changed := pg_catalog.string_to_array(pg_catalog.current_setting('mentat.changed_attributes', true), '/');
+    IF changed[1] = pg_catalog.pg_trigger_depth()::TEXT THEN
+        EXECUTE pg_catalog.format(
+            'SELECT pg_catalog.count(*) = {n} FROM %I.idents WHERE ident = ANY ($1) AND entid <> ALL ($2)',
+            TG_TABLE_SCHEMA) INTO unrelated USING ARRAY[{idents}]::TEXT[], changed[2]::BIGINT[];
+        IF unrelated THEN
+            RETURN NULL;
+        END IF;
+    END IF;
+",
+            n = attrs.len(),
+            idents = idents.join(", "),
+        )
+    });
     let body = format!(
         r"
 DECLARE
+    changed TEXT[];
+    unrelated BOOLEAN;
     sub_store TEXT;
     new_hash TEXT;
     sent INT;
@@ -232,7 +335,7 @@ DECLARE
     payload TEXT;
     cur_tx TEXT;
     tx_id BIGINT;
-BEGIN
+BEGIN{unrelated_test}
     -- The store whose datoms view fired this trigger. Looked up from the
     -- view's schema on every call, not baked in, so rename_store doesn't
     -- break it.
@@ -819,6 +922,43 @@ mod tests {
                 sql.contains("pg_catalog.pg_notify('mentat_s', payload)"),
                 "{sql}"
             );
+        }
+    }
+
+    #[test]
+    fn query_attributes_are_what_the_query_reads() {
+        let of = |query: &str| {
+            let attrs = query_attributes(query)?;
+            Some(attrs.into_iter().collect::<Vec<_>>().join(" "))
+        };
+        let some = |attrs: &str| Some(attrs.to_string());
+        assert_eq!(
+            of("[:find (count ?e) . :where [?e :a/x ?v] [(> ?v 1)]]"),
+            some(":a/x")
+        );
+        assert_eq!(
+            of("[:find ?e ?l :where [?e :a/x] (not [?e :a/y 1]) (or [?e :a/z 1] (and [?e :a/u ?r] [?r :a/v])) \
+                 [(get-else $ ?e :a/w 0) ?l] [(missing? $ ?e :a/m)]]"),
+            some(":a/m :a/u :a/v :a/w :a/x :a/y :a/z")
+        );
+        assert_eq!(
+            of("[:find ?a :with [[(up ?x ?y) [?x :a/p ?y]] [(up ?x ?y) [?x :a/p ?z] [?q :a/r ?z] (up ?z ?y)]] \
+                 :where (up ?a 5)]"),
+            some(":a/p :a/r")
+        );
+        assert_eq!(
+            of("[:find ?e :where [(fulltext $ :a/t \"w\") [[?e ?v]]]]"),
+            some(":a/t :db/doc")
+        );
+        for unknown in [
+            "[:find ?a :where [?e ?a 1]]",
+            "[:find ?a :where [?e 65 1]]",
+            "[:find ?a :where [?e :a/x] (not [?e ?a 1])]",
+            "[:find (pull ?e [:a/x]) :where [?e :a/x]]",
+            "[:find ?e :where [(some-search $ :a/t \"w\") [[?e ?v]]]]",
+            "not a query",
+        ] {
+            assert_eq!(of(unknown), None, "{unknown}");
         }
     }
 

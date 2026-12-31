@@ -1158,6 +1158,33 @@ mod tests {
         let (results, hashes) = listen(6);
         assert_eq!(results, [1, 2, 1, 5, 6, 5]);
         assert!(hashes.len() == 6 && hashes[3] == hashes[5] && hashes[3] != hashes[4]);
+
+        // A change of the schema notifies, and one of an attribute that the query
+        // doesn't read is silent: transactions that notify commit one at a time.
+        r.t(
+            "cw_a",
+            "[{:db/ident :s/other :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        );
+        r.t("cw_a", &format!("[[:db/add {e} :s/other 1]]"));
+        r.t(
+            "cw_a",
+            &format!("[[:db/add {e} :s/other 2] [:db/add {e} :s/n 7]]"),
+        );
+        assert_eq!(listen(4).0, [1, 2, 1, 5, 6, 5, 5, 7]);
+        // But not if a trigger of the user's writes to the store as well.
+        on(
+            "cw_a",
+            "CREATE FUNCTION mentat_cw_sub.also() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               IF pg_trigger_depth() = 1 THEN DELETE FROM mentat_cw_sub.datoms WHERE false; END IF; \
+               RETURN NULL; END $$",
+        );
+        on(
+            "cw_a",
+            "CREATE TRIGGER also AFTER INSERT ON mentat_cw_sub.datoms \
+             FOR EACH STATEMENT EXECUTE FUNCTION mentat_cw_sub.also()",
+        );
+        r.t("cw_a", &format!("[[:db/add {e} :s/other 3]]"));
+        assert_eq!(listen(2).0, [1, 2, 1, 5, 6, 5, 5, 7, 7]);
         r.finish();
     }
 }

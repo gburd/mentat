@@ -415,8 +415,8 @@ next transaction on the store sends a new one.
 ### `mentat.subscribe(store, name, query [, token_only])`
 
 Subscribe to changes matching a Datalog query pattern. Uses PostgreSQL `LISTEN`/`NOTIFY`:
-the channel is `mentat_<name>`. After each transaction that writes to the
-store, the payload is the query result as JSON, whether it changed or not: the
+the channel is `mentat_<name>`. After each transaction that can change it (see
+below), the payload is the query result as JSON, whether it changed or not: the
 last notification a listener gets has the current result. (Before 1.23.0 a
 session skipped a result equal to the last one it had sent itself, so with
 several writing sessions a listener could be left with an old one.) PostgreSQL limits a payload to just under 8000 bytes; a
@@ -431,6 +431,20 @@ SELECT mentat.subscribe('default', 'new_people',
 -- In another session:
 LISTEN mentat_new_people;
 ```
+
+**Which transactions notify.** One that changed an attribute the query reads, whether
+the result changed or not, and one that changed the schema or a `:db/ident`. Since
+1.23.0 a transaction that changed only other attributes sends nothing. It isn't
+known which attributes a query reads if it has a pull, a variable or an entity id
+in the place of an attribute, or a search function other than `fulltext`; then every
+transaction notifies, and so does every one at REPEATABLE READ or SERIALIZABLE.
+
+**What it costs writers.** PostgreSQL lets transactions that notify commit one at a
+time, each with its own flush of the log to disk. So all transactions that notify,
+in the whole database, together commit at the rate of one session: about 1,000 a
+second on a disk that flushes in 1 ms, however many clients write. Others are not
+held up. If that is too slow, name only the attributes you need in the query, or
+use `synchronous_commit = off` for those writers.
 
 **Who receives it.** PostgreSQL has no access control on `LISTEN`: every
 role that can connect to the database can `LISTEN mentat_<name>` and gets
