@@ -484,22 +484,22 @@ fn lock_values(
     attrs: &mut Attributes,
     locks: &mut CallLocks,
 ) -> Result<bool, Stop> {
-    let mut count: HashMap<Pair, usize> = HashMap::new();
+    let mut values: BTreeMap<Pair, Vec<(i16, Vec<u8>)>> = BTreeMap::new();
     for d in writes {
-        *count.entry((d.e, d.a)).or_default() += 1;
+        let value = (d.v.type_tag(), typed_value_key_bytes(&d.v));
+        values.entry((d.e, d.a)).or_default().push(value);
     }
-    for d in writes {
-        let info = attrs.get(d.a)?;
-        let (tag, bytes) = (d.v.type_tag(), typed_value_key_bytes(&d.v));
-        locks.want_attr(d.a);
+    for (&(e, a), values) in &values {
+        let info = attrs.get(a)?;
+        locks.want_attr(a);
         // Nobody else can name this transaction's entity before it commits.
-        if d.e == TX_PENDING {
+        if e == TX_PENDING {
             continue;
         }
-        if info.cardinality == "one" || count[&(d.e, d.a)] > 1 {
-            locks.want_values(d.e, d.a);
-        } else {
-            locks.want_value(d.e, d.a, tag, &bytes);
+        match values.as_slice() {
+            _ if info.cardinality == "one" => locks.want_values(e, a),
+            [(tag, bytes)] => locks.want_value(e, a, *tag, bytes),
+            several => locks.want_several(e, a, several),
         }
     }
     for c in cas.iter().filter(|c| c.e != TX_PENDING) {

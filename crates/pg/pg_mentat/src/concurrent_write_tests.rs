@@ -1010,6 +1010,34 @@ mod tests {
         assert_eq!((waited, err.as_str()), (true, ""));
     }
 
+    /// Two transactions that add a value to one cardinality-many attribute of one
+    /// entity, and then several, in a later call: they write different values, so
+    /// neither waits. (Each waited for the other to give the attribute up.)
+    #[pg_test]
+    fn adding_one_value_and_then_several_does_not_deadlock() {
+        let Some(r) = Race::new("cw_several") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/id \"e\"}]"), "e");
+        for c in ["cw_a", "cw_b"] {
+            on(c, "BEGIN");
+            on(c, "SET LOCAL lock_timeout = '3s'");
+            r.t(c, &format!("[[:db/add {e} :o/tag \"{c}1\"]]"));
+        }
+        for c in ["cw_a", "cw_b"] {
+            r.t(
+                c,
+                &format!("[[:db/add {e} :o/tag \"{c}2\"] [:db/add {e} :o/tag \"{c}3\"]]"),
+            );
+        }
+        on("cw_a", "COMMIT");
+        on("cw_b", "COMMIT");
+        let live = r.live("current_text", e, "o/tag").len();
+        r.finish();
+        assert_eq!(live, 6);
+    }
+
     /// The advisory locks a transaction holds, by namespace (classid) and mode.
     fn held_locks() -> Vec<(String, String, i64)> {
         Spi::connect(|c| {

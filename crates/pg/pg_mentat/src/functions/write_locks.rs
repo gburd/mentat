@@ -63,7 +63,9 @@
 //!   what it asserts or retracts: the (e, a) exclusive if the attribute is
 //!   cardinality-one, a `:db/cas` reads it, or the call writes several of its
 //!   values; else the (e, a) shared and the one value exclusive, so writers of
-//!   different values of a cardinality-many attribute don't wait. Shared, for
+//!   different values of a cardinality-many attribute don't wait. A transaction
+//!   that has the (e, a) shared from an earlier call takes a key for each value
+//!   instead of making it exclusive. Shared, for
 //!   the datom that makes an entity the one a lookup ref names. The holder of a
 //!   unique value is found before its key can be known, so the call checks that
 //!   it still holds the value once it has the key.
@@ -325,6 +327,20 @@ impl CallLocks {
         }
     }
 
+    /// The call writes several values of the cardinality-many (`e`, `a`): one key for
+    /// them all, unless an earlier call of the transaction has that key shared. Another
+    /// transaction can have it shared too, and two that each wait for the other to let
+    /// go of it deadlock.
+    pub fn want_several(&mut self, e: i64, a: i64, values: &[(i16, Vec<u8>)]) {
+        let (ns, h) = ea_key(self.store_id, e, a);
+        if !held_by_me(ns, h, pg_sys::ShareLock) {
+            return self.want_values(e, a);
+        }
+        for (tag, bytes) in values {
+            self.want_value(e, a, *tag, bytes);
+        }
+    }
+
     /// The call writes one value of the cardinality-many (`e`, `a`).
     pub fn want_value(&mut self, e: i64, a: i64, tag: i16, bytes: &[u8]) {
         if !self.whole_attrs {
@@ -461,6 +477,17 @@ fn acquire(ns: u32, h: u32, mode: Mode) {
     // SAFETY: pg_guard'ed by pgrx: an ERROR (out of shared lock memory, a
     // deadlock, a cancel while waiting) unwinds into the caller's ERROR.
     unsafe { pg_sys::LockAcquire(&lock_tag(ns, h), mode as pg_sys::LOCKMODE, false, false) };
+}
+
+/// Does this session hold the key in this mode?
+fn held_by_me(ns: u32, h: u32, mode: Mode) -> bool {
+    let (tag, mode) = (lock_tag(ns, h), mode as pg_sys::LOCKMODE);
+    // SAFETY: looks the key up in the backend's own lock table.
+    #[cfg(any(feature = "pg17", feature = "pg18", feature = "pg19"))]
+    let held = unsafe { pg_sys::LockHeldByMe(&tag, mode, false) };
+    #[cfg(not(any(feature = "pg17", feature = "pg18", feature = "pg19")))]
+    let held = unsafe { pg_sys::LockHeldByMe(&tag, mode) };
+    held
 }
 
 /// Undo one `acquire` of this call (an earlier call's hold on the key stays).

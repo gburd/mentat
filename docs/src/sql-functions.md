@@ -113,6 +113,22 @@ transaction stays open after it, every other writer of the store waits.
 A serialization failure (SQLSTATE 40001) or a deadlock (40P01) is PostgreSQL's
 own error: retry the whole transaction. `edn_t` doesn't retry by itself.
 
+One call in a transaction of its own (autocommit) that changes no schema can't
+deadlock with others like it. A transaction with several calls holds the locks of
+the first while it waits for those of the next, so it can. To avoid that:
+
+- write in the same order everywhere, entities and stores;
+- change the schema, call a transaction function, retract a `:db/ident`, or run
+  `mentat_excise` in the first call, or in a transaction of its own. Each of
+  these needs the store more or less to itself, so after a write in the same
+  transaction it waits for others that can be waiting for that write;
+- don't retract, in a later call, the value by which other transactions look the
+  entity up;
+- better, put everything in one call: its items can be about any number of
+  entities.
+
+And retry on 40P01 all the same.
+
 A trigger on a store's tables can call `t()` or `edn_t` itself, on any store. It
 can't change a fact that the transaction that fired it is writing.
 
