@@ -484,10 +484,6 @@ fn execute_speculative_transaction(
     )?
     .ok_or_else(|| "Speculative transaction returned NULL".to_string())?;
 
-    // Invalidate caches since the subtransaction rollback may have left stale state
-    crate::cache::get_cache_for_store(schema_to_store_name(schema)).invalidate();
-    crate::functions::query::clear_stmt_cache();
-
     Ok(result)
 }
 
@@ -1508,7 +1504,8 @@ fn ident_holders(idents: &[&str], rows: &Rows<'_>) -> Result<Vec<Option<i64>>, B
         .collect();
     let mut holders = by_index(|| rows.holders(&keys))?;
     for (ident, holder) in idents.iter().zip(&mut holders) {
-        *holder = holder.or_else(|| store_cache().resolve_ident(ident).filter(|&e| e < 100));
+        // Every bootstrap ident has a row in `schema`.
+        *holder = holder.or_else(|| store_cache().attribute_entid(ident).filter(|&e| e < 100));
     }
     Ok(holders)
 }
@@ -1918,13 +1915,11 @@ fn install_schema_attributes(
         )?;
     }
 
-    // Invalidate schema cache after schema changes
-    store_cache().invalidate();
-
-    // Invalidate prepared statement cache since schema changes may
-    // alter query plans (e.g., new attributes change subquery results).
-    crate::functions::query::clear_stmt_cache();
-
+    // Plans need no clearing: a query's SQL is built from the schema cache each
+    // time, and a plan is found by that SQL.
+    if !builders.is_empty() {
+        store_cache().invalidate();
+    }
     Ok(())
 }
 
@@ -1949,25 +1944,12 @@ fn resolve_entity_place(value: &edn::Value, names: &mut Names<'_>) -> Result<i64
         edn::Value::Integer(i) => Ok(*i),
         edn::Value::Text(s) => names.tempid(s),
         edn::Value::Keyword(kw) => {
-            // Resolve keyword ident using cache (works for all stores since the
-            // cache is populated from the store's schema/idents tables).
             let ident_str = format!("{}", kw);
-            // Try the cache first, then fall back to direct DB lookup in the
-            // store's idents table.
-            let entid = resolve_ident(&ident_str)
-                .or_else(|| {
-                    Spi::get_one_with_args::<i64>(
-                        &format!("SELECT entid FROM {}.idents WHERE ident = $1", names.qs),
-                        &[DatumWithOid::from(ident_str.as_str())],
-                    )
-                    .ok()
-                    .flatten()
-                })
-                .ok_or_else(|| MentatError::EntityNotFound {
-                    ident: ident_str.clone(),
-                    message: "Ensure this ident was previously defined via edn_t with :db/ident."
-                        .to_string(),
-                })?;
+            let entid = resolve_ident(&ident_str).ok_or_else(|| MentatError::EntityNotFound {
+                ident: ident_str.clone(),
+                message: "Ensure this ident was previously defined via edn_t with :db/ident."
+                    .to_string(),
+            })?;
             Ok(entid)
         }
         edn::Value::Vector(ref vec) if vec.len() == 2 => {

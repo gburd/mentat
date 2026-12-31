@@ -116,6 +116,15 @@ fn register_callbacks() {
     }
 }
 
+/// Something is about to be read into a cache: if this transaction has written,
+/// it may be uncommitted.
+fn note_load() {
+    // SAFETY: reads backend-local transaction state.
+    if unsafe { pg_sys::GetTopTransactionIdIfAny() } != pg_sys::TransactionId::INVALID {
+        LOADED_IN_WRITE_XACT.with(|f| f.set(true));
+    }
+}
+
 /// On (sub)transaction abort: a cache loaded after this transaction wrote may
 /// hold idents the abort just removed (#404).
 fn forget_uncommitted() {
@@ -166,10 +175,11 @@ pub struct AttributeInfo {
 
 /// Per-store schema and ident cache.
 ///
-/// On first access the cache bulk-loads every row from `<schema>.schema` and
-/// `<schema>.idents` in two queries, so subsequent attribute / ident lookups are
-/// pure in-memory HashMap reads (O(1)).  After `invalidate()` the next access
-/// triggers a fresh bulk load.
+/// On first access the cache loads every attribute (`<schema>.schema`) in one
+/// query, so subsequent attribute lookups are pure in-memory HashMap reads
+/// (O(1)). The ident of any other entity (an enum value, say) is read from
+/// `<schema>.idents` when first asked for: a store can have any number of them,
+/// and after `invalidate()` the next access loads again.
 pub struct SchemaCache {
     /// The PostgreSQL schema name this cache loads from (e.g. "mentat", "mentat_my_store").
     db_schema: String,
@@ -214,10 +224,9 @@ impl SchemaCache {
         &self.db_schema
     }
 
-    /// Bulk-load all schema attributes and idents from the database.
+    /// Bulk-load all schema attributes, with their idents, from the database.
     ///
-    /// Called automatically on the first cache miss.  Uses two queries to
-    /// populate all three maps so that every subsequent lookup is O(1).
+    /// Called automatically on first access.
     fn warm(&self) {
         if self.warmed.load(Ordering::Acquire) {
             return;
@@ -240,10 +249,7 @@ impl SchemaCache {
         let schema = &self.db_schema;
         let access_key = access_key();
         // Before loading: a load that fails halfway leaves what it read.
-        // SAFETY: reads backend-local transaction state.
-        if unsafe { pg_sys::GetTopTransactionIdIfAny() } != pg_sys::TransactionId::INVALID {
-            LOADED_IN_WRITE_XACT.with(|f| f.set(true));
-        }
+        note_load();
 
         // Record the generation first: a schema change committed while this
         // loads then makes the cache look stale (reloaded), never fresh.
@@ -310,36 +316,10 @@ impl SchemaCache {
             Ok::<_, pgrx::spi::SpiError>(())
         });
 
-        // Also load idents that are not in <schema>.schema (e.g., bootstrap
-        // entries that only live in <schema>.idents).
-        let _ = Spi::connect(|client| {
-            let query = format!("SELECT ident, entid FROM {}.idents", schema);
-            let rows = client.select(&query, None, &[])?;
-
-            let mut idents = self.idents_to_entid.write();
-            let mut entids = self.entids_to_ident.write();
-
-            for row in rows {
-                let ident: String = match row.get(1) {
-                    Ok(Some(v)) => v,
-                    _ => continue,
-                };
-                let entid: i64 = match row.get(2) {
-                    Ok(Some(v)) => v,
-                    _ => continue,
-                };
-
-                // Only insert if not already present from the schema load
-                idents.entry(ident.clone()).or_insert(entid);
-                entids.entry(entid).or_insert(ident);
-            }
-
-            Ok::<_, pgrx::spi::SpiError>(())
-        });
-
         self.local_gen.store(gen, Ordering::Release);
 
-        // The two SELECTs above ran as this user: they checked its access.
+        // The SELECT above ran as this user, which checked its access to the
+        // schema table. The idents table is checked by each lookup's SELECT.
         self.access_ok.store(access_key, Ordering::Release);
         self.warmed.store(true, Ordering::Release);
     }
@@ -453,31 +433,63 @@ impl SchemaCache {
     }
 
     /// Look up entid by ident string.
-    ///
-    /// On first call, bulk-loads all schema data.  Subsequent calls are pure
-    /// HashMap lookups behind a read lock.
     pub fn resolve_ident(&self, ident: &str) -> Option<i64> {
         self.ensure_fresh();
-
-        let cache = self.idents_to_entid.read();
-        cache.get(ident).copied()
+        if let Some(entid) = self.attribute_entid(ident) {
+            return Some(entid);
+        }
+        let entid: i64 = self.read_ident("entid", "ident", ident.into())?;
+        self.remember(ident.to_string(), entid);
+        Some(entid)
     }
 
     /// Look up ident by entid.
     pub fn get_ident(&self, entid: i64) -> Option<String> {
         self.ensure_fresh();
+        if let Some(ident) = self.entids_to_ident.read().get(&entid) {
+            return Some(ident.clone());
+        }
+        let ident: String = self.read_ident("ident", "entid", entid.into())?;
+        self.remember(ident.clone(), entid);
+        Some(ident)
+    }
 
-        let cache = self.entids_to_ident.read();
-        cache.get(&entid).cloned()
+    /// The entid of `ident` if it is in memory, as every attribute's is.
+    pub fn attribute_entid(&self, ident: &str) -> Option<i64> {
+        self.ensure_fresh();
+        self.idents_to_entid.read().get(ident).copied()
+    }
+
+    /// `SELECT column FROM <schema>.idents WHERE key = value`, read-only.
+    fn read_ident<T: FromDatum + IntoDatum>(
+        &self,
+        column: &str,
+        key: &str,
+        value: pgrx::datum::DatumWithOid<'_>,
+    ) -> Option<T> {
+        let sql = format!(
+            "SELECT {column} FROM {}.idents WHERE {key} = $1",
+            self.db_schema
+        );
+        Spi::connect(|client| {
+            client
+                .select(&sql, Some(1), &[value])?
+                .first()
+                .get_one::<T>()
+        })
+        .ok()
+        .flatten()
+    }
+
+    fn remember(&self, ident: String, entid: i64) {
+        note_load();
+        self.entids_to_ident.write().insert(entid, ident.clone());
+        self.idents_to_entid.write().insert(ident, entid);
     }
 
     /// Look up attribute metadata by ident string.
     pub fn get_attribute_by_ident(&self, ident: &str) -> Option<AttributeInfo> {
-        self.ensure_fresh();
-
-        let ident_map = self.idents_to_entid.read();
-        let entid = ident_map.get(ident).copied()?;
-        drop(ident_map);
+        let entid = self.attribute_entid(ident)?;
 
         let cache = self.attrs_by_id.read();
         cache.get(&entid).cloned()
