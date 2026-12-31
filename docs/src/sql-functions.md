@@ -410,6 +410,10 @@ an excised entity no longer resolves, but a write that names the entity by its
 entid creates new data on it. It must run under READ COMMITTED and fails with
 `:db.error/excision-isolation` otherwise. Reads don't wait.
 
+An excision by an earlier version could leave behind what another session was writing:
+[Excised entities that the log still has](operations.md#excised-entities-that-the-log-still-has)
+says how to find and delete it.
+
 Excision deletes the entities' datoms from the log and from the current-state
 projection, their text from the store's fulltext table, their rows in the
 default store's vector and geometry tables, and an excised enum entity's

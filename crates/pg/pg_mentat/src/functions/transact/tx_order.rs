@@ -18,18 +18,12 @@ use super::bootstrap_entids::{DB_CARDINALITY, DB_CARDINALITY_MANY as MANY};
 use super::rows::{by_index, read_value, run, Datom, Pair, Rows, TYPES};
 use super::{format_typed_value, BoxErr, TypedValue};
 use crate::error::MentatError;
+use crate::functions::excision::finish_excisions;
 use crate::functions::store_management::{get_schema_for_store, quote_ident};
 use crate::functions::subscriptions::fire_datoms_triggers;
 use crate::functions::write_locks::{lock_store, StoreUse};
 use pgrx::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-
-/// Hold off every write to the store until the transaction ends, once the open
-/// ones have ended. For `mentat.rebuild_current_projection`.
-#[pg_extern(schema = "mentat", name = "_lock_store")]
-fn lock_whole_store(store_id: i64) {
-    lock_store(store_id, StoreUse::Whole);
-}
 
 /// A state: the value that was live, or none.
 type State = Option<TypedValue>;
@@ -72,6 +66,9 @@ const REPAIRED: &str = "repaired";
 /// out of order is listed as `ambiguous`, and stays as it is. `trust` settles those:
 /// 'current' deletes the log rows that contradict the current state, 'log' sets the
 /// current state to what the log says.
+///
+/// What an earlier `mentat_excise` left of an entity goes first, or stays out of the
+/// current state (see `finish_excisions`).
 ///
 /// Returns one row per (entity, attribute), or per value of a cardinality-many
 /// attribute. See "Transaction ids out of order" in docs/src/operations.md.
@@ -125,11 +122,16 @@ fn repair_tx_order(
         }
         lock_store(store_id, StoreUse::Whole);
     }
+    let excised = finish_excisions(store, store_id, &qs, dry_run)?;
     let rows = Rows { qs: &qs, store_id };
     let cache = crate::cache::get_cache_for_store(store);
     let mut out = Vec::new();
     for ty in TYPES {
         for h in out_of_order(ty, &rows)? {
+            // Only in a dry run: a real one has deleted its rows.
+            if excised.old.contains(&h.pair.0) {
+                continue;
+            }
             let current = current_state(&h, ty, &rows)?;
             let steps = match fit(&h, &current) {
                 Some(f) if !f.guess || trust == Trust::Current => Ok(f.steps),
@@ -137,6 +139,9 @@ fn repair_tx_order(
                 // of adding them), which is harmless while the ids give the current
                 // state.
                 _ if current == Current::State(latest(&h)) => continue,
+                _ if excised.unclear.contains(&h.pair.0) => {
+                    Err("excised: the WARNING says what to do".to_string())
+                }
                 _ => match (fit(&h, &log_end(&h)), trust) {
                     (Some(f), Trust::Log) => Ok(f.steps),
                     (Some(f), Trust::None) => Err(contradiction(&h, &f.steps, &current)),
@@ -163,7 +168,7 @@ fn repair_tx_order(
             ));
         }
     }
-    if !dry_run && out.iter().any(|row| row.3 == REPAIRED) {
+    if !dry_run && (!excised.old.is_empty() || out.iter().any(|row| row.3 == REPAIRED)) {
         fire_datoms_triggers(&qs)?;
     }
     Ok(TableIterator::new(out))

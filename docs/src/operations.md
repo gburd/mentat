@@ -603,9 +603,42 @@ you want (retract the value that should be live, or assert the one that should n
 then what you want. A write that changes nothing by the current state isn't logged,
 so the second one alone can leave the log as it was.
 
+#### Excised entities that the log still has
+
+Up to 1.22.0, `mentat_excise` could miss what another session was writing on the entity
+at that moment. The current state shows nothing of it, but the rows are still in the
+log, where `asOf` and history queries find them, and a rebuild made them current again.
+Since 1.23.0 an excision waits for such writers, and a rebuild or a repair of the store
+(`mentat.rebuild_current_projection`, `mentat.repair_tx_order`) makes no fact current
+that is left of an entity in `mentat.excision_log`:
+
+- If everything the log has on the entity is older than its excision, a real run deletes
+  it, as the excision should have, and says so in a `NOTICE`. It goes by the time of the
+  transactions, and only if no transaction with a smaller id has a later time.
+- If some of it can be newer, it may have been written on purpose. It stays out of the
+  current state and in the log, `verify_current_projection` counts it, and a `WARNING`
+  names the entities. If it is left from before the excision, excise them again:
+
+  ```sql
+  SELECT mentat_excise(ARRAY[1000004], 'default');
+  ```
+
+  This deletes all that the store has on these entities. If you did write it later,
+  assert it again, which makes it current.
+
+If you ever excised data that has to be gone, for example personal data, run
+`SELECT * FROM mentat.repair_tx_order('<store>')` after the upgrade. It is a dry run,
+and its messages name every such entity. An excision counts for the store that has its
+`store_name` now. If you renamed the store since then with 1.22.0, nothing is deleted,
+and the `WARNING` names only entities on which the log and the current state differ:
+excise the ids that `mentat.excision_log` has under the old name again.
+
+#### What a rebuild does
+
 `mentat.rebuild_current_projection(store_id)` repairs the current-state tables
 from the log, and is safe on such a store. It changes only what the log proves: a
-fact that was asserted and never retracted is live, and one that was never
+fact that was asserted and never retracted is live (unless its entity was
+[excised](#excised-entities-that-the-log-still-has)), and one that was never
 asserted is not. Where a fact was asserted and retracted, and its newest log row
 disagrees with the current state, it keeps the current state and names the fact
 in a `WARNING`, with what each side says. `repair_tx_order` settles most of those,
@@ -819,7 +852,7 @@ ids `mentat.excision_log` lists after the upgrade.
 
 Run `ALTER EXTENSION pg_mentat UPDATE` in a session you open after installing the
 new package. One that has used pg_mentat before has the old library loaded, and the
-update fails there with `could not find function "lock_whole_store_wrapper"`.
+update fails there with `could not find function "start_rebuild_wrapper"`.
 
 The update from 1.19.1 or later takes milliseconds once no transaction that wrote to
 a store is open. It waits for such a moment for up to 30 s, and gets it beside

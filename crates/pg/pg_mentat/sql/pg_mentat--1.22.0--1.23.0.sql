@@ -96,12 +96,13 @@ $txseq$;
 -- (src/upgrade_path_tests.rs compares them); its body runs when it is called,
 -- not in this script.
 
--- src/functions/transact/tx_order.rs, as pgrx writes it for a fresh install
-CREATE FUNCTION mentat."_lock_store"("store_id" bigint)
-RETURNS void
+-- src/functions/excision.rs, as pgrx writes it for a fresh install
+CREATE FUNCTION mentat."_start_rebuild"("store_id" bigint)
+RETURNS bigint[]
 STRICT LANGUAGE c
-AS 'MODULE_PATHNAME', 'lock_whole_store_wrapper';
+AS 'MODULE_PATHNAME', 'start_rebuild_wrapper';
 
+-- src/functions/transact/tx_order.rs
 CREATE FUNCTION mentat."repair_tx_order"(
     "store" TEXT DEFAULT 'default',
     "dry_run" bool DEFAULT true,
@@ -210,6 +211,8 @@ DECLARE
     more TEXT[];
     types TEXT[] := ARRAY['ref', 'long', 'text', 'double', 'instant',
                           'keyword', 'uuid', 'bytes', 'boolean'];
+    -- Entities that mentat_excise removed, of which the log has something left.
+    excised BIGINT[];
     -- What the log says of each datom: asserted at all, retracted at all, live
     -- in its latest row, and its latest assertion.
     log TEXT := 'SELECT e, a, v, bool_or(added) AS asserted, bool_or(NOT added) AS retracted, '
@@ -225,7 +228,7 @@ BEGIN
         RAISE EXCEPTION 'pg_mentat: rebuild_current_projection must run under READ COMMITTED, not %',
             current_setting('transaction_isolation');
     END IF;
-    PERFORM mentat._lock_store(store);
+    excised := mentat._start_rebuild(store);
     FOREACH ty IN ARRAY types LOOP
         EXECUTE format($q$
             DELETE FROM %1$I.current_%2$s c
@@ -236,11 +239,11 @@ BEGIN
         EXECUTE format($q$
             INSERT INTO %1$I.current_%2$s AS c (store_id, e, a, v, tx)
             SELECT $1, l.e, l.a, l.v, l.tx FROM ($q$ || log || $q$) l
-             WHERE NOT l.retracted OR (l.latest AND EXISTS (
+             WHERE (NOT l.retracted AND l.e <> ALL ($2)) OR (l.latest AND EXISTS (
                        SELECT 1 FROM %1$I.current_%2$s o
                         WHERE (o.store_id, o.e, o.a, o.v) = ($1, l.e, l.a, l.v)))
             ON CONFLICT (store_id, e, a, v) DO UPDATE SET tx = EXCLUDED.tx
-             WHERE c.tx <> EXCLUDED.tx$q$, s, ty) USING store;
+             WHERE c.tx <> EXCLUDED.tx$q$, s, ty) USING store, excised;
         EXECUTE format($q$
             SELECT array_agg(format('[%%s %%s %%s] %%s', l.e, coalesce(i.ident, l.a::text), left(l.v::text, 60),
                                     CASE WHEN l.latest THEN '(live by the log, not by the current state)'
@@ -249,7 +252,8 @@ BEGIN
               FROM ($q$ || log || $q$) l
               LEFT JOIN %1$I.current_%2$s c ON (c.store_id, c.e, c.a, c.v) = ($1, l.e, l.a, l.v)
               LEFT JOIN %1$I.idents i ON i.entid = l.a
-             WHERE l.latest <> (c.e IS NOT NULL)$q$, s, ty) INTO more USING store;
+             WHERE l.latest <> (c.e IS NOT NULL)
+               AND NOT (l.latest AND l.e = ANY ($2))$q$, s, ty) INTO more USING store, excised;
         kept := kept || more;
         EXECUTE format('SELECT count(*) FROM %1$I.current_%2$s WHERE store_id = $1', s, ty)
             INTO n USING store;
