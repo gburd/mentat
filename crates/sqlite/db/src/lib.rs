@@ -15,7 +15,6 @@ extern crate lazy_static;
 #[macro_use]
 extern crate log;
 
-extern crate petgraph;
 extern crate rusqlite;
 extern crate tabwriter;
 extern crate time;

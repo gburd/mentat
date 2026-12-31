@@ -71,7 +71,7 @@ use crate::metadata;
 use crate::schema::SchemaBuilding;
 use crate::tx_checking;
 use crate::types::{AVMap, AVPair, PartitionMap, TransactableValue};
-use crate::upsert_resolution::{tempids_of_one_entity, FinalPopulations, Generation};
+use crate::upsert_resolution::{FinalPopulations, Generation, OneEntity};
 use crate::watcher::TransactWatcher;
 use edn::entities as entmod;
 use edn::entities::{AttributePlace, BuiltinTxFn, Entity, OpType, TempId, ValuePlace, TX_TEMPID};
@@ -1215,8 +1215,7 @@ where
         // And evolve them forward, with every tempid that has upserted so far.
         let mut upserted = TempIdMap::default();
         let mut holders: HashMap<AVPair, Entid> = HashMap::new();
-        let identities = generation.asserted_identities();
-        let mut same = tempids_of_one_entity(&identities, &upserted);
+        let mut same = OneEntity::new(generation.asserted_identities());
         while generation.can_evolve() {
             debug!("generation {:?}", generation);
 
@@ -1224,7 +1223,8 @@ where
             debug!("trying to resolve avs {:?}", tempid_avs);
 
             // Evolve further.
-            let temp_id_map: TempIdMap = self.resolve_temp_id_avs(&tempid_avs[..], &mut holders)?;
+            let mut temp_id_map: TempIdMap =
+                self.resolve_temp_id_avs(&tempid_avs[..], &mut holders)?;
 
             debug!("resolved avs for tempids {:?}", temp_id_map);
 
@@ -1233,14 +1233,13 @@ where
                 BTreeMap::default();
 
             // Report each tempid that resolves via upsert.
-            for (tempid, entid) in temp_id_map {
-                upserted.insert(tempid.clone(), entid);
+            for (tempid, &entid) in &temp_id_map {
                 // Since `UpsertEV` instances always transition to `UpsertE` instances, it might be
                 // that a tempid resolves in two generations, and those resolutions might conflict.
-                if let Some(previous) = tempids.insert((*tempid).clone(), entid) {
+                if let Some(previous) = tempids.insert((**tempid).clone(), entid) {
                     if entid != previous {
                         conflicting_upserts
-                            .entry((*tempid).clone())
+                            .entry((**tempid).clone())
                             .or_insert_with(|| once(previous).collect::<BTreeSet<_>>())
                             .insert(entid);
                     }
@@ -1257,28 +1256,18 @@ where
 
             // The others that are one entity with a tempid that upserted.  If two that did are one,
             // they assert a unique value on two entities, which `check_unique_values` reports.
-            same = tempids_of_one_entity(&identities, &upserted);
-            let mut entids: HashMap<&TempIdHandle, KnownEntid> = HashMap::new();
-            for (tempid, ..) in &identities {
-                if let Some(&entid) = upserted.get(tempid) {
-                    entids.entry(&same[tempid]).or_insert(entid);
-                }
-            }
-            for (tempid, ..) in &identities {
-                if let (false, Some(&entid)) =
-                    (upserted.contains_key(tempid), entids.get(&same[tempid]))
-                {
-                    tempids.insert((**tempid).clone(), entid);
-                    upserted.insert(tempid.clone(), entid);
-                }
+            for (tempid, entid) in same.resolve(&temp_id_map) {
+                tempids.insert((*tempid).clone(), entid);
+                temp_id_map.insert(tempid, entid);
             }
 
             debug!("tempids {:?}", tempids);
 
-            generation = generation.evolve_one_step(&upserted);
+            generation.evolve_one_step(&temp_id_map, &upserted);
+            upserted.extend(temp_id_map);
         }
 
-        generation.allocate_unresolved_upserts()?;
+        generation.allocate_unresolved_upserts(&upserted);
 
         debug!("final generation {:?}", generation);
 

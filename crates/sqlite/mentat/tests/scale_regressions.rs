@@ -130,6 +130,50 @@ fn test_many_unique_values_in_one_tx() {
     assert!(unique < 8 * plain, "{plain:?}, unique: {unique:?}");
 }
 
+/// A list linked by identity refs resolves one link per step.  Each step looked at all links: a
+/// list of 3,000 took 10 times as long as in 1.22.0, and two equal ones of 1,000 a minute.
+#[test]
+fn test_lists_linked_by_identity_refs() {
+    let list = |name: &str, n: usize| -> String {
+        let links = (0..n).map(|i| {
+            format!(
+                "{{:db/id \"{name}{i}\" :l/n {i} :l/next \"{name}{}\"}}",
+                i + 1
+            )
+        });
+        links
+            .chain([format!("{{:db/id \"{name}{n}\" :l/id 7}}")])
+            .collect()
+    };
+    for (what, tx) in [
+        ("a list", format!("[{}]", list("a", 1_500))),
+        (
+            "two equal lists",
+            format!("[{}{}]", list("a", 250), list("b", 250)),
+        ),
+    ] {
+        let mut store = Store::open("").expect("open");
+        store
+            .transact(
+                "[{:db/ident :l/next :db/valueType :db.type/ref :db/cardinality :db.cardinality/one
+                   :db/unique :db.unique/identity :db/index true}
+                  {:db/ident :l/id :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                   :db/unique :db.unique/identity :db/index true}
+                  {:db/ident :l/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+            )
+            .expect("schema");
+        // The first time nothing is known, so there are no steps.
+        let mut time = || {
+            let start = std::time::Instant::now();
+            let report = store.transact(&tx).expect(what);
+            (start.elapsed(), report.tempids)
+        };
+        let ((new, tempids), (known, same_tempids)) = (time(), time());
+        assert_eq!(tempids, same_tempids, "{what}");
+        assert!(known < 5 * new, "{what}: {new:?}, all known: {known:?}");
+    }
+}
+
 /// Bug 2: an interrupted query used to panic in the projector
 /// (`rows.next().unwrap()`) and poison the Store's metadata mutex, so every
 /// later call failed. It must return an error and leave the Store usable.

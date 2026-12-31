@@ -2426,7 +2426,6 @@ dependencies = [
  "mentat_edn",
  "mentat_sql",
  "ordered-float",
- "petgraph",
  "rusqlite",
  "serde",
  "serde_derive",
