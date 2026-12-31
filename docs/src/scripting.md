@@ -52,6 +52,11 @@ Datomic's split between a mutable connection and immutable database values:
 The embedded layer also registers `mentat.store/q-once`; the PostgreSQL layer
 registers `mentat.store/q-once` as an alias of `q`.
 
+`q` returns what the `:find` asks for: a set of vectors for a relation, also
+when its only element is an aggregate (`[:find (count ?e) :where ...]` gives
+`#{[12]}`), and the bare value for a scalar (`[:find (count ?e) . :where ...]`
+gives `12`).  A double is a double, NaN and the infinities included.
+
 ### Example
 
 ```clojure
