@@ -1691,8 +1691,9 @@ impl MentatStoring for rusqlite::Connection {
     }
 
     fn current_values(&self, e: Entid, a: Entid) -> Result<Vec<TypedValue>> {
+        // all_datoms, as in `entity_datoms`.
         let mut stmt =
-            self.prepare("SELECT v, value_type_tag FROM datoms WHERE e = ? AND a = ?")?;
+            self.prepare("SELECT v, value_type_tag FROM all_datoms WHERE e = ? AND a = ?")?;
         let rows: Result<Vec<TypedValue>> = stmt
             .query_and_then(rusqlite::params![e, a], |row| {
                 TypedValue::from_sql_value_pair(row.get(0)?, row.get(1)?)

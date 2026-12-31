@@ -734,3 +734,32 @@ fn test_sub_microsecond_instants() {
         Some(TypedValue::instant(1_577_836_800_000_002))
     );
 }
+
+// A fulltext value is stored as a rowid; :db/cas compares its text.
+#[test]
+fn test_cas_on_a_fulltext_attribute() {
+    let mut store = Store::open("").expect("opened");
+    store
+        .transact(
+            "[{:db/ident :t/s :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/fulltext true :db/index true}]",
+        )
+        .expect("schema");
+    let a = store
+        .transact(r#"[{:db/id "a" :t/s "hello"}]"#)
+        .expect("a")
+        .tempids["a"];
+    store
+        .transact(&format!(r#"[[:db/cas {a} :t/s "hello" "bye"]]"#))
+        .expect("cas");
+    let err = store
+        .transact(&format!(r#"[[:db/cas {a} :t/s "hello" "again"]]"#))
+        .expect_err("mismatch")
+        .to_string();
+    assert!(err.contains("compare-and-swap failed"), "{err}");
+    let now = store
+        .q_once(&format!("[:find ?v . :where [{a} :t/s ?v]]"), None)
+        .into_scalar_result()
+        .unwrap();
+    assert_eq!(now, Some(TypedValue::typed_string("bye").into()));
+}
