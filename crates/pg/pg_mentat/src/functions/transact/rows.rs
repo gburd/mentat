@@ -122,7 +122,7 @@ fn value_sql(suffix: &str, text: &str) -> String {
         "double" => format!("{text}::double precision"),
         "instant" => sql_instant_from_micros(text),
         "uuid" => format!("{text}::uuid"),
-        "bytes" => format!("decode({text}, 'hex')"),
+        "bytes" => format!("pg_catalog.decode({text}, 'hex')"),
         _ => text.to_string(),
     }
 }
@@ -340,7 +340,7 @@ impl Rows<'_> {
                 _ => "v".to_string(),
             };
             let sql = format!(
-                "SELECT x.e, x.a, x.v FROM unnest($2::bigint[]) AS t(e), \
+                "SELECT x.e, x.a, x.v FROM pg_catalog.unnest($2::bigint[]) AS t(e), \
                  LATERAL (SELECT e, a, {v} AS v FROM {}.current_{ty} c \
                            WHERE c.store_id = $1 AND c.e >= t.e AND c.e <= t.e \
                            ORDER BY c.e, c.a, c.v OFFSET 0) x",
@@ -355,7 +355,7 @@ impl Rows<'_> {
             })?;
         }
         let sql = format!(
-            "SELECT x.e, x.a, x.v FROM unnest($2::bigint[]) AS t(v), \
+            "SELECT x.e, x.a, x.v FROM pg_catalog.unnest($2::bigint[]) AS t(v), \
              LATERAL (SELECT e, a, v FROM {}.current_ref c \
                        WHERE c.store_id = $1 AND c.v >= t.v AND c.v <= t.v \
                        ORDER BY c.v, c.a, c.e OFFSET 0) x",

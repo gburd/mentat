@@ -680,7 +680,7 @@ fn record_transaction(rows: &Rows<'_>, instant: Option<i64>) -> Result<(i64, i64
     rows::run(
         "SELECT pg_catalog.max(pg_catalog.nextval(s.seqrelid)) \
            FROM pg_catalog.pg_sequence s, pg_catalog.generate_series(1, s.seqcache) \
-          WHERE s.seqrelid = $1::pg_catalog.regclass"
+          WHERE s.seqrelid = $1::pg_catalog.regclass::pg_catalog.oid"
             .to_string(),
         &[format!("{qs}.partition_tx_seq").into()],
         |row| {
@@ -696,7 +696,7 @@ fn record_transaction(rows: &Rows<'_>, instant: Option<i64>) -> Result<(i64, i64
         format!(
             "WITH t AS (INSERT INTO {qs}.transactions (tx, tx_instant) \
                         VALUES ($1, COALESCE({}, CURRENT_TIMESTAMP)) RETURNING tx_instant) \
-             SELECT (SELECT COALESCE(MAX(tx), 0) FROM {qs}.transactions WHERE tx < $1), {} FROM t",
+             SELECT (SELECT COALESCE(pg_catalog.max(tx), 0) FROM {qs}.transactions WHERE tx < $1), {} FROM t",
             sql_instant_from_micros("$2"),
             sql_micros_from_instant("tx_instant")
         ),
@@ -748,7 +748,10 @@ impl<'s> Names<'s> {
     }
 
     fn allocate(&mut self) -> Result<i64, BoxErr> {
-        let sql = format!("SELECT nextval('{}.partition_user_seq')", self.qs);
+        let sql = format!(
+            "SELECT pg_catalog.nextval('{}.partition_user_seq')",
+            self.qs
+        );
         let e = Spi::get_one::<i64>(&sql)?.ok_or_else(|| MentatError::AllocationFailed {
             partition: "db.part/user".to_string(),
         })?;
@@ -1601,7 +1604,7 @@ fn write_ident(
     if let Some(old) = Spi::get_one_with_args::<String>(
         &format!(
             "WITH d AS (DELETE FROM {schema}.idents WHERE entid = $2 AND ident <> $1 \
-             RETURNING ident) SELECT min(ident) FROM d"
+             RETURNING ident) SELECT pg_catalog.min(ident) FROM d"
         ),
         &args,
     )? {
@@ -1851,7 +1854,7 @@ fn install_schema_attributes(
             let violated = |group_by: &str| {
                 let sql = format!(
                     "SELECT EXISTS(SELECT 1 FROM {schema}.{table} WHERE store_id = $1 AND a = $2 \
-                     GROUP BY {group_by} HAVING count(*) > 1)"
+                     GROUP BY {group_by} HAVING pg_catalog.count(*) > 1)"
                 );
                 let args = [DatumWithOid::from(rows.store_id), DatumWithOid::from(entid)];
                 Spi::get_one_with_args::<bool>(&sql, &args).map(|b| b.unwrap_or(false))

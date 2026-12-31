@@ -125,7 +125,7 @@ BEGIN
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'instant' THEN
-        SELECT to_char(v AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') INTO v_out
+        SELECT pg_catalog.to_char(v AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') INTO v_out
             FROM mentat.current_instant
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
@@ -134,7 +134,7 @@ BEGIN
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'bytes' THEN
-        SELECT encode(v, 'hex') INTO v_out FROM mentat.current_bytes
+        SELECT pg_catalog.encode(v, 'hex') INTO v_out FROM mentat.current_bytes
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSE
@@ -146,9 +146,9 @@ BEGIN
             UNION ALL SELECT v::text, tx FROM mentat.current_ref     WHERE store_id=p_store AND e=p_e AND a=p_a
             UNION ALL SELECT v::text, tx FROM mentat.current_double  WHERE store_id=p_store AND e=p_e AND a=p_a
             UNION ALL SELECT v::text, tx FROM mentat.current_boolean WHERE store_id=p_store AND e=p_e AND a=p_a
-            UNION ALL SELECT to_char(v AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), tx FROM mentat.current_instant WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT pg_catalog.to_char(v AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), tx FROM mentat.current_instant WHERE store_id=p_store AND e=p_e AND a=p_a
             UNION ALL SELECT v::text, tx FROM mentat.current_uuid    WHERE store_id=p_store AND e=p_e AND a=p_a
-            UNION ALL SELECT encode(v,'hex'), tx FROM mentat.current_bytes WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT pg_catalog.encode(v,'hex'), tx FROM mentat.current_bytes WHERE store_id=p_store AND e=p_e AND a=p_a
             ORDER BY tx DESC LIMIT 1
         ) probe;
     END IF;
@@ -288,7 +288,7 @@ BEGIN
     IF ops !~ '^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$' THEN
         RAISE EXCEPTION USING
             ERRCODE = 'invalid_parameter_value',
-            MESSAGE = ':db.error/fn-arg ops must be an operator class name, got ' || quote_literal(ops) || '.';
+            MESSAGE = ':db.error/fn-arg ops must be an operator class name, got ' || pg_catalog.quote_literal(ops) || '.';
     END IF;
 
     IF NOT mentat.has_pg_turbovec() THEN
@@ -302,13 +302,13 @@ BEGIN
     IF v_entid IS NULL THEN
         RAISE EXCEPTION USING
             ERRCODE = 'undefined_object',
-            MESSAGE = ':db.error/attribute-not-found Attribute ' || quote_literal(attr_ident) ||
+            MESSAGE = ':db.error/attribute-not-found Attribute ' || pg_catalog.quote_literal(attr_ident) ||
                       ' is not registered in mentat.schema.';
     END IF;
 
     v_table  := 'attr_' || v_entid || '_tvec';
     idx_name := 'mentat_tvec_' || v_entid;
-    EXECUTE format(
+    EXECUTE pg_catalog.format(
         'CREATE INDEX IF NOT EXISTS %I ON mentat.%I USING turbovec (v %s)',
         idx_name, v_table, ops
     );

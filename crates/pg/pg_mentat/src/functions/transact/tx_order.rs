@@ -81,7 +81,8 @@ fn repair_tx_order(
     let store_id = super::get_store_id_from_schema(&qs)?;
     if !dry_run {
         // An older snapshot would miss what the writers it waits for wrote.
-        let isolation = Spi::get_one::<String>("SELECT current_setting('transaction_isolation')")?;
+        let isolation =
+            Spi::get_one::<String>("SELECT pg_catalog.current_setting('transaction_isolation')")?;
         if isolation.as_deref() != Some("read committed") {
             return Err(MentatError::InvalidTransaction {
                 message: "a real run of repair_tx_order must run under READ COMMITTED".to_string(),
@@ -134,14 +135,14 @@ fn out_of_order(ty: &str, rows: &Rows<'_>) -> Result<Vec<History>, BoxErr> {
     };
     let sql = format!(
         "SELECT e, a, many, tx, added, {v}, no_history FROM ( \
-           SELECT l.*, bool_or(bad) OVER (PARTITION BY e, a, CASE WHEN many THEN v END) AS any_bad \
-             FROM (SELECT d.*, s.cardinality = 'many' AS many, s.no_history, \
-                          d.added = coalesce(lag(d.added) OVER (PARTITION BY d.e, d.a, d.v \
+           SELECT l.*, pg_catalog.bool_or(bad) OVER (PARTITION BY e, a, CASE WHEN many THEN v END) AS any_bad \
+             FROM (SELECT d.*, s.cardinality::text = 'many' AS many, s.no_history, \
+                          d.added = coalesce(pg_catalog.lag(d.added) OVER (PARTITION BY d.e, d.a, d.v \
                                                                 ORDER BY d.tx), false) \
-                       OR (lead(d.added) OVER (PARTITION BY d.e, d.a, d.v ORDER BY d.tx) IS NULL \
+                       OR (pg_catalog.lead(d.added) OVER (PARTITION BY d.e, d.a, d.v ORDER BY d.tx) IS NULL \
                            AND d.added <> (c.e IS NOT NULL)) \
-                       OR (s.cardinality = 'one' \
-                           AND sum(CASE WHEN d.added THEN 1 ELSE -1 END) \
+                       OR (s.cardinality::text = 'one' \
+                           AND pg_catalog.sum(CASE WHEN d.added THEN 1 ELSE -1 END) \
                                  OVER (PARTITION BY d.e, d.a ORDER BY d.tx) > 1) AS bad \
                      FROM {qs}.datoms_{ty}_new d JOIN {qs}.schema s ON s.entid = d.a \
                      LEFT JOIN {qs}.current_{ty} c \

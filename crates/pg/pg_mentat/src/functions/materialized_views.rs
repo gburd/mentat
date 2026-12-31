@@ -7,6 +7,7 @@
 /// Metadata about each materialized view is stored in the
 /// `mentat.materialized_views` table for tracking and management.
 use crate::error::MentatError;
+use crate::functions::query::ext_qualified;
 use crate::functions::store_management::{get_schema_for_store, quote_ident, validate_store_name};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
@@ -198,7 +199,7 @@ pub(crate) fn create_datoms_trigger(
 ) -> Result<(), pgrx::spi::SpiError> {
     let exists: Option<bool> = Spi::get_one_with_args(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger \
-          WHERE tgrelid = $1::pg_catalog.regclass \
+          WHERE tgrelid = $1::pg_catalog.regclass::pg_catalog.oid \
             AND tgname = pg_catalog.lower($2)::pg_catalog.name)",
         &[format!("{schema}.datoms").into(), trigger_name.into()],
     )?;
@@ -361,7 +362,8 @@ pub fn materialize(
     let create_sql = if store_name == "default" {
         format!(
             "CREATE MATERIALIZED VIEW {schema}.{view} AS \
-             SELECT {cols} FROM mentat_query_view('{query}', '{{}}'::jsonb)",
+             SELECT {cols} FROM {f}('{query}', '{{}}'::jsonb)",
+            f = ext_qualified("pg_mentat", "mentat_query_view"),
             schema = quoted_schema,
             view = quote_ident(view_name),
             cols = col_defs,
@@ -379,9 +381,10 @@ pub fn materialize(
         })?;
         format!(
             "CREATE MATERIALIZED VIEW {schema}.{view} AS \
-             SELECT {cols} FROM mentat_query_view_store(\
+             SELECT {cols} FROM {f}(\
                (SELECT store_name FROM mentat.stores WHERE store_id = {store_id}), \
                '{query}', '{{}}'::jsonb)",
+            f = ext_qualified("pg_mentat", "mentat_query_view_store"),
             schema = quoted_schema,
             view = quote_ident(view_name),
             cols = col_defs,

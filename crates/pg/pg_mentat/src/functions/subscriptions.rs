@@ -413,7 +413,7 @@ fn subscribe_impl(
     let inserted: i64 = Spi::get_one_with_args(
         "WITH ins AS (INSERT INTO mentat.subscriptions (store_name, name, query) \
                       VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING 1) \
-         SELECT count(*) FROM ins",
+         SELECT pg_catalog.count(*) FROM ins",
         &[
             DatumWithOid::from(store_name),
             DatumWithOid::from(subscription_name),

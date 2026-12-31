@@ -52,8 +52,9 @@ fn excise_internal(
     let store_id = crate::functions::transact::get_store_id_from_schema(&schema_name)?;
     // A snapshot older than the wait below would miss what the writers it waits
     // for wrote, and leave it in the store.
-    let isolation = Spi::get_one::<String>("SELECT current_setting('transaction_isolation')")?
-        .unwrap_or_default();
+    let isolation =
+        Spi::get_one::<String>("SELECT pg_catalog.current_setting('transaction_isolation')")?
+            .unwrap_or_default();
     if isolation != "read committed" {
         return Err(format!(
             ":db.error/excision-isolation mentat_excise must run under READ COMMITTED, not {}",
@@ -110,7 +111,7 @@ fn excise_internal(
         .join(",");
 
     let ref_count = Spi::get_one::<i64>(&format!(
-        "SELECT COUNT(*) FROM {schema_prefix}current_ref \
+        "SELECT pg_catalog.count(*) FROM {schema_prefix}current_ref \
          WHERE store_id = {store_id} AND v = ANY(ARRAY[{eid_list}]::BIGINT[]) \
          AND e != ALL(ARRAY[{eid_list}]::BIGINT[])"
     ))
@@ -121,7 +122,7 @@ fn excise_internal(
     if ref_count > 0 {
         // Collect referencing entities for the error message
         let referrers = Spi::get_one::<String>(&format!(
-            "SELECT array_agg(DISTINCT e)::TEXT FROM {schema_prefix}current_ref \
+            "SELECT pg_catalog.array_agg(DISTINCT e)::TEXT FROM {schema_prefix}current_ref \
              WHERE store_id = {store_id} AND v = ANY(ARRAY[{eid_list}]::BIGINT[]) \
              AND e != ALL(ARRAY[{eid_list}]::BIGINT[]) \
              LIMIT 10"
@@ -140,7 +141,7 @@ fn excise_internal(
 
     // An installed attribute is schema: other entities' datoms name it.
     let attr = Spi::get_one::<i64>(&format!(
-        "SELECT min(entid) FROM {schema_prefix}schema \
+        "SELECT pg_catalog.min(entid) FROM {schema_prefix}schema \
          WHERE entid = ANY(ARRAY[{eid_list}]::BIGINT[])"
     ))?;
     if let Some(a) = attr {
@@ -189,7 +190,7 @@ fn excise_internal(
     for table in &tables {
         // Count existing datoms for these entities in this table
         let count = Spi::get_one::<i64>(&format!(
-            "SELECT COUNT(*) FROM {schema_prefix}{table} \
+            "SELECT pg_catalog.count(*) FROM {schema_prefix}{table} \
              WHERE store_id = {store_id} AND e = ANY(ARRAY[{eid_list}]::BIGINT[])"
         ))
         .ok()
@@ -238,7 +239,7 @@ fn excise_internal(
                 "SELECT c.relname::TEXT FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = 'mentat' AND c.relkind = 'r' \
-                   AND c.relname ~ '^attr_[0-9]+_(vector|geom|tvec)$'",
+                   AND c.relname::pg_catalog.text ~ '^attr_[0-9]+_(vector|geom|tvec)$'",
                 None,
                 &[],
             )? {
@@ -258,7 +259,7 @@ fn excise_internal(
     // ... and an enum entity's :db/ident, here and in every backend's cache.
     let idents_removed = Spi::get_one::<i64>(&format!(
         "WITH d AS (DELETE FROM {schema_prefix}idents \
-         WHERE entid = ANY(ARRAY[{eid_list}]::BIGINT[]) RETURNING 1) SELECT count(*) FROM d"
+         WHERE entid = ANY(ARRAY[{eid_list}]::BIGINT[]) RETURNING 1) SELECT pg_catalog.count(*) FROM d"
     ))?
     .unwrap_or(0);
     if idents_removed > 0 {
