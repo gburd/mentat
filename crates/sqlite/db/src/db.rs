@@ -2892,7 +2892,7 @@ mod tests {
             let d: Vec<&&str> = lines.iter().filter(|l| l.contains(" d ")).collect();
             assert_eq!(
                 d,
-                [&"SEARCH d USING INDEX idx_datoms_avet (a=? AND value_type_tag=? AND v=?)"],
+                [&"SEARCH d USING COVERING INDEX idx_datoms_avet (a=? AND value_type_tag=? AND v=?)"],
                 "{count} pairs:\n{plan}"
             );
             // Only the pairs themselves are scanned.
