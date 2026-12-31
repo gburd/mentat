@@ -28,3 +28,20 @@ box's data, not by the length of the object graph.
 Collect with a 1,000,000-link live chain, collect a dead one, a 500,000-link
 chain through `GcCell`s, and a cycle is still freed; all on a 256 KB stack.
 Against unmodified v0.5.1 these abort with a stack overflow.
+
+## Counting what boxes own, and an alarm (`gc/src`, `gc_derive/src/lib.rs`)
+
+Upstream counted only the size of the boxes themselves. A script that kept big
+integers, strings or vectors held gigabytes while the collector saw kilobytes,
+and it hardly ever ran.
+
+- `Trace` gains `heap_size`, the bytes a value owns outside its own size. It
+  defaults to 0, is implemented for the standard containers mino keeps in boxes
+  (`String`, `Vec`, `Option`, `HashMap`, tuples, `GcCell`), and
+  `#[derive(Trace)]` adds up the fields.
+- `GcBoxHeader` gains `bytes`, what the box counts for, so the sweep subtracts
+  what was added. `Gc::grow` adds to it when a value grows inside a cell.
+- `allocated_bytes`, `set_alarm` and `alarm` let the program stop when the heap
+  passes a limit.
+- After a collection the threshold for the next one follows the live size down
+  as well as up.

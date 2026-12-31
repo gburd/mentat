@@ -31,6 +31,9 @@ pub fn eval_def(it: &mut Interp, args: &[Value], env: &Env) -> Result<Value, Thr
     };
     if let Some(value_form) = value_form {
         let value = it.eval(value_form, env)?;
+        // It outlives this eval, so it must not be the leftover of a native
+        // call that ran out.
+        it.settle()?;
         it.root.set(name.clone(), value);
     }
     Ok(Value::Var(crate::symbol::Symbol::namespaced(

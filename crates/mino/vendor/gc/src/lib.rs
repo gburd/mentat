@@ -45,7 +45,7 @@ pub use gc_derive::{Finalize, Trace};
 
 // We re-export the Trace method, as well as some useful internal methods for
 // managing collections or configuring the garbage collector.
-pub use crate::gc::{finalizer_safe, force_collect};
+pub use crate::gc::{alarm, allocated_bytes, finalizer_safe, force_collect, set_alarm};
 pub use crate::trace::{Finalize, Trace};
 
 #[cfg(feature = "unstable-config")]
@@ -136,6 +136,14 @@ impl<T: ?Sized> Gc<T> {
     pub fn as_ptr(this: &Gc<T>) -> *const T {
         let ptr = this.inner_ptr();
         GcBox::value_ptr(ptr)
+    }
+}
+
+impl<T: ?Sized> Gc<T> {
+    /// mentat: tell the collector that a buffer the value owns has grown by
+    /// `bytes` since the `Gc` was made (through a cell in it).
+    pub fn grow(this: &Gc<T>, bytes: usize) {
+        this.inner().grow(bytes);
     }
 }
 
@@ -724,6 +732,13 @@ unsafe impl<T: Trace + ?Sized> Trace for GcCell<T> {
         match self.flags.get().borrowed() {
             BorrowState::Writing => (),
             _ => unsafe { (*self.cell.get()).finalize_glue() },
+        }
+    }
+
+    fn heap_size(&self) -> usize {
+        match self.flags.get().borrowed() {
+            BorrowState::Writing => 0,
+            _ => unsafe { (*self.cell.get()).heap_size() },
         }
     }
 }

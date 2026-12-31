@@ -370,11 +370,12 @@ impl PMap {
         self.clone_shallow()
     }
 
-    /// Iterate `(key, value)` in insertion order.
+    /// Iterate `(key, value)` in insertion order. A key is missing only when
+    /// the budget for native work ran out while it was looked up.
     pub fn entries(&self) -> impl Iterator<Item = (&Value, &Value)> {
         self.key_order
             .iter()
-            .map(move |k| (k, self.get(k).unwrap()))
+            .filter_map(move |k| Some((k, self.get(k)?)))
     }
 
     /// Iterate keys in insertion order.

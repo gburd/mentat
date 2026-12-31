@@ -122,7 +122,8 @@ pub type PrimClosureFn =
     dyn Fn(&mut crate::eval::Interp, &[Value]) -> Result<Value, crate::error::Throw>;
 
 pub struct PrimClosure {
-    pub f: Box<PrimClosureFn>,
+    /// `None` once the interpreter it was registered on is gone.
+    pub(crate) f: std::cell::RefCell<Option<std::rc::Rc<PrimClosureFn>>>,
     pub name: String,
 }
 
@@ -131,28 +132,27 @@ unsafe impl Trace for PrimClosure {
     gc::unsafe_empty_trace!();
 }
 
-/// A regex value: the pattern SOURCE (verbatim, as read) plus a lazily
-/// compiled `fancy_regex::Regex` cached on first use. mino compiles the
+/// A regex value: the pattern SOURCE (verbatim, as read). mino compiles the
 /// pattern only when a match is attempted, so `re-pattern`/the reader never
-/// fail on a bad pattern; `re-find`/`re-matches` do. Holds no Gc pointers, so
-/// its trace is empty.
+/// fail on a bad pattern; `re-find`/`re-matches` do. The interpreter keeps the
+/// compiled forms (`prim::regex::Cache`). Holds no Gc pointers, so its trace is
+/// empty.
 pub struct RegexVal {
     pub source: String,
-    pub compiled: std::cell::OnceCell<Result<fancy_regex::Regex, String>>,
 }
 
 impl RegexVal {
     pub fn new(source: String) -> Self {
-        Self {
-            source,
-            compiled: std::cell::OnceCell::new(),
-        }
+        Self { source }
     }
 }
 
 impl Finalize for RegexVal {}
 unsafe impl Trace for RegexVal {
     gc::unsafe_empty_trace!();
+    fn heap_size(&self) -> usize {
+        self.source.capacity()
+    }
 }
 
 /// Arbitrary-precision integer wrapper. Holds a `num_bigint::BigInt`, no Gc
@@ -161,6 +161,9 @@ pub struct BigIntVal(pub num_bigint::BigInt);
 impl Finalize for BigIntVal {}
 unsafe impl Trace for BigIntVal {
     gc::unsafe_empty_trace!();
+    fn heap_size(&self) -> usize {
+        (self.0.bits() / 8) as usize
+    }
 }
 
 /// A UUID value: the 16 raw bytes. No Gc pointers, so its trace is empty.
@@ -178,6 +181,9 @@ pub struct RatioVal(pub num_rational::BigRational);
 impl Finalize for RatioVal {}
 unsafe impl Trace for RatioVal {
     gc::unsafe_empty_trace!();
+    fn heap_size(&self) -> usize {
+        ((self.0.numer().bits() + self.0.denom().bits()) / 8) as usize
+    }
 }
 
 impl Value {

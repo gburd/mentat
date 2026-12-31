@@ -34,6 +34,18 @@ pub struct AtomState {
     pub meta: Option<Gc<PMap>>,
 }
 
+impl AtomState {
+    /// The same state (the collections in it are shared, and immutable).
+    pub(crate) fn copy(&self) -> AtomState {
+        AtomState {
+            val: self.val.clone(),
+            validator: self.validator.clone(),
+            watches: self.watches.clone_shallow_pub(),
+            meta: self.meta.clone(),
+        }
+    }
+}
+
 fn atom_cell(v: &Value) -> Option<&Gc<GcCell<AtomState>>> {
     match v {
         Value::Atom(a) => Some(a),
@@ -61,7 +73,7 @@ pub struct DelayState {
 /// `(delay* thunk)` — build a pending delay over a no-arg fn. core.clj's
 /// `delay` macro expands to `(delay* (fn [] body...))`. Ports
 /// `prim_delay_star`.
-pub fn delay_star(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn delay_star(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let [fn_val] = args else {
         return Err(throw_classified(
             "eval/arity",
@@ -79,9 +91,11 @@ pub fn delay_star(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             "delay*: argument must be a fn of no arguments",
         ));
     }
-    Ok(Value::Delay(Gc::new(GcCell::new(DelayState {
+    let delay = Value::Delay(Gc::new(GcCell::new(DelayState {
         cell: DelayCell::Pending(fn_val.clone()),
-    }))))
+    })));
+    it.track_cell(&delay);
+    Ok(delay)
 }
 
 /// Force a delay: run its thunk at most once, caching the value; a thrown
@@ -240,12 +254,14 @@ pub fn atom(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             ));
         }
     }
-    Ok(Value::Atom(Gc::new(GcCell::new(AtomState {
+    let atom = Value::Atom(Gc::new(GcCell::new(AtomState {
         val: initial.clone(),
         validator,
         watches: PMap::empty(),
         meta,
-    }))))
+    })));
+    it.track_cell(&atom);
+    Ok(atom)
 }
 
 /// `(deref ref)` / `@ref` — the current value. Only atoms are supported now;

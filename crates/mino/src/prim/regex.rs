@@ -23,8 +23,12 @@ use crate::collections::vector::PVec;
 use crate::error::{throw_classified, Throw};
 use crate::eval::Interp;
 use crate::value::{RegexVal, Value};
+use crate::work;
 use fancy_regex::Regex;
 use gc::Gc;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
 
 /// Pull the pattern source out of a `Value::Regex` or a bare `Value::Str`
 /// (mino's `regex_source_view`: several call sites pass a string pattern).
@@ -79,34 +83,207 @@ fn uses_unsupported(src: &str) -> bool {
     false
 }
 
-/// Compile a regex `Value` for the clojure.string ops (split/replace). Public
-/// so `prim::string` can share the same mino-matching compile/reject path
-/// (lookahead etc. throw MCT001). Returns the compiled matcher or a Throw.
-pub fn compile_for(v: &Value, ctx: &str) -> Result<Regex, Throw> {
-    compile(v, ctx)
+/// How large a compiled pattern may get, tried in order: the bytes of each part
+/// that the `regex` crate runs (`part`), how many of those a backtracking
+/// pattern may have (`parts`), the bytes of each part's DFA cache, and the most
+/// time, in nanoseconds, that matching takes per byte of text.
+///
+/// The first covers ordinary patterns. A backtracking one may instead have many
+/// small parts, and a plain one a single large part. Without a bound on `parts`
+/// a pattern of a few bytes that calls its own groups expands until memory runs
+/// out.
+struct Size {
+    part: usize,
+    parts: usize,
+    cache: usize,
+    ns_per_byte: u64,
 }
 
-/// Compile a regex, caching the result on the `RegexVal`. mino compiles at
-/// match time and returns MCT001 on failure; likewise here. When the pattern
-/// arrives as a bare string (no RegexVal to cache on), compile transiently.
-fn compile(v: &Value, ctx: &str) -> Result<Regex, Throw> {
-    let src = match v {
-        Value::Regex(r) => {
-            let cached = r.compiled.get_or_init(|| compile_source(&r.source));
-            return cached.clone().map_err(|_| invalid(ctx));
-        }
-        Value::Str(s) => s.as_str(),
-        _ => return Err(bad_pattern(ctx)),
-    };
-    compile_source(src).map_err(|_| invalid(ctx))
+const SIZES: &[Size] = &[
+    Size {
+        part: 256 << 10,
+        parts: 64,
+        cache: 512 << 10,
+        ns_per_byte: 10,
+    },
+    Size {
+        part: 64 << 10,
+        parts: 1000,
+        cache: 64 << 10,
+        ns_per_byte: 100,
+    },
+    Size {
+        part: 10 << 20,
+        parts: 6,
+        cache: 2 << 20,
+        ns_per_byte: 4000,
+    },
+];
+
+/// The most times one match may backtrack, `fancy-regex`'s own default.
+const MAX_BACKTRACKS: usize = 1_000_000;
+
+/// How many patterns an interpreter keeps compiled.
+const CACHED: usize = 8;
+
+/// The patterns compiled last, the most recent at the end.
+#[derive(Default)]
+pub struct Cache(Vec<Rc<Compiled>>);
+
+/// A compiled pattern.
+pub struct Compiled {
+    source: String,
+    size: &'static Size,
+    /// The program with increasing limits on backtracking, each made when the
+    /// one before isn't enough: a match can't be interrupted, so how long a
+    /// larger limit would take has to be learned from a smaller one.
+    stages: RefCell<Vec<(usize, Regex)>>,
 }
 
-fn compile_source(src: &str) -> Result<Regex, String> {
-    if uses_unsupported(src) {
-        return Err("unsupported construct".to_string());
+impl Compiled {
+    fn build(source: &str, size: &Size, backtracks: usize) -> Result<Regex, fancy_regex::Error> {
+        fancy_regex::RegexBuilder::new(source)
+            .delegate_size_limit(size.part)
+            .max_prog_size(size.parts)
+            .delegate_dfa_size_limit(size.cache)
+            .backtrack_limit(backtracks)
+            .build()
     }
-    let clamped = clamp_repeat_counts(src);
-    Regex::new(&clamped).map_err(|e| e.to_string())
+
+    /// The program that backtracks at most `backtracks` times.
+    fn stage(&self, backtracks: usize) -> Result<Regex, fancy_regex::Error> {
+        let mut stages = self.stages.borrow_mut();
+        if let Some((_, re)) = stages.iter().find(|(limit, _)| *limit == backtracks) {
+            return Ok(re.clone());
+        }
+        let re = timed(|| Compiled::build(&self.source, self.size, backtracks))?;
+        stages.push((backtracks, re.clone()));
+        Ok(re)
+    }
+}
+
+/// Run `f` and charge the time it took. For work whose cost can't be told
+/// beforehand; the caller bounds it another way.
+fn timed<R>(f: impl FnOnce() -> R) -> R {
+    let start = Instant::now();
+    let r = f();
+    work::spend(start.elapsed().as_nanos() as u64, 0);
+    r
+}
+
+/// The compiled form of a pattern (a regex or a string). mino compiles at match
+/// time and returns MCT001 on failure (as it does for the constructs it
+/// rejects); likewise here.
+pub fn compile(it: &mut Interp, v: &Value, ctx: &str) -> Result<Rc<Compiled>, Throw> {
+    let source = pattern_source(v).ok_or_else(|| bad_pattern(ctx))?;
+    if uses_unsupported(source) {
+        return Err(invalid(ctx));
+    }
+    compile_source(it, clamp_repeat_counts(source), ctx)
+}
+
+fn compile_source(it: &mut Interp, source: String, ctx: &str) -> Result<Rc<Compiled>, Throw> {
+    let cache = &mut it.regexes.0;
+    if let Some(i) = cache.iter().position(|c| c.source == source) {
+        let hit = cache.remove(i);
+        cache.push(hit.clone());
+        return Ok(hit);
+    }
+    // Parsing takes memory in proportion to the source.
+    work::afford(1000 * source.len() as u64, 64 * source.len() as u64)?;
+    for size in SIZES {
+        if let Ok(re) = timed(|| Compiled::build(&source, size, FIRST_STAGE)) {
+            let compiled = Rc::new(Compiled {
+                source,
+                size,
+                stages: RefCell::new(vec![(FIRST_STAGE, re)]),
+            });
+            // Only one that isn't of the ordinary size at a time.
+            cache.retain(|c| std::ptr::eq(c.size, &SIZES[0]) || std::ptr::eq(size, &SIZES[0]));
+            if cache.len() == CACHED {
+                cache.remove(0);
+            }
+            cache.push(compiled.clone());
+            return Ok(compiled);
+        }
+        work::afford(0, 0)?;
+    }
+    Err(invalid(ctx))
+}
+
+/// The first limit on backtracking to try.
+const FIRST_STAGE: usize = 64;
+
+/// The first match of `re` in `text` from byte `from`, with its groups.
+pub fn captures<'t>(
+    _it: &mut Interp,
+    re: &Compiled,
+    text: &'t str,
+    from: usize,
+    ctx: &str,
+) -> Result<Option<fancy_regex::Captures<'t, str>>, Throw> {
+    run(re, text.len() - from, ctx, |re| {
+        re.captures_from_pos(text, from)
+    })
+}
+
+/// The bounds of the first match of `re` in `text` from byte `from`.
+pub fn find(
+    _it: &mut Interp,
+    re: &Compiled,
+    text: &str,
+    from: usize,
+    ctx: &str,
+) -> Result<Option<(usize, usize)>, Throw> {
+    run(re, text.len() - from, ctx, |re| {
+        Ok(re.find_from_pos(text, from)?.map(|m| (m.start(), m.end())))
+    })
+}
+
+/// Run one match over `bytes` bytes of text, with as much backtracking as it
+/// needs and the budget allows.
+fn run<R>(
+    re: &Compiled,
+    bytes: usize,
+    ctx: &str,
+    search: impl Fn(&Regex) -> Result<R, fancy_regex::Error>,
+) -> Result<R, Throw> {
+    use fancy_regex::{Error, RuntimeError};
+    // Each time it backtracks, it may run a part over all of the text again.
+    let once = 64 + re.size.ns_per_byte.saturating_mul(bytes as u64);
+    let affordable = (work::ONE_OPERATION / 8 / once).max(1);
+    let mut backtracks = FIRST_STAGE;
+    while backtracks as u64 > affordable && backtracks > 1 {
+        backtracks /= 8;
+    }
+    let mut expected = once;
+    loop {
+        // Ask for the time first, but charge what it took: a match near the
+        // start of a long text is quick.
+        if !work::left(expected) {
+            work::afford(expected, 0)?;
+        }
+        let start = Instant::now();
+        let result = re.stage(backtracks).and_then(|re| search(&re));
+        let took = start.elapsed().as_nanos() as u64;
+        work::afford(took, 0)?;
+        match result {
+            Ok(r) => return Ok(r),
+            Err(Error::RuntimeError(RuntimeError::BacktrackLimitExceeded))
+                if backtracks < MAX_BACKTRACKS =>
+            {
+                backtracks = (backtracks * 8).min(MAX_BACKTRACKS);
+                expected = took.saturating_mul(8);
+            }
+            Err(_) => {
+                return Err(throw_classified(
+                    "eval/contract",
+                    "MCT001",
+                    &format!("{ctx}: the pattern needs too much backtracking on this text"),
+                ))
+            }
+        }
+    }
 }
 
 /// Clamp `{n}` / `{n,}` / `{n,m}` repeat counts to 255, matching mino's engine
@@ -237,7 +414,7 @@ pub fn re_pattern(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 
 /// `(re-find pattern text)` -- first match. Returns the matched string (no
 /// groups), `[whole g1 g2 ...]` (groups), or nil. `(re-find re nil)` is nil.
-pub fn re_find(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn re_find(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let (pat, text) = two_args(args, "re-find")?;
     if pattern_source(pat).is_none() {
         return Err(bad_pattern("re-find"));
@@ -247,8 +424,8 @@ pub fn re_find(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         Value::Str(s) => s.as_str(),
         _ => return Err(second_arg_string("re-find")),
     };
-    let re = compile(pat, "re-find")?;
-    match re.captures(text).map_err(|_| invalid("re-find"))? {
+    let re = compile(it, pat, "re-find")?;
+    match captures(it, &re, text, 0, "re-find")? {
         Some(caps) => Ok(match_result(&caps)),
         None => Ok(Value::Nil),
     }
@@ -257,7 +434,7 @@ pub fn re_find(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// `(re-matches pattern text)` -- like re-find but the WHOLE string must
 /// match. Returns the whole-match string (no groups), `[whole g1 ...]`
 /// (groups), or nil.
-pub fn re_matches(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn re_matches(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let (pat, text) = two_args(args, "re-matches")?;
     let src = match pattern_source(pat) {
         Some(s) => s,
@@ -276,8 +453,8 @@ pub fn re_matches(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         return Err(invalid("re-matches"));
     }
     let anchored = format!(r"\A(?:{})\z", clamp_repeat_counts(src));
-    let re = Regex::new(&anchored).map_err(|_| invalid("re-matches"))?;
-    match re.captures(text).map_err(|_| invalid("re-matches"))? {
+    let re = compile_source(it, anchored, "re-matches")?;
+    match captures(it, &re, text, 0, "re-matches")? {
         Some(caps) => Ok(match_result(&caps)),
         None => Ok(Value::Nil),
     }
@@ -288,7 +465,7 @@ pub fn re_matches(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// offsets into the full text) or nil. Backs `re-seq` and `re-matcher` in
 /// core.clj so they advance by real match position (and can represent a
 /// zero-width match). Ports `prim_re_find_from`.
-pub fn re_find_from(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn re_find_from(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if args.len() != 3 {
         return Err(throw_classified(
             "eval/arity",
@@ -318,13 +495,10 @@ pub fn re_find_from(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if byte_start < 0 || byte_start as usize > text.len() {
         return Ok(Value::Nil);
     }
-    let re = compile(pat, "re-find-from")?;
+    let re = compile(it, pat, "re-find-from")?;
     // fancy-regex `captures_from_pos` scans forward from a byte position but
     // still reports absolute offsets into the full text.
-    match re
-        .captures_from_pos(text, byte_start as usize)
-        .map_err(|_| invalid("re-find-from"))?
-    {
+    match captures(it, &re, text, byte_start as usize, "re-find-from")? {
         None => Ok(Value::Nil),
         Some(caps) => {
             let whole = caps.get(0).unwrap();

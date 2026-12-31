@@ -11,11 +11,13 @@
 //! non-tail eval site is rejected by `Interp::eval_value` as
 //! "recur must be in tail position".
 
+use crate::collections::vector::PVec;
 use crate::env::Env;
 use crate::error::{throw_str, Throw};
 use crate::eval::Interp;
 use crate::symbol::Symbol;
 use crate::value::Value;
+use crate::work;
 use gc::Gc;
 
 /// Binding context, mirroring the C `ctx` string. Controls strict-arity:
@@ -73,30 +75,19 @@ pub fn bind_form(
             bind_sym(env, s, val);
             Ok(())
         }
-        Value::Vector(_) => bind_vec_destructure(it, env, pattern, val, ctx.nested()),
-        Value::Map(_) => bind_map_destructure(it, env, pattern, val, ctx.nested()),
+        // One frame per level: `eval` takes a pattern of any depth.
+        Value::Vector(_) | Value::Map(_) => {
+            it.enter_frame()?;
+            let bound = match pattern {
+                Value::Vector(_) => bind_vec_destructure(it, env, pattern, val, ctx.nested()),
+                _ => bind_map_destructure(it, env, pattern, val, ctx.nested()),
+            };
+            it.depth -= 1;
+            bound
+        }
         _ => Err(throw_str(
             "unsupported binding form (expected symbol, vector, or map)",
         )),
-    }
-}
-
-/// Reify a sequential value into a `Vec<Value>` for positional walking:
-/// vector -> its elements, list -> its elements, nil/empty -> empty. Anything
-/// else (a scalar) yields an empty list so slots nil-fill.
-fn seq_elems(val: &Value) -> Vec<Value> {
-    match val {
-        Value::Vector(v) => v.iter().cloned().collect(),
-        Value::Cons(_) => {
-            let mut out = Vec::new();
-            let mut cur = val;
-            while let Value::Cons(cell) = cur {
-                out.push(cell.0.clone());
-                cur = &cell.1;
-            }
-            out
-        }
-        _ => Vec::new(),
     }
 }
 
@@ -114,6 +105,64 @@ fn tail_list(items: &[Value]) -> Value {
     acc
 }
 
+/// What is left to bind of the value a vector pattern takes apart: a list's
+/// remaining cells, or a vector's elements from an index. Anything else has no
+/// elements, so its slots nil-fill.
+enum Rest<'a> {
+    List(Value),
+    Vector(&'a PVec, usize),
+}
+
+impl<'a> Rest<'a> {
+    fn of(v: &'a Value) -> Self {
+        match v {
+            Value::Vector(items) => Rest::Vector(items, 0),
+            _ => Rest::List(v.clone()),
+        }
+    }
+
+    fn next(&mut self) -> Option<Value> {
+        match self {
+            Rest::List(list) => {
+                let Value::Cons(cell) = &*list else {
+                    return None;
+                };
+                let (head, tail) = (cell.0.clone(), cell.1.clone());
+                *list = tail;
+                Some(head)
+            }
+            Rest::Vector(items, i) => {
+                let item = items.nth(*i)?.clone();
+                *i += 1;
+                Some(item)
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Rest::List(list) => !matches!(list, Value::Cons(_)),
+            Rest::Vector(items, i) => *i >= items.len(),
+        }
+    }
+
+    /// The remaining elements as a list, or nil if there are none. A list
+    /// shares its cells.
+    fn list(self) -> Result<Value, Throw> {
+        match self {
+            Rest::List(list @ Value::Cons(_)) => Ok(list),
+            Rest::List(_) => Ok(Value::Nil),
+            Rest::Vector(items, i) => {
+                work::afford(100 * (items.len() - i.min(items.len())) as u64, 0)?;
+                let items: Vec<Value> = (i..items.len())
+                    .filter_map(|i| items.nth(i).cloned())
+                    .collect();
+                Ok(tail_list(&items))
+            }
+        }
+    }
+}
+
 /// Positional (vector) destructuring: `[a b]`, `[a b & rest]`, `[a [b c]]`,
 /// `[a b :as all]`, `[_ b]`. `val` may be any seqable (list/vector/nil).
 fn bind_vec_destructure(
@@ -123,74 +172,53 @@ fn bind_vec_destructure(
     val: Value,
     ctx: Ctx,
 ) -> Result<(), Throw> {
-    let pats: Vec<Value> = match pattern {
-        Value::Vector(v) => v.iter().cloned().collect(),
-        _ => return Err(throw_str("vector destructure requires a vector pattern")),
+    let Value::Vector(pats) = pattern else {
+        return Err(throw_str("vector destructure requires a vector pattern"));
     };
-    let args = seq_elems(&val);
+    let mut args = Rest::of(&val);
     let plen = pats.len();
-    let mut ai = 0usize; // cursor into args
+    let bind_all = |i: usize| match pats.nth(i) {
+        Some(Value::Sym(s)) => {
+            bind_sym(env, s, val.clone());
+            Ok(())
+        }
+        _ => Err(throw_str(":as must be followed by a symbol")),
+    };
     let mut i = 0usize; // cursor into pats
-    while i < plen {
-        let p = &pats[i];
+    while let Some(p) = pats.nth(i) {
         if sym_is(p, "&") {
-            if i + 1 >= plen {
+            let Some(rest_pat) = pats.nth(i + 1) else {
                 return Err(throw_str("& must be followed by a binding form"));
-            }
-            i += 1;
-            let rest_pat = pats[i].clone();
-            bind_form(
-                it,
-                env,
-                &rest_pat,
-                tail_list(&args[ai.min(args.len())..]),
-                ctx,
-            )?;
+            };
+            bind_form(it, env, rest_pat, args.list()?, ctx)?;
+            i += 2;
             // Optional `:as sym` after the rest binding.
-            if i + 1 < plen && kw_is(&pats[i + 1], "as") {
-                if i + 2 >= plen {
-                    return Err(throw_str(":as must be followed by a symbol"));
-                }
+            if pats.nth(i).is_some_and(|p| kw_is(p, "as")) {
+                bind_all(i + 1)?;
                 i += 2;
-                match &pats[i] {
-                    Value::Sym(s) => bind_sym(env, s, val.clone()),
-                    _ => return Err(throw_str(":as must be followed by a symbol")),
-                }
             }
-            if i + 1 < plen {
+            if i < plen {
                 return Err(throw_str("unexpected forms after & binding"));
             }
             return Ok(());
         }
         if kw_is(p, "as") {
-            if i + 1 >= plen {
-                return Err(throw_str(":as must be followed by a symbol"));
-            }
-            i += 1;
-            match &pats[i] {
-                Value::Sym(s) => bind_sym(env, s, val.clone()),
-                _ => return Err(throw_str(":as must be followed by a symbol")),
-            }
-            i += 1;
+            bind_all(i + 1)?;
+            i += 2;
             continue;
         }
         // Normal positional slot.
-        if ai >= args.len() {
-            if ctx == Ctx::Recur {
+        match args.next() {
+            Some(a) => bind_form(it, env, p, a, ctx)?,
+            None if ctx == Ctx::Recur => {
                 return Err(throw_str(&format!("recur expects {plen} args, got {i}")));
             }
-            let pat = p.clone();
-            bind_form(it, env, &pat, Value::Nil, ctx)?;
-        } else {
-            let pat = p.clone();
-            let a = args[ai].clone();
-            bind_form(it, env, &pat, a, ctx)?;
-            ai += 1;
+            None => bind_form(it, env, p, Value::Nil, ctx)?,
         }
         i += 1;
     }
     // Strict-arity contexts reject surplus args; let/loop ignore the tail.
-    if ai < args.len() && ctx.is_strict() {
+    if !args.is_empty() && ctx.is_strict() {
         return Err(throw_str(&format!(
             "wrong number of args (more than {plen}) passed"
         )));

@@ -206,3 +206,200 @@ fn new_has_no_limits_by_default() {
         "5000000"
     );
 }
+
+/// The defaults of `edn_eval`, with a hook that records the most the
+/// garbage-collected heap ever held.
+fn limited() -> (Interpreter, std::rc::Rc<std::cell::Cell<usize>>) {
+    let mut it = Interpreter::sandboxed();
+    it.set_limits(Limits {
+        steps: Some(10_000_000),
+        heap_bytes: Some(64 * MB),
+        depth: Some(500),
+    });
+    let peak = std::rc::Rc::new(std::cell::Cell::new(0));
+    let p = peak.clone();
+    it.set_check_hook(Box::new(move || {
+        p.set(p.get().max(gc::allocated_bytes()));
+        Ok(())
+    }));
+    (it, peak)
+}
+
+/// Work done inside one native call, or kept a little at a time, counts
+/// against the limits. Each of these ran for more than 20 seconds, or used
+/// gigabytes, when only eval steps and bulk allocations did.
+#[test]
+fn native_work_is_limited() {
+    // 3^(2^n), n up to 26: 5 MB of digits.
+    let big = |n: u32| format!("(reduce (fn [a _] (*' a a)) 3N (range {n}))");
+    // 2^64 leaves, in 64 cells.
+    let shared = "(reduce (fn [a _] [a a]) [] (range 64))";
+    for src in [
+        format!("(count (str {}))", big(26)),
+        format!("(read-string (str {}))", big(22)),
+        format!("(/ {} (inc' {}))", big(19), big(18)),
+        format!("(= {shared} {shared})"),
+        format!("(compare {shared} {shared})"),
+        format!("(hash {shared})"),
+        format!("(contains? #{{{shared}}} {shared})"),
+        format!("(count (pr-str {shared}))"),
+        format!("(+ 1 {shared})"),
+        shared.to_string(),
+        "(let [v (vec (range 30))] (loop [a nil i 0] \
+           (recur (cons (conj v i) a) (inc i))))"
+            .to_string(),
+        "(loop [i 0] (def kept (cons (str \"some text \" i) (if (= i 0) nil kept))) \
+           (recur (inc i)))"
+            .to_string(),
+        "(let [s (loop [i 0 s \"a\"] (if (< i 20) (recur (inc i) (str s s)) s))] \
+           (re-find #\"(?:(?=a*b)a|a)*c\" s))"
+            .to_string(),
+    ] {
+        let (mut it, peak) = limited();
+        let start = Instant::now();
+        let e = err_of(&mut it, &src);
+        assert!(e.contains(":eval/limit"), "{src}: {e}");
+        // A debug build of this crate is several times slower than the
+        // estimates; what matters is that it isn't minutes.
+        assert!(start.elapsed() < Duration::from_secs(60), "{src}");
+        assert!(peak.get() < 300 * MB as usize, "{src}: {}", peak.get());
+    }
+    let (mut it, _) = limited();
+    let e = err_of(&mut it, &format!("(throw {{:data {shared}}})"));
+    assert!(e.contains("too large to print"), "{e}");
+}
+
+/// Garbage from big-number arithmetic is collected as the script runs.
+#[test]
+fn big_number_garbage_is_collected() {
+    let (mut it, peak) = limited();
+    // 2,000 sums of 200 KB each.
+    let sums = "(let [x (reduce (fn [a _] (*' a a)) 3N (range 20))] \
+                  (reduce (fn [a _] (+' a x)) 0N (range 2000)) 1)";
+    assert_eq!(it.eval_to_string(sums).unwrap(), "1");
+    assert!(peak.get() < 100 * MB as usize, "{}", peak.get());
+}
+
+/// Inputs that overflowed the Rust stack or panicked, and so took the host
+/// down with them.
+#[test]
+fn hostile_input_is_an_error_not_a_crash() {
+    let deep = |f: &str| format!("(reduce (fn [a _] {f}) 'x (range 100000))");
+    let convergents = "(loop [a 1N b 1N i 0] \
+                         (if (< i 60000) (recur b (+' a b) (inc i)) [(/ a b) (/ b (+' a b))]))";
+    for src in [
+        format!("(= {} {})", deep("#{a}"), deep("#{a}")),
+        format!("(eval (list 'let [{} 1] 1))", deep("[a]")),
+        format!("(eval (list 'quasiquote {}))", deep("[a]")),
+        format!("(let [[p q] {convergents}] (< p q))"),
+        "(read-string (apply str (repeat 100000 \"'\")))".into(),
+        "(read-string (str \"#(f \" (apply str (repeat 100000 \"% \")) \")\"))".into(),
+        "(keyword \"\" \"a\")".into(),
+        "(symbol \"\" \"a\")".into(),
+        "(range -9223372036854775808 9223372036854775807 9223372036854775807)".into(),
+        "(clojure.string/replace \"a\" #\"a\" \"\\\\é\")".into(),
+        "(first)".into(),
+        "(count)".into(),
+        "(keys)".into(),
+    ] {
+        let (mut it, _) = limited();
+        // Which of the two it is doesn't matter here.
+        let _ = it.eval_to_string(&src);
+        assert_eq!(it.eval_to_string("(+ 1 2)").unwrap(), "3", "{src}");
+    }
+}
+
+/// A sandboxed interpreter is reused after it is dropped. Nothing one script
+/// does may be visible to the next, which can belong to another role.
+#[test]
+fn a_reused_interpreter_is_like_new() {
+    let mut fresh = Interpreter::sandboxed();
+    let names = "[@tap-fns @listener-registry (str/upper-case \"x\") (map inc [1])]";
+    let before = fresh.eval_to_string(names).unwrap();
+    drop(fresh);
+
+    let mut it = Interpreter::sandboxed();
+    it.register_prim_fn("host/secret", |_, _| Ok(mino_rs::Value::Int(42)));
+    it.def_global("injected", mino_rs::Value::Int(1));
+    it.set_limits(Limits {
+        steps: Some(1_000_000),
+        ..Default::default()
+    });
+    it.set_check_hook(Box::new(|| panic!("the last script's hook")));
+    it.eval(
+        "(def leaked 1) (def map (fn [& _] :hijacked)) (def upper-case nil) \
+         (defmacro when [& _] :hijacked) (swap! tap-fns conj 1) (reset! listener-registry 1) \
+         (require '[clojure.set :as str]) (print \"output\")",
+    )
+    .unwrap_or_else(|e| panic!("every form must run: {e}"));
+    drop(it);
+
+    let mut it = Interpreter::sandboxed();
+    for gone in ["leaked", "injected", "(host/secret)"] {
+        let e = err_of(&mut it, gone);
+        assert!(e.contains("unbound symbol"), "{gone}: {e}");
+    }
+    assert_eq!(it.eval_to_string(names).unwrap(), before);
+    assert_eq!(it.eval_to_string("(when true 1)").unwrap(), "1");
+    assert_eq!(it.take_output(), "");
+    // Neither the limits nor the hook are left.
+    it.eval("(loop [i 0] (if (< i 300000) (recur (inc i)) i))")
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// The host's closures are dropped with the interpreter: one can hold a
+/// database connection.
+#[test]
+fn dropping_an_interpreter_drops_host_closures() {
+    let held = std::rc::Rc::new(());
+    let mut it = Interpreter::sandboxed();
+    let h = held.clone();
+    it.register_prim_fn("host/held", move |_, _| {
+        let _ = &h;
+        Ok(mino_rs::Value::Nil)
+    });
+    it.eval("(def f host/held) (f)")
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(it);
+    assert_eq!(std::rc::Rc::strong_count(&held), 1);
+}
+
+/// A thread that kept interpreters, in the pool or in a thread-local of its
+/// own, exits cleanly.
+#[test]
+fn threads_with_interpreters_exit_cleanly() {
+    thread_local! {
+        static MINE: std::cell::RefCell<Option<Interpreter>> = const { std::cell::RefCell::new(None) };
+    }
+    for keep_own in [false, true] {
+        std::thread::spawn(move || {
+            if keep_own {
+                MINE.with(|m| *m.borrow_mut() = Some(Interpreter::sandboxed()));
+            }
+            for _ in 0..3 {
+                let mut it = Interpreter::sandboxed();
+                assert_eq!(it.eval_to_string("(reduce + (range 10))").unwrap(), "45");
+            }
+        })
+        .join()
+        .expect("the thread panicked");
+    }
+}
+
+/// A panic in a host primitive leaves the next interpreter whole.
+#[test]
+fn a_panicking_primitive_does_not_spoil_the_pool() {
+    let caught = std::panic::catch_unwind(|| {
+        let mut it = Interpreter::sandboxed();
+        it.register_prim_fn("host/boom", |_, _| panic!("boom"));
+        it.eval("(def map nil) (host/boom)").err()
+    });
+    assert!(caught.is_err());
+    let mut it = Interpreter::sandboxed();
+    it.set_limits(Limits {
+        steps: Some(100_000),
+        ..Default::default()
+    });
+    assert_eq!(it.eval_to_string("(map inc [1])").unwrap(), "(2)");
+    assert_limit(&err_of(&mut it, "(loop [] (recur))"), ":steps");
+}

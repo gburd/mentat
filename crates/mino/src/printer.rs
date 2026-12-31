@@ -4,7 +4,9 @@
 //! Task 0.3 are handled; later phases extend the match as the enum grows.
 
 use crate::depth::MAX_DATA_DEPTH;
+use crate::prim::big::spend_text;
 use crate::value::Value;
+use crate::work;
 use std::fmt::Write;
 
 /// Readable form of a value, matching mino `pr-str`. Infallible: past
@@ -27,7 +29,8 @@ pub fn print_str(v: &Value) -> String {
 /// `prn`, `println`, `print`). Returns a `:eval/limit` throw with data
 /// `{:limit :nesting}` if any subtree nests deeper than `MAX_DATA_DEPTH`,
 /// so a script gets an error rather than a silently-truncated string. Cycles
-/// still print `#<cycle>` and are not an error.
+/// still print `#<cycle>` and are not an error. The text's bytes are charged to
+/// the heap budget.
 pub fn print_str_checked(v: &Value) -> Result<String, crate::error::Throw> {
     let mut s = String::new();
     let mut pr = Printer {
@@ -38,6 +41,7 @@ pub fn print_str_checked(v: &Value) -> Result<String, crate::error::Throw> {
     if pr.overflow {
         return Err(crate::error::throw_nesting_limit());
     }
+    work::afford(0, 0)?;
     Ok(s)
 }
 
@@ -56,6 +60,34 @@ impl Printer {
             s.push_str("#<nesting too deep>");
             return;
         }
+        // Shared structure prints once per path to it, so a small value can be
+        // exponentially long. Stop when the budget is gone.
+        let text_cost = match v {
+            Value::Str(text) => 4 * text.len() as u64,
+            Value::BigInt(n) if !spend_text(&n.0) => return,
+            Value::Ratio(r) if !(spend_text(r.0.numer()) && spend_text(r.0.denom())) => return,
+            _ => 0,
+        };
+        if !work::spend(20 + text_cost, 2) {
+            return;
+        }
+        let start = s.len();
+        self.print_node(s, v, depth);
+        let is_scalar = !matches!(
+            v,
+            Value::Cons(_)
+                | Value::Vector(_)
+                | Value::Map(_)
+                | Value::Set(_)
+                | Value::Atom(_)
+                | Value::Store(_)
+        );
+        if is_scalar {
+            work::spend(0, (s.len() - start) as u64);
+        }
+    }
+
+    fn print_node(&mut self, s: &mut String, v: &Value, depth: usize) {
         match v {
             Value::Nil => s.push_str("nil"),
             Value::Bool(true) => s.push_str("true"),

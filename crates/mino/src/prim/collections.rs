@@ -22,6 +22,7 @@ use crate::error::{throw_str, Throw};
 use crate::eval::func::apply;
 use crate::eval::Interp;
 use crate::value::Value;
+use crate::work;
 use gc::Gc;
 
 // ---- shared helpers ----------------------------------------------------
@@ -67,7 +68,7 @@ fn to_vec(v: &Value) -> Result<Vec<Value>, Throw> {
 
 /// Element count of a seqable without realizing it (a cons list is a pointer
 /// walk; a string counts bytes, an upper bound on chars).
-fn seq_count(v: &Value) -> usize {
+pub(crate) fn seq_count(v: &Value) -> usize {
     match v {
         Value::Cons(_) => {
             let (mut n, mut cur) = (0, v);
@@ -75,6 +76,7 @@ fn seq_count(v: &Value) -> usize {
                 n += 1;
                 cur = &c.1;
             }
+            work::spend(2 * n as u64, 0);
             n
         }
         Value::Vector(x) => x.len(),
@@ -90,6 +92,54 @@ fn seq_count(v: &Value) -> usize {
 fn to_vec_charged(it: &mut Interp, v: &Value) -> Result<Vec<Value>, Throw> {
     it.charge_values(seq_count(v))?;
     to_vec(v)
+}
+
+/// The elements of a seqable one at a time, without copying a list or a vector
+/// first. Each counts as a step.
+enum SeqIter {
+    List(Value),
+    Vector(Gc<PVec>, usize),
+    Items(std::vec::IntoIter<Value>),
+}
+
+impl SeqIter {
+    fn new(it: &mut Interp, v: &Value) -> Result<SeqIter, Throw> {
+        Ok(match v {
+            Value::Nil | Value::EmptyList | Value::Cons(_) => SeqIter::List(v.clone()),
+            Value::Vector(items) => SeqIter::Vector(items.clone(), 0),
+            _ => SeqIter::Items(to_vec_charged(it, v)?.into_iter()),
+        })
+    }
+
+    fn next(&mut self, it: &mut Interp) -> Option<Value> {
+        it.steps += 1;
+        match self {
+            SeqIter::List(list) => {
+                let Value::Cons(cell) = &*list else {
+                    return None;
+                };
+                let (head, tail) = (cell.0.clone(), cell.1.clone());
+                *list = tail;
+                Some(head)
+            }
+            SeqIter::Vector(items, i) => {
+                let item = items.nth(*i)?.clone();
+                *i += 1;
+                Some(item)
+            }
+            SeqIter::Items(items) => items.next(),
+        }
+    }
+}
+
+/// Charge for building a map or set out of `n` entries that already exist.
+fn afford_rebuild(n: usize) -> Result<(), Throw> {
+    work::afford(600 * n as u64, 0)
+}
+
+fn first_arg<'a>(args: &'a [Value], name: &str) -> Result<&'a Value, Throw> {
+    args.first()
+        .ok_or_else(|| throw_str(&format!("{name} requires an argument")))
 }
 
 fn as_int(v: &Value, ctx: &str) -> Result<i64, Throw> {
@@ -112,46 +162,71 @@ pub fn list(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     Ok(list_of(args))
 }
 
-/// `(cons x seq)`: prepend x. seq is realized then re-linked as a list.
-pub fn cons(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    if args.len() != 2 {
-        return Err(throw_str("cons requires exactly 2 arguments"));
+/// `v` as a list. One that is a list already is shared, not copied.
+fn as_list(v: &Value) -> Result<Value, Throw> {
+    match v {
+        Value::Nil => Ok(Value::EmptyList),
+        Value::EmptyList | Value::Cons(_) => Ok(v.clone()),
+        _ => {
+            work::afford(100 * seq_count(v) as u64, 0)?;
+            Ok(list_of(&to_vec(v)?))
+        }
     }
-    let tail = to_vec(&args[1])?;
-    let mut acc = list_of(&tail);
-    acc = Value::Cons(Gc::new((args[0].clone(), acc)));
-    Ok(acc)
+}
+
+/// `(cons x seq)`: prepend x to seq as a list.
+pub fn cons(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+    let [x, tail] = args else {
+        return Err(throw_str("cons requires exactly 2 arguments"));
+    };
+    Ok(Value::Cons(Gc::new((x.clone(), as_list(tail)?))))
 }
 
 pub fn first(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    let items = to_vec(&args[0])?;
-    Ok(items.first().cloned().unwrap_or(Value::Nil))
+    let coll = first_arg(args, "first")?;
+    let head = match coll {
+        Value::Cons(cell) => Some(cell.0.clone()),
+        Value::Vector(items) => items.nth(0).cloned(),
+        Value::Str(s) => s.chars().next().map(Value::Char),
+        Value::Set(items) => items.iter().next().cloned(),
+        Value::Map(m) => m
+            .entries()
+            .next()
+            .map(|(k, v)| Value::Vector(Gc::new(PVec::from_vec(vec![k.clone(), v.clone()])))),
+        // Empty, or the error for what isn't a collection.
+        _ => to_vec(coll)?.into_iter().next(),
+    };
+    Ok(head.unwrap_or(Value::Nil))
 }
 
 /// `(rest coll)`: everything after the first, as a list. Empty/nil -> `()`.
 pub fn rest(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    let items = to_vec(&args[0])?;
-    Ok(list_of(items.get(1..).unwrap_or(&[])))
+    match as_list(first_arg(args, "rest")?)? {
+        Value::Cons(ref cell) => as_list(&cell.1),
+        empty => Ok(empty),
+    }
 }
 
 /// `(next coll)`: like rest but nil when the tail is empty.
-pub fn next_(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    let items = to_vec(&args[0])?;
-    match items.get(1..) {
-        Some(tail) if !tail.is_empty() => Ok(list_of(tail)),
-        _ => Ok(Value::Nil),
+pub fn next_(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+    match rest(it, args)? {
+        Value::EmptyList => Ok(Value::Nil),
+        tail => Ok(tail),
     }
 }
 
 /// `(count coll)`: elements in a coll, chars in a string, 0 for nil.
 pub fn count(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    let n = match &args[0] {
+    let n = match first_arg(args, "count")? {
         Value::Nil | Value::EmptyList => 0,
         Value::Vector(v) => v.len(),
         Value::Map(m) => m.count(),
         Value::Set(s) => s.count(),
-        Value::Str(s) => s.chars().count(),
-        Value::Cons(_) => to_vec(&args[0])?.len(),
+        Value::Str(s) => {
+            work::afford(s.len() as u64 / 8, 0)?;
+            s.chars().count()
+        }
+        list @ Value::Cons(_) => seq_count(list),
         other => {
             return Err(throw_str(&format!(
                 "count not supported on: {}",
@@ -170,24 +245,29 @@ pub fn nth(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     }
     let i = as_int(&args[1], "nth")?;
     let not_found = args.get(2);
-    // Fast path for vectors/strings; else realize.
-    let get_idx = |items: &[Value]| -> Option<Value> {
-        if i < 0 {
-            None
-        } else {
-            items.get(i as usize).cloned()
+    let found = match (usize::try_from(i), &args[0]) {
+        (Err(_), _) => None,
+        (Ok(i), Value::Vector(items)) => items.nth(i).cloned(),
+        (Ok(i), Value::Str(s)) => {
+            work::afford(s.len().min(i) as u64, 0)?;
+            s.chars().nth(i).map(Value::Char)
         }
-    };
-    let found = match &args[0] {
-        Value::Str(s) => {
-            let chars: Vec<char> = s.chars().collect();
-            if i >= 0 {
-                chars.get(i as usize).map(|c| Value::Char(*c))
-            } else {
-                None
+        (Ok(i), list @ Value::Cons(_)) => {
+            let (mut skipped, mut cur) = (0, list);
+            while let (true, Value::Cons(cell)) = (skipped < i, cur) {
+                skipped += 1;
+                cur = &cell.1;
+            }
+            work::spend(2 * skipped as u64, 0);
+            match cur {
+                Value::Cons(cell) => Some(cell.0.clone()),
+                _ => None,
             }
         }
-        other => get_idx(&to_vec(other)?),
+        (Ok(i), other) => {
+            work::afford(100 * seq_count(other) as u64, 0)?;
+            to_vec(other)?.get(i).cloned()
+        }
     };
     match found {
         Some(v) => Ok(v),
@@ -224,6 +304,7 @@ fn conj1(coll: &Value, x: &Value) -> Result<Value, Throw> {
             match x {
                 Value::Nil => Ok(Value::Map(m.clone())),
                 Value::Map(other) => {
+                    afford_rebuild(m.count() + other.count())?;
                     let mut out = crate::collections::map::PMap::empty();
                     for (k, v) in m.entries() {
                         out = out.assoc(k.clone(), v.clone());
@@ -234,7 +315,10 @@ fn conj1(coll: &Value, x: &Value) -> Result<Value, Throw> {
                     Ok(Value::Map(Gc::new(out)))
                 }
                 _ => {
-                    let pair = to_vec(x)?;
+                    let pair = match seq_count(x) {
+                        0..=2 => to_vec(x)?,
+                        _ => Vec::new(),
+                    };
                     if pair.len() != 2 {
                         return Err(throw_str("conj on a map requires a [k v] pair"));
                     }
@@ -273,7 +357,10 @@ pub fn get(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             _ => None,
         },
         Value::Str(s) => match &args[1] {
-            Value::Int(i) if *i >= 0 => s.chars().nth(*i as usize).map(Value::Char),
+            Value::Int(i) if *i >= 0 => {
+                work::afford(s.len() as u64, 0)?;
+                s.chars().nth(*i as usize).map(Value::Char)
+            }
             _ => None,
         },
         // get on any other type returns not-found (nil), like Clojure.
@@ -293,6 +380,7 @@ pub fn contains(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         Value::Set(s) => s.contains(&args[1]),
         Value::Vector(v) => matches!(&args[1], Value::Int(i) if *i >= 0 && (*i as usize) < v.len()),
         Value::Str(s) => {
+            work::afford(s.len() as u64 / 8, 0)?;
             matches!(&args[1], Value::Int(i) if *i >= 0 && (*i as usize) < s.chars().count())
         }
         _ => false,
@@ -302,7 +390,7 @@ pub fn contains(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 
 /// `(empty? coll)`: true for nil and zero-length colls/strings.
 pub fn empty_p(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    let empty = match &args[0] {
+    let empty = match first_arg(args, "empty?")? {
         // Clojure/mino: (empty? nil) and (empty? ()) are both true.
         Value::Nil | Value::EmptyList => true,
         Value::Vector(v) => v.is_empty(),
@@ -322,16 +410,14 @@ pub fn empty_p(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 
 /// `(seq coll)`: a seq of the coll, or nil when empty (Clojure/mino contract).
 pub fn seq(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    let items = to_vec(&args[0])?;
-    if items.is_empty() {
-        Ok(Value::Nil)
-    } else {
-        Ok(list_of(&items))
+    match as_list(first_arg(args, "seq")?)? {
+        Value::EmptyList => Ok(Value::Nil),
+        list => Ok(list),
     }
 }
 
 pub fn reverse(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    let mut items = to_vec_charged(it, &args[0])?;
+    let mut items = to_vec_charged(it, first_arg(args, "reverse")?)?;
     items.reverse();
     Ok(list_of(&items))
 }
@@ -345,15 +431,28 @@ pub fn map(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         return Err(throw_str("map requires a function and at least one coll"));
     }
     let f = args[0].clone();
-    let colls: Vec<Vec<Value>> = args[1..].iter().map(to_vec).collect::<Result<_, _>>()?;
-    let n = colls.iter().map(|c| c.len()).min().unwrap_or(0);
+    let n = args[1..].iter().map(seq_count).min().unwrap_or(0);
     it.charge_values(n)?;
+    let mut colls = args[1..]
+        .iter()
+        .map(|c| SeqIter::new(it, c))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let call: Vec<Value> = colls.iter().map(|c| c[i].clone()).collect();
+    while let Some(call) = colls
+        .iter_mut()
+        .map(|c| c.next(it))
+        .collect::<Option<Vec<_>>>()
+    {
         out.push(apply(it, &f, &call)?);
     }
     Ok(list_of(&out))
+}
+
+/// Charge for one more element of a result whose length isn't known up front.
+fn push(it: &mut Interp, out: &mut Vec<Value>, v: Value) -> Result<(), Throw> {
+    it.charge(0, std::mem::size_of::<Value>() as u64)?;
+    out.push(v);
+    Ok(())
 }
 
 /// `(filter pred coll)`: EAGER list of items where `(pred x)` is truthy.
@@ -363,9 +462,10 @@ pub fn filter(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     }
     let f = args[0].clone();
     let mut out = Vec::new();
-    for x in to_vec(&args[1])? {
+    let mut items = SeqIter::new(it, &args[1])?;
+    while let Some(x) = items.next(it) {
         if apply(it, &f, std::slice::from_ref(&x))?.is_truthy() {
-            out.push(x);
+            push(it, &mut out, x)?;
         }
     }
     Ok(list_of(&out))
@@ -380,10 +480,11 @@ pub fn lazy_keep(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     };
     let f = f.clone();
     let mut out = Vec::new();
-    for x in to_vec(coll)? {
+    let mut items = SeqIter::new(it, coll)?;
+    while let Some(x) = items.next(it) {
         let v = apply(it, &f, std::slice::from_ref(&x))?;
         if !matches!(v, Value::Nil) {
-            out.push(v);
+            push(it, &mut out, v)?;
         }
     }
     Ok(list_of(&out))
@@ -397,9 +498,10 @@ pub fn lazy_remove(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     };
     let pred = pred.clone();
     let mut out = Vec::new();
-    for x in to_vec(coll)? {
+    let mut items = SeqIter::new(it, coll)?;
+    while let Some(x) = items.next(it) {
         if !apply(it, &pred, std::slice::from_ref(&x))?.is_truthy() {
-            out.push(x);
+            push(it, &mut out, x)?;
         }
     }
     Ok(list_of(&out))
@@ -412,11 +514,13 @@ pub fn lazy_map_indexed(it: &mut Interp, args: &[Value]) -> Result<Value, Throw>
         return Err(throw_str("lazy-map-indexed requires a function and a coll"));
     };
     let f = f.clone();
-    let items = to_vec(coll)?;
-    it.charge_values(items.len())?;
-    let mut out = Vec::with_capacity(items.len());
-    for (i, x) in items.into_iter().enumerate() {
-        out.push(apply(it, &f, &[Value::Int(i as i64), x])?);
+    let n = seq_count(coll);
+    it.charge_values(n)?;
+    let mut out = Vec::with_capacity(n);
+    let mut items = SeqIter::new(it, coll)?;
+    while let Some(x) = items.next(it) {
+        let i = Value::Int(out.len() as i64);
+        out.push(apply(it, &f, &[i, x])?);
     }
     Ok(list_of(&out))
 }
@@ -447,29 +551,20 @@ pub fn transduce_fuse(_it: &mut Interp, _args: &[Value]) -> Result<Value, Throw>
 /// `(reduce f coll)` / `(reduce f init coll)`. No-init on empty calls `(f)`;
 /// no-init on non-empty seeds with the first element.
 pub fn reduce(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    match args.len() {
-        2 => {
-            let f = args[0].clone();
-            let items = to_vec(&args[1])?;
-            if items.is_empty() {
-                return apply(it, &f, &[]);
-            }
-            let mut acc = items[0].clone();
-            for x in &items[1..] {
-                acc = apply(it, &f, &[acc, x.clone()])?;
-            }
-            Ok(acc)
-        }
-        3 => {
-            let f = args[0].clone();
-            let mut acc = args[1].clone();
-            for x in to_vec(&args[2])? {
-                acc = apply(it, &f, &[acc, x])?;
-            }
-            Ok(acc)
-        }
-        _ => Err(throw_str("reduce requires 2 or 3 arguments")),
+    let (f, init, coll) = match args {
+        [f, coll] => (f, None, coll),
+        [f, init, coll] => (f, Some(init.clone()), coll),
+        _ => return Err(throw_str("reduce requires 2 or 3 arguments")),
+    };
+    let mut items = SeqIter::new(it, coll)?;
+    let mut acc = match init.or_else(|| items.next(it)) {
+        Some(acc) => acc,
+        None => return apply(it, f, &[]),
+    };
+    while let Some(x) = items.next(it) {
+        acc = apply(it, f, &[acc, x])?;
     }
+    Ok(acc)
 }
 
 /// `(apply f a b ... args)`: flatten the trailing coll into the call.
@@ -536,19 +631,9 @@ pub fn range(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         0
     };
     it.charge_values(usize::try_from(n).unwrap_or(usize::MAX))?;
-    let mut out = Vec::with_capacity(n as usize);
-    let mut i = start;
-    if step > 0 {
-        while i < end {
-            out.push(Value::Int(i));
-            i += step;
-        }
-    } else {
-        while i > end {
-            out.push(Value::Int(i));
-            i += step;
-        }
-    }
+    let out: Vec<Value> = (0..n)
+        .map(|i| Value::Int((start as i128 + i * step as i128) as i64))
+        .collect();
     Ok(list_of(&out))
 }
 
@@ -647,6 +732,11 @@ fn cmp_at(a: &Value, b: &Value, depth: usize) -> Result<std::cmp::Ordering, Thro
     if depth > crate::depth::MAX_DATA_DEPTH {
         return Err(throw_str("compare: nesting too deep"));
     }
+    let text = match (a, b) {
+        (Value::Str(x), Value::Str(y)) => x.len().min(y.len()),
+        _ => 0,
+    };
+    work::afford(30 + text as u64, 0)?;
     // nil sorts before everything (Clojure: (compare nil x) < 0, (compare x nil) > 0).
     match (a, b) {
         (Value::Nil, Value::Nil) => return Ok(Ordering::Equal),
@@ -758,32 +848,40 @@ fn sort_with(
     Ok(())
 }
 
-// Insertion sort over an index permutation, comparing `keys`. Stable and lets
-// the comparator be a fallible user fn. // ponytail: O(n^2), fine for corpus;
-// swap in a merge sort if sort ever gets hot.
+// Merge sort over an index permutation, comparing `keys`. Stable and lets
+// the comparator be a fallible user fn.
 fn sort_indices(
     it: &mut Interp,
     idx: &mut [usize],
     keys: &[Value],
     cmp: Option<&Value>,
 ) -> Result<(), Throw> {
-    for i in 1..idx.len() {
-        let mut j = i;
-        while j > 0 {
-            let a = &keys[idx[j - 1]];
-            let b = &keys[idx[j]];
-            let before = match cmp {
-                // user cmp: truthy (b, a) means b<a, so swap when (cmp b a).
-                Some(f) => apply(it, f, &[b.clone(), a.clone()])?.is_truthy(),
-                None => default_cmp(a, b)? == std::cmp::Ordering::Greater,
-            };
-            if before {
-                idx.swap(j - 1, j);
-                j -= 1;
-            } else {
-                break;
+    let mut merged = Vec::with_capacity(idx.len());
+    let mut run = 1;
+    while run < idx.len() {
+        merged.clear();
+        for pair in idx.chunks(2 * run) {
+            let (mut left, mut right) = pair.split_at(run.min(pair.len()));
+            while let (Some(&l), Some(&r)) = (left.first(), right.first()) {
+                it.steps += 1;
+                // The right one goes first only if it sorts before the left.
+                let right_first = match cmp {
+                    Some(f) => apply(it, f, &[keys[r].clone(), keys[l].clone()])?.is_truthy(),
+                    None => default_cmp(&keys[l], &keys[r])? == std::cmp::Ordering::Greater,
+                };
+                if right_first {
+                    merged.push(r);
+                    right = &right[1..];
+                } else {
+                    merged.push(l);
+                    left = &left[1..];
+                }
             }
+            merged.extend_from_slice(left);
+            merged.extend_from_slice(right);
         }
+        idx.copy_from_slice(&merged);
+        run *= 2;
     }
     Ok(())
 }
@@ -838,6 +936,7 @@ pub fn dissoc(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             if args.len() == 1 {
                 return Ok(args[0].clone());
             }
+            afford_rebuild(m.count().saturating_mul(args.len() - 1))?;
             let mut cur = m.dissoc(&args[1]);
             for k in &args[2..] {
                 cur = cur.dissoc(k);
@@ -859,6 +958,7 @@ pub fn disj(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     match &args[0] {
         Value::Nil => Ok(Value::Nil),
         Value::Set(s) => {
+            afford_rebuild(s.count().saturating_mul(args.len() - 1))?;
             let mut cur = s.disj(&args[1]);
             for x in &args[2..] {
                 cur = cur.disj(x);
@@ -893,12 +993,13 @@ pub fn pop(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 
 /// `(keys map)`: keys in insertion order, or nil when empty.
 pub fn keys(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    match &args[0] {
+    match first_arg(args, "keys")? {
         Value::Nil => Ok(Value::Nil),
         Value::Map(m) => {
             if m.is_empty() {
                 Ok(Value::Nil)
             } else {
+                afford_rebuild(m.count())?;
                 Ok(list_of(&m.keys().cloned().collect::<Vec<_>>()))
             }
         }
@@ -911,12 +1012,13 @@ pub fn keys(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 
 /// `(vals map)`: values in insertion order, or nil when empty.
 pub fn vals(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    match &args[0] {
+    match first_arg(args, "vals")? {
         Value::Nil => Ok(Value::Nil),
         Value::Map(m) => {
             if m.is_empty() {
                 Ok(Value::Nil)
             } else {
+                afford_rebuild(m.count())?;
                 Ok(list_of(&m.vals().cloned().collect::<Vec<_>>()))
             }
         }
@@ -938,6 +1040,7 @@ pub fn merge(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
                 // survives. Matches mino: (merge x y) keeps x's meta.
                 None => acc = Some((**m).clone_shallow_pub()),
                 Some(mut cur) => {
+                    afford_rebuild(m.count())?;
                     for (k, v) in m.entries() {
                         cur = cur.assoc(k.clone(), v.clone());
                     }
@@ -973,6 +1076,7 @@ pub fn merge_with(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
                 // Seed from the first map's payload so its metadata survives.
                 None => acc = Some((**m).clone_shallow_pub()),
                 Some(mut cur) => {
+                    afford_rebuild(m.count())?;
                     for (k, v) in m.entries() {
                         let next = match cur.get(k) {
                             Some(existing) => apply(it, f, &[existing.clone(), v.clone()])?,

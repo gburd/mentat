@@ -6,14 +6,22 @@
 use crate::embed::Limits;
 use crate::env::Env;
 use crate::error::{throw_str, Throw};
+use crate::prim::stateful::{AtomState, DelayCell, DelayState};
 use crate::reader::read_all;
 use crate::symbol::Symbol;
-use crate::value::Value;
+use crate::value::{PrimClosure, Value};
+use crate::work;
+use gc::Gc;
 
 pub mod bindings;
 pub mod control;
 pub mod func;
 pub mod special;
+
+/// The live heap an eval may hold, as a multiple of `Limits::heap_bytes`, which
+/// counts only what bulk operations ask for. This also catches what is built a
+/// little at a time and kept.
+const LIVE_PER_HEAP_BYTE: u64 = 4;
 
 pub struct Interp {
     pub root: Env,
@@ -35,8 +43,23 @@ pub struct Interp {
     /// Bytes charged against `limits.heap_bytes` by the current top-level eval
     /// (cumulative allocation, not live size, like upstream mino's GC count).
     pub heap: u64,
+    /// The step count at which `settle` runs next, for the hook or the limit.
+    check_at: u64,
+    /// Native work not yet billed: less than one step's worth, in nanoseconds.
+    unbilled_ns: u64,
+    /// The garbage-collected heap this eval may hold (see [`Limits`]).
+    live_cap: usize,
     /// Host hook run every 4096 steps and at each 64th depth level.
     pub(crate) check_hook: Option<Box<dyn FnMut() -> Result<(), Throw>>>,
+    /// Compiled regexes.
+    pub(crate) regexes: crate::prim::regex::Cache,
+    /// Host closures bound as primitives. See [`Interp::reset`].
+    pub(crate) host_prims: Vec<Gc<PrimClosure>>,
+    /// The atoms and delays the bundled libraries created, with their first
+    /// state. `None` until boot ends.
+    boot: Option<Boot>,
+    /// While booting: the cells created so far.
+    boot_cells: Option<Vec<Value>>,
     /// No host access: fs prims unbound, durable store refused.
     pub sandboxed: bool,
     /// Captured print output (`Some` for sandboxed interpreters).
@@ -61,7 +84,10 @@ impl Interp {
     }
 
     fn with_host(host: bool) -> Self {
+        // Its own budget: a script's native call can boot another interpreter.
+        let _scope = work::Scope::new(u64::MAX, u64::MAX, usize::MAX);
         let mut it = Self::bare(host);
+        it.boot_cells = Some(Vec::new());
         it.load_core();
         // core.clj redefines map/filter/concat/etc. as lazy seqs the port
         // can't run yet; re-assert the eager prims so the working versions win.
@@ -69,7 +95,45 @@ impl Interp {
         it.load_supplement();
         it.load_clojure_string();
         it.load_mino_store();
+        let cells = it.boot_cells.take().unwrap_or_default();
+        it.boot = Some(Boot {
+            root: it.root.snapshot(),
+            cells: cells.into_iter().filter_map(CellState::of).collect(),
+        });
         it
+    }
+
+    /// Note a cell created while booting.
+    pub(crate) fn track_cell(&mut self, cell: &Value) {
+        if let Some(cells) = &mut self.boot_cells {
+            cells.push(cell.clone());
+        }
+    }
+
+    /// Go back to the state after boot, so that another caller can use this
+    /// interpreter as if it were new: only the root frame and the cells the
+    /// bundled libraries made can change, and values are immutable.
+    pub(crate) fn reset(&mut self) {
+        self.release_host_prims();
+        if let Some(boot) = &self.boot {
+            self.root.restore(&boot.root);
+            boot.cells.iter().for_each(CellState::restore);
+        }
+        self.next_store_id = 0;
+        self.limits = Limits::default();
+        self.check_hook = None;
+        self.check_at = 0;
+        self.tripped = None;
+        self.regexes = Default::default();
+        self.out = self.sandboxed.then(String::new);
+    }
+
+    /// Drop the host's closures now. The boxes they are in stay until the next
+    /// collection, and a closure can hold a database connection.
+    pub(crate) fn release_host_prims(&mut self) {
+        for prim in self.host_prims.drain(..) {
+            prim.f.take();
+        }
     }
 
     /// A bare interpreter: primitives only, no core.clj. Used by low-level
@@ -93,7 +157,14 @@ impl Interp {
             steps: 0,
             depth: 0,
             heap: 0,
+            check_at: 0,
+            unbilled_ns: 0,
+            live_cap: usize::MAX,
             check_hook: None,
+            regexes: Default::default(),
+            host_prims: Vec::new(),
+            boot: None,
+            boot_cells: None,
             sandboxed: !host,
             out: if host { None } else { Some(String::new()) },
             tripped: None,
@@ -485,14 +556,44 @@ impl Interp {
     ) -> Result<R, Throw> {
         self.steps = 0;
         self.heap = 0;
+        self.check_at = 0;
+        self.unbilled_ns = 0;
         self.tripped = None;
+        self.live_cap = self.limits.heap_bytes.map_or(usize::MAX, |max| {
+            let max = usize::try_from(max.saturating_mul(LIVE_PER_HEAP_BYTE)).unwrap_or(usize::MAX);
+            gc::allocated_bytes().saturating_add(max)
+        });
+        let _scope = work::Scope::new(0, 0, self.live_cap);
+        self.settle()?;
         self.depth += 1;
         let r = f(self);
         self.depth -= 1;
-        // Safety net: a trip swallowed by some prim still fails the eval.
-        match &self.tripped {
-            Some(p) => Err(Throw(p.clone())),
-            None => r,
+        // The last native call may have run out, and a trip swallowed by some
+        // prim still fails the eval.
+        self.settle()?;
+        r
+    }
+
+    /// Describe a thrown value for the host. It may be anything, so printing it
+    /// has a budget of its own: the script's may be gone.
+    pub(crate) fn describe(&self, t: &Throw) -> String {
+        let limited = self.limits != Limits::default() || self.check_hook.is_some();
+        let _scope = work::Scope::new(
+            if limited {
+                work::ONE_OPERATION
+            } else {
+                u64::MAX
+            },
+            self.limits.heap_bytes.unwrap_or(u64::MAX),
+            usize::MAX,
+        );
+        let text = t.to_string();
+        match work::afford(0, 0) {
+            Ok(()) => text,
+            Err(limit) => {
+                let why = work::unlimited(|| crate::error::message_of(&limit.0));
+                format!("an exception too large to print: {why}")
+            }
         }
     }
 
@@ -503,11 +604,61 @@ impl Interp {
     }
 
     fn trip_limit(&mut self, which: &str, value: u64) -> Throw {
-        let msg = match which {
-            "steps" => "step limit exceeded".to_string(),
-            _ => format!("{which} limit exceeded"),
+        self.trip(crate::error::limit_exceeded(which, value))
+    }
+
+    /// Bill native work to the limits, run the hook if it is due, and hand out
+    /// the budget for the next native call.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn settle(&mut self) -> Result<(), Throw> {
+        if let Some(p) = &self.tripped {
+            return Err(Throw(p.clone()));
+        }
+        let (ns, bytes, over) = work::take();
+        let ns = self.unbilled_ns.saturating_add(ns);
+        self.unbilled_ns = ns % work::NS_PER_STEP;
+        self.charge(ns / work::NS_PER_STEP, bytes)?;
+        let max_steps = self.limits.steps.unwrap_or(u64::MAX);
+        let max_heap = self.limits.heap_bytes.unwrap_or(u64::MAX);
+        if let Some(limit) = over {
+            let value = match limit {
+                work::Limit::Steps => max_steps,
+                work::Limit::Heap => max_heap,
+                work::Limit::Nesting => crate::depth::MAX_DATA_DEPTH as u64,
+            };
+            return Err(self.trip_limit(limit.name(), value));
+        }
+        if gc::alarm() {
+            gc::force_collect();
+            // Stop a quarter short of the cap, or a script that lives right at
+            // it would collect on every step.
+            if gc::allocated_bytes() > self.live_cap / 4 * 3 {
+                return Err(self.trip_limit("heap", max_heap));
+            }
+            gc::set_alarm(self.live_cap);
+        }
+        if self.check_at <= self.steps {
+            if self.check_at > 0 {
+                self.run_hook()?;
+            }
+            self.check_at = (self.steps / 4096 + 1) * 4096;
+        }
+        self.check_at = self.check_at.min(max_steps.saturating_add(1));
+        let limited = self.limits.steps.is_some() || self.check_hook.is_some();
+        let most = if limited {
+            work::ONE_OPERATION
+        } else {
+            u64::MAX
         };
-        self.trip(crate::error::limit_diag(&msg, which, value))
+        work::allow(
+            max_steps
+                .saturating_sub(self.steps)
+                .saturating_mul(work::NS_PER_STEP)
+                .min(most),
+            max_heap.saturating_sub(self.heap),
+        );
+        Ok(())
     }
 
     /// Run the host check hook; an `Err` becomes an uncatchable limit trip
@@ -557,8 +708,8 @@ impl Interp {
     /// Enter one eval/apply frame: re-raise a prior trip, enforce the depth
     /// limit, and run the hook at each 64th level. Pair with `self.depth -= 1`.
     pub(crate) fn enter_frame(&mut self) -> Result<(), Throw> {
-        if let Some(p) = &self.tripped {
-            return Err(Throw(p.clone()));
+        if self.tripped.is_some() || self.steps >= self.check_at || work::pending() || gc::alarm() {
+            self.settle()?;
         }
         if let Some(max) = self.limits.depth {
             if self.depth >= max {
@@ -575,19 +726,15 @@ impl Interp {
         Ok(())
     }
 
-    /// One eval step: count it, enforce the step limit, run the hook every
-    /// 4096 steps.
-    fn step(&mut self) -> Result<(), Throw> {
-        self.steps += 1;
-        if let Some(max) = self.limits.steps {
-            if self.steps > max {
-                return Err(self.trip_limit("steps", max));
-            }
+    /// Leave the frame of a call that returned `r`. Out of line, like
+    /// `settle`, to keep the frame itself small.
+    #[inline(never)]
+    pub(crate) fn leave_apply(&mut self, r: Result<Value, Throw>) -> Result<Value, Throw> {
+        self.depth -= 1;
+        if work::pending() {
+            self.settle()?;
         }
-        if self.steps.is_multiple_of(4096) {
-            self.run_hook()?;
-        }
-        Ok(())
+        r
     }
 
     /// Evaluate `form` in `env` at a NON-tail position: always a finished
@@ -609,11 +756,9 @@ impl Interp {
     /// The one eval frame behind `eval`/`eval_tail` (the guard below
     /// restores `depth` on every return path).
     fn eval_at(&mut self, form: &Value, env: &Env, tail: bool) -> Result<Value, Throw> {
+        self.steps += 1;
         self.enter_frame()?;
-        let r = match self.step() {
-            Ok(()) => self.eval_form(form, env, tail),
-            Err(t) => Err(t),
-        };
+        let r = self.eval_form(form, env, tail);
         self.depth -= 1;
         r
     }
@@ -976,6 +1121,23 @@ impl Interp {
     pub fn quasiquote_expand(&mut self, form: &Value, env: &Env) -> Result<Value, Throw> {
         match form {
             Value::Sym(sym) => Ok(self.qq_qualify_symbol(sym, env)),
+            // A script can build a template of any depth. One level of it takes
+            // as much stack as two of eval.
+            Value::Vector(_) | Value::Map(_) | Value::Cons(_) => {
+                self.steps += 1;
+                self.enter_frame()?;
+                self.depth += 1;
+                let r = self.qq_expand_coll(form, env);
+                self.depth -= 2;
+                r
+            }
+            // Scalars are structural.
+            _ => Ok(form.clone()),
+        }
+    }
+
+    fn qq_expand_coll(&mut self, form: &Value, env: &Env) -> Result<Value, Throw> {
+        match form {
             Value::Vector(v) => {
                 let items: Vec<Value> = v.iter().cloned().collect();
                 let out = self.qq_expand_seq(&items, env)?;
@@ -994,9 +1156,7 @@ impl Interp {
                 }
                 Ok(Value::Map(gc::Gc::new(out)))
             }
-            Value::Cons(_) | Value::EmptyList => self.qq_expand_cons(form, env),
-            // Scalars are structural.
-            _ => Ok(form.clone()),
+            _ => self.qq_expand_cons(form, env),
         }
     }
 
@@ -1033,6 +1193,7 @@ impl Interp {
                         let arg =
                             arg.ok_or_else(|| throw_str("unquote-splicing requires one argument"))?;
                         let spliced = self.eval_value(&arg, env)?;
+                        self.charge_values(crate::prim::collections::seq_count(&spliced))?;
                         out.extend(seqable_to_vec(&spliced));
                         continue;
                     }
@@ -1086,6 +1247,35 @@ impl Interp {
     }
 }
 
+/// What [`Interp::reset`] goes back to.
+struct Boot {
+    root: crate::env::Snapshot,
+    cells: Vec<CellState>,
+}
+
+/// A cell and the state it had when boot ended.
+enum CellState {
+    Atom(Gc<gc::GcCell<AtomState>>, AtomState),
+    Delay(Gc<gc::GcCell<DelayState>>, DelayCell),
+}
+
+impl CellState {
+    fn of(cell: Value) -> Option<CellState> {
+        match &cell {
+            Value::Atom(a) => Some(CellState::Atom(a.clone(), a.borrow().copy())),
+            Value::Delay(d) => Some(CellState::Delay(d.clone(), d.borrow().cell.clone())),
+            _ => None,
+        }
+    }
+
+    fn restore(&self) {
+        match self {
+            CellState::Atom(a, state) => *a.borrow_mut() = state.copy(),
+            CellState::Delay(d, state) => d.borrow_mut().cell = state.clone(),
+        }
+    }
+}
+
 impl Default for Interp {
     fn default() -> Self {
         Self::new()
@@ -1129,13 +1319,15 @@ fn pop(list: &Value) -> (Option<Value>, Value) {
 }
 
 /// Collect a proper cons list's elements into a Vec (special-form args).
-fn collect(list: &Value) -> Vec<Value> {
+pub(crate) fn collect(list: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let mut cur = list;
     while let Value::Cons(cell) = cur {
         out.push(cell.0.clone());
         cur = &cell.1;
     }
+    // Paid afterwards: it's no longer than a list that already exists.
+    work::spend(20 * out.len() as u64, 0);
     out
 }
 

@@ -14,6 +14,7 @@
 
 use crate::error::{throw_classified, Throw};
 use crate::eval::Interp;
+use crate::prim::big;
 use crate::value::{BigIntVal, RatioVal, Value};
 use gc::Gc;
 use num_bigint::BigInt;
@@ -85,8 +86,11 @@ impl Num {
 fn as_num(v: &Value, op: &str) -> Result<Num, Throw> {
     match v {
         Value::Int(n) => Ok(Num::Int(*n)),
-        Value::BigInt(b) => Ok(Num::Big(b.0.clone())),
-        Value::Ratio(r) => Ok(Num::Ratio(r.0.clone())),
+        Value::BigInt(b) if big::touch(&b.0) => Ok(Num::Big(b.0.clone())),
+        Value::Ratio(r) if big::touch(r.0.numer()) && big::touch(r.0.denom()) => {
+            Ok(Num::Ratio(r.0.clone()))
+        }
+        Value::BigInt(_) | Value::Ratio(_) => Err(crate::work::exhausted()),
         Value::Float(x) => Ok(Num::Float(*x)),
         Value::Float32(x) => Ok(Num::Float(*x as f64)),
         other => Err(throw_type(&format!(
@@ -266,7 +270,7 @@ impl Acc {
                     Ok(())
                 } else {
                     // Non-exact int/int -> reduced ratio.
-                    let r = BigRational::new(BigInt::from(self.iacc), BigInt::from(x));
+                    let r = big::ratio(BigInt::from(self.iacc), BigInt::from(x))?;
                     self.set_from_ratio(r);
                     Ok(())
                 }
@@ -281,15 +285,14 @@ impl Acc {
             if b.is_zero() {
                 return Err(throw_type("division by zero"));
             }
-            let r = BigRational::new(self.big.clone(), b);
+            let r = big::ratio(std::mem::take(&mut self.big), b)?;
             self.set_from_ratio(r);
             return Ok(());
         }
-        let a = std::mem::replace(&mut self.big, BigInt::zero());
         self.big = match op {
-            Op::Add => a + b,
-            Op::Sub => a - b,
-            _ => a * b,
+            Op::Add => big::add(&self.big, &b)?,
+            Op::Sub => big::sub(&self.big, &b)?,
+            _ => big::mul(&self.big, &b)?,
         };
         Ok(())
     }
@@ -299,12 +302,12 @@ impl Acc {
         if op == Op::Div && b.is_zero() {
             return Err(throw_type("division by zero"));
         }
-        let a = std::mem::replace(&mut self.ratio, BigRational::zero());
+        let a = &self.ratio;
         let r = match op {
-            Op::Add => a + b,
-            Op::Sub => a - b,
-            Op::Mul => a * b,
-            Op::Div => a / b,
+            Op::Add => big::ratio_add(a, &b, false)?,
+            Op::Sub => big::ratio_add(a, &b, true)?,
+            Op::Mul => big::ratio_mul(a, &b)?,
+            Op::Div => big::ratio_div(a, &b)?,
         };
         self.set_from_ratio(r);
         Ok(())
@@ -488,20 +491,20 @@ pub fn eq(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// Cross-tier three-way compare. Exact for int/bigint pairs; ratios and mixed
 /// tiers fall to f64 (matches mino's tower_cmp double fallback). Returns None
 /// for a NaN operand (unordered).
-fn tower_cmp(a: &Num, b: &Num) -> Option<std::cmp::Ordering> {
-    match (a, b) {
+fn tower_cmp(a: &Num, b: &Num) -> Result<Option<std::cmp::Ordering>, Throw> {
+    Ok(match (a, b) {
         (Num::Int(x), Num::Int(y)) => Some(x.cmp(y)),
         (Num::Big(x), Num::Big(y)) => Some(x.cmp(y)),
-        (Num::Ratio(x), Num::Ratio(y)) => Some(x.cmp(y)),
+        (Num::Ratio(x), Num::Ratio(y)) => Some(big::ratio_cmp(x, y)?),
         // Exact int/bigint mixes.
         (Num::Int(x), Num::Big(y)) => Some(BigInt::from(*x).cmp(y)),
         (Num::Big(x), Num::Int(y)) => Some(x.cmp(&BigInt::from(*y))),
         // Ratio vs int/bigint: promote both to ratio (exact).
-        (Num::Ratio(x), Num::Int(_) | Num::Big(_)) => Some(x.cmp(&b.to_ratio())),
-        (Num::Int(_) | Num::Big(_), Num::Ratio(y)) => Some(a.to_ratio().cmp(y)),
+        (Num::Ratio(x), Num::Int(_) | Num::Big(_)) => Some(big::ratio_cmp(x, &b.to_ratio())?),
+        (Num::Int(_) | Num::Big(_), Num::Ratio(y)) => Some(big::ratio_cmp(&a.to_ratio(), y)?),
         // Any float involved: compare as f64 (partial: NaN -> None).
         _ => a.to_f64().partial_cmp(&b.to_f64()),
-    }
+    })
 }
 
 fn compare_chain(
@@ -516,7 +519,7 @@ fn compare_chain(
     let mut prev = as_num(&args[0], name)?;
     for v in &args[1..] {
         let cur = as_num(v, name)?;
-        match tower_cmp(&prev, &cur) {
+        match tower_cmp(&prev, &cur)? {
             Some(o) if ok(o) => {}
             _ => return Ok(Value::Bool(false)),
         }
@@ -566,10 +569,10 @@ fn mqr(args: &[Value], op: Mqr, name: &str) -> Result<Value, Throw> {
         return mqr_float(x.to_f64(), y.to_f64(), op, name);
     }
     if max_tier == 2 {
-        return mqr_ratio(x.to_ratio(), y.to_ratio(), op);
+        return mqr_ratio(&x.to_ratio(), &y.to_ratio(), op);
     }
     if max_tier == 1 {
-        return mqr_big(x.to_big(), y.to_big(), op, name);
+        return mqr_big(&x.to_big(), &y.to_big(), op, name);
     }
     // Both Int.
     let (a, b) = match (&x, &y) {
@@ -581,7 +584,7 @@ fn mqr(args: &[Value], op: Mqr, name: &str) -> Result<Value, Throw> {
     }
     // LLONG_MIN / -1 overflows i64 -> promote to bigint.
     if a == i64::MIN && b == -1 {
-        return mqr_big(BigInt::from(a), BigInt::from(b), op, name);
+        return mqr_big(&BigInt::from(a), &BigInt::from(b), op, name);
     }
     match op {
         Mqr::Quot => Ok(Value::Int(a / b)),
@@ -596,42 +599,37 @@ fn mqr(args: &[Value], op: Mqr, name: &str) -> Result<Value, Throw> {
     }
 }
 
-fn mqr_big(a: BigInt, b: BigInt, op: Mqr, name: &str) -> Result<Value, Throw> {
+fn mqr_big(a: &BigInt, b: &BigInt, op: Mqr, name: &str) -> Result<Value, Throw> {
     if b.is_zero() {
         return Err(throw_type(&format!("{name}: division by zero")));
     }
-    use num_integer::Integer;
-    match op {
-        // Rust BigInt div/rem truncate toward zero (like C), matching quot/rem.
-        Mqr::Quot => Ok(big_to_value_keep(&a / &b)),
-        Mqr::Rem => Ok(big_to_value_keep(&a % &b)),
-        Mqr::Mod => Ok(big_to_value_keep(a.mod_floor(&b))),
-    }
+    // Truncates toward zero (like C), matching quot/rem.
+    let (q, r) = big::div_rem(a, b)?;
+    Ok(big_to_value_keep(match op {
+        Mqr::Quot => q,
+        Mqr::Mod if !r.is_zero() && r.is_negative() != b.is_negative() => big::add(&r, b)?,
+        Mqr::Rem | Mqr::Mod => r,
+    }))
 }
 
-fn mqr_ratio(a: BigRational, b: BigRational, op: Mqr) -> Result<Value, Throw> {
+fn mqr_ratio(a: &BigRational, b: &BigRational, op: Mqr) -> Result<Value, Throw> {
     if b.is_zero() {
         return Err(throw_type("division by zero"));
     }
     // trunc(a / b) is the integer quotient.
-    let q = (&a / &b).trunc(); // rational with denom 1
-    let qi = q.numer().clone();
-    match op {
-        Mqr::Quot => Ok(big_to_value_keep(qi)),
-        Mqr::Rem => {
-            let rem = &a - BigRational::from(qi) * &b;
-            Ok(ratio_keep_tier(rem))
-        }
-        Mqr::Mod => {
-            let rem = &a - BigRational::from(qi) * &b;
-            let m = if !rem.is_zero() && rem.is_negative() != b.is_negative() {
-                rem + b
-            } else {
-                rem
-            };
-            Ok(ratio_keep_tier(m))
-        }
+    let n = big::mul(a.numer(), b.denom())?;
+    let (q, _) = big::div_rem(&n, &big::mul(a.denom(), b.numer())?)?;
+    if op == Mqr::Quot {
+        return Ok(big_to_value_keep(q));
     }
+    let r = big::ratio_add(a, &big::ratio_mul(&BigRational::from(q), b)?, true)?;
+    Ok(ratio_keep_tier(
+        if op == Mqr::Mod && !r.is_zero() && r.is_negative() != b.is_negative() {
+            big::ratio_add(&r, b, false)?
+        } else {
+            r
+        },
+    ))
 }
 
 /// Like `ratio_to_value` but keeps integer results in bigint tier (ratio
@@ -934,7 +932,7 @@ pub fn bigint(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let b = match v {
         Value::Int(n) => BigInt::from(*n),
         Value::BigInt(b) => b.0.clone(),
-        Value::Ratio(r) => r.0.trunc().numer().clone(),
+        Value::Ratio(r) => big::div_rem(r.0.numer(), r.0.denom())?.0,
         Value::Float(_) | Value::Float32(_) => {
             let d = match v {
                 Value::Float32(f) => *f as f64,

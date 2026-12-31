@@ -90,10 +90,25 @@ pub fn throw_nesting_limit() -> Throw {
 /// :mino/message MSG :mino/data {:limit :WHICH :value N}}`. Matches upstream
 /// mino's diag kind "limit" / code MLM001.
 pub fn limit_diag(msg: &str, which: &str, value: u64) -> Value {
-    let data = PMap::empty()
-        .assoc(kw("limit"), kw(which))
-        .assoc(kw("value"), Value::Int(value.min(i64::MAX as u64) as i64));
-    diag_map("eval/limit", "MLM001", msg, Value::Map(Gc::new(data)))
+    crate::work::unlimited(|| {
+        let data = PMap::empty()
+            .assoc(kw("limit"), kw(which))
+            .assoc(kw("value"), Value::Int(value.min(i64::MAX as u64) as i64));
+        diag_map("eval/limit", "MLM001", msg, Value::Map(Gc::new(data)))
+    })
+}
+
+/// [`limit_diag`] with the standard message.
+pub fn limit_exceeded(which: &str, value: u64) -> Value {
+    let msg = match which {
+        "steps" => "step limit exceeded".to_string(),
+        "nesting" => format!(
+            "data nested deeper than {} levels",
+            crate::depth::MAX_DATA_DEPTH
+        ),
+        _ => format!("{which} limit exceeded"),
+    };
+    limit_diag(&msg, which, value)
 }
 
 /// The `:mino/message` a catch clause would see for this thrown value.

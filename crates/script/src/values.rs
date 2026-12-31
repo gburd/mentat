@@ -202,7 +202,10 @@ pub fn from_edn(v: &edn::Value) -> Result<Value, String> {
 /// and the engine may be handed the printed value, so a name that wouldn't read
 /// back as itself is an error.
 pub fn to_edn(it: &mut Interp, v: &Value) -> Result<edn::Value, Throw> {
-    to_edn_at(it, v, 0)
+    let converted = to_edn_at(it, v, 0)?;
+    // Out of budget, a map lookup finds nothing: don't send half of the data.
+    mino_rs::work::afford(0, 0)?;
+    Ok(converted)
 }
 
 fn to_edn_at(it: &mut Interp, v: &Value, depth: usize) -> Result<edn::Value, Throw> {

@@ -6,42 +6,38 @@ use crate::error::Throw;
 use crate::eval::Interp;
 use crate::printer::{print_str, print_str_checked};
 use crate::value::Value;
+use crate::work;
 use gc::Gc;
 
 /// `(str & xs)`: concatenate the string forms of each arg. Strings append
 /// raw, nil contributes nothing, chars append their character, everything
 /// else uses the readable printer. Ports `prim_str` (string.c) for the value
 /// kinds the port has. No args -> "".
-pub fn str_(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
-    // Charge the known string bytes before allocating, the printed rest after.
-    let known = str_bytes(args.iter());
-    it.charge(0, known)?;
-    let mut out = String::with_capacity(known as usize);
+pub fn str_(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+    let mut out = String::new();
     for a in args {
         arg_to_str(&mut out, a)?;
     }
-    it.charge(0, (out.len() as u64).saturating_sub(known))?;
     Ok(Value::Str(Gc::new(out)))
 }
 
-/// Total byte length of the string values among `vals` (others count 0).
-fn str_bytes<'a>(vals: impl Iterator<Item = &'a Value>) -> u64 {
-    vals.map(|v| match v {
-        Value::Str(s) => s.len() as u64,
-        _ => 0,
-    })
-    .sum()
+/// Append `s`, charging its bytes to the heap budget first.
+fn append(out: &mut String, s: &str) -> Result<(), Throw> {
+    work::afford(s.len() as u64 / 8, s.len() as u64)?;
+    out.push_str(s);
+    Ok(())
 }
 
 /// Append one arg's `str` form: strings raw, nil nothing, char raw, else pr.
-/// Errors (`:eval/limit`) if a printed subtree nests too deep.
+/// Errors (`:eval/limit`) if a printed subtree nests too deep. The bytes are
+/// charged to the heap budget.
 fn arg_to_str(out: &mut String, a: &Value) -> Result<(), Throw> {
     match a {
-        Value::Str(s) => out.push_str(s),
+        Value::Str(s) => append(out, s)?,
         Value::Nil => {}
         Value::Char(c) => out.push(*c),
         // (str #"a\d+") => the pattern source, unescaped (verified: mino).
-        Value::Regex(r) => out.push_str(&r.source),
+        Value::Regex(r) => append(out, &r.source)?,
         other => out.push_str(&print_str_checked(other)?),
     }
     Ok(())
@@ -78,7 +74,7 @@ pub fn println_(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// when the interpreter captures output, else stdout.
 fn emit(it: &mut Interp, s: &str) -> Result<Value, Throw> {
     if it.out.is_some() {
-        it.charge(0, s.len() as u64)?;
+        work::afford(0, s.len() as u64)?;
         if let Some(o) = it.out.as_mut() {
             o.push_str(s);
         }
@@ -137,8 +133,8 @@ pub fn subs(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         return Err(throw_str("subs requires 2 or 3 arguments"));
     }
     let s = as_str(&args[0], "subs")?;
-    let chars: Vec<char> = s.chars().collect();
-    let total = chars.len() as i64;
+    work::afford(s.len() as u64, 0)?;
+    let total = s.chars().count() as i64;
     let start = match &args[1] {
         Value::Int(n) => *n,
         _ => return Err(throw_str("subs: start index must be an integer")),
@@ -151,8 +147,8 @@ pub fn subs(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if start < 0 || end < start || end > total {
         return Err(throw_str("subs: index out of range"));
     }
-    let out: String = chars[start as usize..end as usize].iter().collect();
-    Ok(Value::Str(Gc::new(out)))
+    let byte = |i: i64| s.char_indices().nth(i as usize).map_or(s.len(), |(b, _)| b);
+    Ok(Value::Str(Gc::new(s[byte(start)..byte(end)].to_string())))
 }
 
 /// `(char-at s i)`: the 1-char string at codepoint index `i`. mino's C prim is
@@ -169,6 +165,7 @@ pub fn char_at(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         Value::Int(n) => *n,
         _ => return Err(throw_str("char-at: requires a string and integer index")),
     };
+    work::afford(s.len().min(i.max(0) as usize) as u64, 0)?;
     match s.chars().nth(i.max(0) as usize) {
         Some(c) if i >= 0 => Ok(Value::Str(Gc::new(c.to_string()))),
         _ => Err(throw_str("char-at: index out of range")),
@@ -183,12 +180,14 @@ pub fn char_at(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// nil/number coercion is added by the clojure.string wrapper via `as-str`).
 pub fn upper_case(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let s = one_string(args, "upper-case")?;
+    work::afford(10 * s.len() as u64, 0)?;
     Ok(Value::Str(Gc::new(s.chars().map(uni_upper).collect())))
 }
 
 /// `(clojure.string/lower-case s)`: 1:1 Unicode lowercase (ADR 31).
 pub fn lower_case(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let s = one_string(args, "lower-case")?;
+    work::afford(10 * s.len() as u64, 0)?;
     Ok(Value::Str(Gc::new(s.chars().map(uni_lower).collect())))
 }
 
@@ -196,6 +195,7 @@ pub fn lower_case(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// uses C `isspace`; the wrapper adds no coercion.
 pub fn trim(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let s = one_string(args, "trim")?;
+    work::afford(s.len() as u64, 0)?;
     let t = s.trim_matches(|c: char| c.is_ascii_whitespace());
     Ok(Value::Str(Gc::new(t.to_string())))
 }
@@ -215,6 +215,7 @@ pub fn ends_with_p(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// `(clojure.string/includes? s substr)`.
 pub fn includes_p(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let (s, p) = two_strings(args, "includes?")?;
+    work::afford(2 * (s.len() + p.len()) as u64, 0)?;
     Ok(Value::Bool(s.contains(p)))
 }
 
@@ -228,11 +229,8 @@ pub fn join(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
         [_, _] => return Err(throw_str("join: separator must be a string or nil")),
         _ => return Err(throw_str("join requires 1 or 2 arguments")),
     };
+    it.charge_values(crate::prim::collections::seq_count(coll))?;
     let items = seq_items(coll)?;
-    let known = str_bytes(items.iter())
-        .saturating_add((sep.len() as u64).saturating_mul(items.len() as u64));
-    it.charge_values(items.len())?;
-    it.charge(0, known)?;
     let mut out = String::new();
     let mut first = true;
     for item in &items {
@@ -240,12 +238,11 @@ pub fn join(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
             continue;
         }
         if !first {
-            out.push_str(sep);
+            append(&mut out, sep)?;
         }
         arg_to_str(&mut out, item)?;
         first = false;
     }
-    it.charge(0, (out.len() as u64).saturating_sub(known))?;
     Ok(Value::Str(Gc::new(out)))
 }
 
@@ -254,7 +251,7 @@ pub fn join(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
 /// empty separator splits into codepoints; limit 0/absent trims trailing empty
 /// pieces; limit<0 keeps them; limit>0 caps piece count with the last piece
 /// absorbing the rest. Returns a vector of strings.
-pub fn split(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
+pub fn split(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if args.len() != 2 && args.len() != 3 {
         return Err(throw_str("split requires a string and a separator"));
     }
@@ -267,13 +264,22 @@ pub fn split(_it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     let sep = match &args[1] {
         Value::Str(sep) => sep.as_str(),
         // Regex separator (Task 5.2): delegate to a regex split.
-        pat @ Value::Regex(_) => return regex_split(s, pat, limit),
+        pat @ Value::Regex(_) => return regex_split(it, s, pat, limit),
         _ => return Err(throw_str("split: separator must be a string or regex")),
     };
+    work::afford(2 * s.len() as u64, 0)?;
+    let most = match sep {
+        "" => s.len(),
+        _ => s.matches(sep).count() + 1,
+    };
+    it.charge(most as u64, PIECE.saturating_mul(most as u64))?;
     let pieces = split_string(s, sep, limit);
     let pv = PVec::from_vec(pieces.into_iter().map(|p| Value::Str(Gc::new(p))).collect());
     Ok(Value::Vector(Gc::new(pv)))
 }
+
+/// What one piece of a split string takes besides its text.
+const PIECE: u64 = 128;
 
 /// `(clojure.string/replace s match repl)`: STRING match, single pass, all
 /// occurrences. Char/regex `match` dispatch lives in the clojure.string
@@ -312,6 +318,7 @@ fn str_replace(it: &mut Interp, args: &[Value], first_only: bool) -> Result<Valu
     if m.is_empty() {
         return Ok(Value::Str(Gc::new(s.to_string())));
     }
+    work::afford(4 * s.len() as u64, 0)?;
     // Output size is known exactly: charge it before building.
     let hits = if first_only {
         s.contains(m) as u64
@@ -334,15 +341,15 @@ fn str_replace(it: &mut Interp, args: &[Value], first_only: bool) -> Result<Valu
 // ---- regex-backed split/replace (Task 5.2) ----
 
 use crate::eval::func::apply;
-use crate::prim::regex::compile_for;
+use crate::prim::regex::{captures, compile, find};
 
 /// `(clojure.string/split s #"re" limit)`: JVM `Pattern.split` semantics.
 /// Emits the substrings between successive non-overlapping matches. A
 /// zero-width match at position 0 is ignored (Java rule), so `#""` on "abc"
 /// yields per-char pieces. limit 0 trims trailing empties; <0 keeps them; >0
 /// caps the piece count with the last piece absorbing the rest.
-fn regex_split(s: &str, pat: &Value, limit: i64) -> Result<Value, Throw> {
-    let re = compile_for(pat, "split")?;
+fn regex_split(it: &mut Interp, s: &str, pat: &Value, limit: i64) -> Result<Value, Throw> {
+    let re = compile(it, pat, "split")?;
     let mut pieces: Vec<String> = Vec::new();
     let mut last_end = 0usize;
     let mut search = 0usize;
@@ -350,14 +357,10 @@ fn regex_split(s: &str, pat: &Value, limit: i64) -> Result<Value, Throw> {
         if limit > 0 && pieces.len() as i64 + 1 == limit {
             break;
         }
-        let m = match re
-            .find_from_pos(s, search)
-            .map_err(|_| throw_str("split: regex error"))?
-        {
-            Some(m) => m,
-            None => break,
+        it.charge(1, PIECE)?;
+        let Some((ms, me)) = find(it, &re, s, search, "split")? else {
+            break;
         };
-        let (ms, me) = (m.start(), m.end());
         // Ignore a zero-width match at the very start of the string (Java).
         if ms == me {
             if ms == 0 {
@@ -404,24 +407,19 @@ fn regex_replace(
     repl: &Value,
     first_only: bool,
 ) -> Result<Value, Throw> {
-    let re = compile_for(pat, "replace")?;
+    let re = compile(it, pat, "replace")?;
     let mut out = String::new();
     let mut last_end = 0usize;
     let mut search = 0usize;
     loop {
-        let m = match re
-            .captures_from_pos(s, search)
-            .map_err(|_| throw_str("replace: regex error"))?
-        {
-            Some(caps) => caps,
-            None => break,
+        it.charge(1, 0)?;
+        let Some(m) = captures(it, &re, s, search, "replace")? else {
+            break;
         };
         let whole = m.get(0).unwrap();
         let (ms, me) = (whole.start(), whole.end());
-        out.push_str(&s[last_end..ms]);
-        let replacement = build_replacement(it, &m, repl)?;
-        it.charge(0, (ms - last_end + replacement.len()) as u64)?;
-        out.push_str(&replacement);
+        append(&mut out, &s[last_end..ms])?;
+        append(&mut out, &build_replacement(it, &m, repl)?)?;
         last_end = me;
         if first_only {
             break;
@@ -443,7 +441,7 @@ fn regex_replace(
             break;
         }
     }
-    out.push_str(&s[last_end..]);
+    append(&mut out, &s[last_end..])?;
     Ok(Value::Str(Gc::new(out)))
 }
 
@@ -493,13 +491,10 @@ fn expand_template(tmpl: &str, caps: &fancy_regex::Captures<str>) -> Result<Stri
         match b[i] {
             b'\\' => {
                 // `\X` -> literal X (Java escapes `\$` and `\\`).
-                if i + 1 < b.len() {
-                    out.push(b[i + 1] as char);
-                    i += 2;
-                } else {
-                    out.push('\\');
-                    i += 1;
-                }
+                i += 1;
+                let escaped = tmpl[i..].chars().next().unwrap_or('\\');
+                out.push(escaped);
+                i += escaped.len_utf8();
             }
             b'$' => {
                 // `$N`: read the digit run.
@@ -520,7 +515,7 @@ fn expand_template(tmpl: &str, caps: &fancy_regex::Captures<str>) -> Result<Stri
                     ));
                 }
                 if let Some(m) = caps.get(num) {
-                    out.push_str(m.as_str());
+                    append(&mut out, m.as_str())?;
                 }
                 i = j;
             }

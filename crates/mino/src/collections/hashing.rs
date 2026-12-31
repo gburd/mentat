@@ -12,6 +12,8 @@
 
 use crate::depth::MAX_DATA_DEPTH;
 use crate::value::Value;
+use crate::work;
+use std::cell::Cell;
 
 const FNV_OFFSET: u32 = 2166136261;
 const FNV_PRIME: u32 = 16777619;
@@ -72,9 +74,21 @@ pub fn hash_val(v: &Value) -> u64 {
 // `eq` still separates them correctly).
 const DEEP_SENTINEL: u8 = 0xDE;
 
+/// The bytes behind a scalar: what hashing or comparing it takes, in
+/// nanoseconds.
+fn size(v: &Value) -> u64 {
+    match v {
+        Value::Str(s) => s.len() as u64,
+        Value::Sym(s) | Value::Keyword(s) => s.name.len() as u64,
+        Value::BigInt(n) => n.0.bits() / 8,
+        Value::Ratio(r) => (r.0.numer().bits() + r.0.denom().bits()) / 8,
+        _ => 0,
+    }
+}
+
 fn hash32(v: &Value, depth: usize) -> u32 {
     let h = FNV_OFFSET;
-    if depth > MAX_DATA_DEPTH {
+    if depth > MAX_DATA_DEPTH || !work::spend(16 + size(v), 0) {
         // Stop descending: fold one sentinel byte for the whole subtree.
         return fnv_mix(h, DEEP_SENTINEL);
     }
@@ -199,15 +213,24 @@ fn hash_sequential(v: &Value, depth: usize) -> u32 {
 ///
 /// Iterative (explicit `Vec` worklist of `(&Value, &Value)` pairs) so deeply
 /// nested data compares in constant Rust stack: any mismatch returns `false`,
-/// an empty worklist returns `true`. No depth cap and no wrong answers.
+/// an empty worklist returns `true`. Finding a set element or a map key in the
+/// other collection recurses, so those nest at most `MAX_DATA_DEPTH` deep; more
+/// fails the script ([`work::too_deep`]).
 pub fn eq_val(a: &Value, b: &Value) -> bool {
-    let mut work: Vec<(&Value, &Value)> = vec![(a, b)];
-    while let Some((a, b)) = work.pop() {
-        if !eq_step(a, b, &mut work) {
-            return false;
-        }
+    thread_local!(static DEPTH: Cell<usize> = const { Cell::new(0) });
+    let depth = DEPTH.with(Cell::get);
+    if depth > MAX_DATA_DEPTH {
+        work::too_deep();
+        return false;
     }
-    true
+    DEPTH.with(|d| d.set(depth + 1));
+    let mut pairs: Vec<(&Value, &Value)> = vec![(a, b)];
+    let mut equal = true;
+    while let (true, Some((a, b))) = (equal, pairs.pop()) {
+        equal = work::spend(30 + size(a).min(size(b)), 0) && eq_step(a, b, &mut pairs);
+    }
+    DEPTH.with(|d| d.set(depth));
+    equal
 }
 
 // Compare one pair. Scalars decide immediately; sequentials/maps/sets push
@@ -232,7 +255,10 @@ fn eq_step<'a>(a: &'a Value, b: &'a Value, work: &mut Vec<(&'a Value, &'a Value)
         // Ratio is `=` only to another Ratio of equal value. A ratio that
         // would equal an integer was never constructed as Ratio, so a Ratio
         // never equals an Int/BigInt here.
-        (Value::Ratio(x), Value::Ratio(y)) => x.0 == y.0,
+        // Both are in lowest terms, and `BigRational`'s own `==` divides.
+        (Value::Ratio(x), Value::Ratio(y)) => {
+            x.0.numer() == y.0.numer() && x.0.denom() == y.0.denom()
+        }
         (Value::Str(x), Value::Str(y)) => **x == **y,
         (Value::Sym(x), Value::Sym(y)) => x == y,
         (Value::Keyword(x), Value::Keyword(y)) => x == y,

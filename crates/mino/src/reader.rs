@@ -4,6 +4,7 @@
 //! macros (`'` `` ` `` `~` `~@` `@`) expand to `(sym form)` cons lists,
 //! matching mino.
 
+use crate::prim::big;
 use crate::symbol::Symbol;
 use crate::value::Value;
 use gc::Gc;
@@ -32,6 +33,8 @@ pub enum ReadError {
     Malformed(String),
     /// Nesting deeper than `crate::depth::MAX_DATA_DEPTH`.
     TooDeep,
+    /// More than the script's limits allow (see `crate::work`).
+    Limit,
 }
 
 impl fmt::Display for ReadError {
@@ -41,6 +44,7 @@ impl fmt::Display for ReadError {
             ReadError::Unexpected(c) => write!(f, "unexpected '{c}'"),
             ReadError::Unterminated(what) => write!(f, "unterminated {what}"),
             ReadError::Malformed(m) => write!(f, "{m}"),
+            ReadError::Limit => write!(f, "limit exceeded"),
             ReadError::TooDeep => write!(
                 f,
                 "input nested deeper than {}",
@@ -56,6 +60,7 @@ impl std::error::Error for ReadError {}
 /// (leading whitespace/comments up to and including the form).
 pub fn read_one(src: &str) -> Result<(Value, usize), ReadError> {
     let mut r = Reader {
+        src,
         s: src.as_bytes(),
         i: 0,
         qq: Vec::new(),
@@ -69,6 +74,7 @@ pub fn read_one(src: &str) -> Result<(Value, usize), ReadError> {
 /// Read every form in `src`.
 pub fn read_all(src: &str) -> Result<Vec<Value>, ReadError> {
     let mut r = Reader {
+        src,
         s: src.as_bytes(),
         i: 0,
         qq: Vec::new(),
@@ -98,6 +104,7 @@ pub fn read_all_resilient(src: &str) -> Vec<Result<Value, ReadError>> {
         // Skip inter-form whitespace/commas/comments.
         {
             let mut r = Reader {
+                src,
                 s: bytes,
                 i,
                 qq: Vec::new(),
@@ -110,6 +117,7 @@ pub fn read_all_resilient(src: &str) -> Vec<Result<Value, ReadError>> {
             return out;
         }
         let mut r = Reader {
+            src,
             s: bytes,
             i,
             qq: Vec::new(),
@@ -187,12 +195,13 @@ fn skip_top_form(b: &[u8], mut i: usize) -> usize {
 }
 
 struct Reader<'a> {
+    src: &'a str,
     s: &'a [u8],
     i: usize,
     // Active syntax-quote gensym frames (read.c qq_gensym_top chain).
     qq: Vec<QqFrame>,
-    // Current collection nesting, capped at MAX_DATA_DEPTH so untrusted input
-    // cannot overflow the Rust stack via `read_form` -> `read_seq`/`read_map`.
+    // Current nesting, capped at MAX_DATA_DEPTH so untrusted input cannot
+    // overflow the Rust stack via `read_form` -> `read_seq`/`read_map`.
     depth: usize,
 }
 
@@ -237,10 +246,15 @@ impl<'a> Reader<'a> {
     fn read_form(&mut self) -> Result<Value, ReadError> {
         self.skip_ws();
         let c = self.peek().ok_or(ReadError::Eof)?;
-        // Cap collection nesting so untrusted input can't overflow the stack.
-        // Only openers deepen; a scalar leaves depth unchanged.
-        let opens = matches!(c, b'(' | b'[' | b'{')
-            || (c == b'#' && matches!(self.s.get(self.i + 1), Some(b'{') | Some(b'(')));
+        if !crate::work::spend(150, std::mem::size_of::<Value>() as u64) {
+            return Err(ReadError::Limit);
+        }
+        // Cap nesting so untrusted input can't overflow the stack: everything
+        // that reads another form inside this one, prefixes (`'x`) included.
+        let opens = matches!(
+            c,
+            b'(' | b'[' | b'{' | b'\'' | b'`' | b'~' | b'@' | b'^' | b'#'
+        );
         if opens {
             self.depth += 1;
             if self.depth > crate::depth::MAX_DATA_DEPTH {
@@ -769,7 +783,7 @@ impl<'a> Reader<'a> {
 
     // Decode and consume the next UTF-8 codepoint at self.i.
     fn next_char(&mut self) -> char {
-        let rest = std::str::from_utf8(&self.s[self.i..]).unwrap_or("\u{fffd}");
+        let rest = self.src.get(self.i..).unwrap_or_default();
         let ch = rest.chars().next().unwrap_or('\u{fffd}');
         self.i += ch.len_utf8();
         ch
@@ -834,9 +848,12 @@ fn scan_percent_walk(form: &Value, max: &mut usize, rest: &mut bool) {
                 }
             }
         }
-        Value::Cons(cell) => {
-            scan_percent_walk(&cell.0, max, rest);
-            scan_percent_walk(&cell.1, max, rest);
+        Value::Cons(_) => {
+            let mut cur = form;
+            while let Value::Cons(cell) = cur {
+                scan_percent_walk(&cell.0, max, rest);
+                cur = &cell.1;
+            }
         }
         Value::Vector(v) => {
             for e in v.iter() {
@@ -862,7 +879,12 @@ fn scan_percent_walk(form: &Value, max: &mut usize, rest: &mut bool) {
 fn normalize_percent(form: &Value) -> Value {
     match form {
         Value::Sym(s) if s.ns.is_none() && &*s.name == "%" => Value::Sym(Symbol::plain("%1")),
-        Value::Cons(cell) => cons(normalize_percent(&cell.0), normalize_percent(&cell.1)),
+        Value::Cons(_) => list_from_vec(
+            crate::eval::collect(form)
+                .iter()
+                .map(normalize_percent)
+                .collect(),
+        ),
         Value::Vector(v) => {
             let items: Vec<Value> = v.iter().map(normalize_percent).collect();
             Value::Vector(Gc::new(crate::collections::vector::PVec::from_vec(items)))
@@ -929,19 +951,19 @@ fn try_parse_number(tok: &str) -> Result<Option<Value>, ReadError> {
 
     // Ratio: `num/den`, both integers, den != 0, reduced.
     if let Some((num, den)) = tok.split_once('/') {
-        let n: num_bigint::BigInt = num.parse().map_err(|_| malformed())?;
-        let d: num_bigint::BigInt = den.parse().map_err(|_| malformed())?;
+        let n = big::parse(num, 10).ok_or_else(malformed)?;
+        let d = big::parse(den, 10).ok_or_else(malformed)?;
         use num_traits::Zero;
         if d.is_zero() {
             return Err(malformed());
         }
-        let r = num_rational::BigRational::new(n, d); // reduces
+        let r = big::ratio(n, d).map_err(|_| ReadError::Limit)?;
         return Ok(Some(ratio_literal_to_value(r)));
     }
 
     // Bigint: trailing `N`.
     if let Some(digits) = tok.strip_suffix('N') {
-        let b: num_bigint::BigInt = digits.parse().map_err(|_| malformed())?;
+        let b = big::parse(digits, 10).ok_or_else(malformed)?;
         return Ok(Some(bigint_literal_to_value(b)));
     }
 
@@ -961,7 +983,7 @@ fn try_parse_number(tok: &str) -> Result<Option<Value>, ReadError> {
             return Err(malformed());
         }
         let signed = format!("{sign}{digits}");
-        let bi = num_bigint::BigInt::parse_bytes(signed.as_bytes(), base).ok_or_else(malformed)?;
+        let bi = big::parse(&signed, base).ok_or_else(malformed)?;
         return Ok(Some(int_literal_narrow(bi)));
     }
 
@@ -977,14 +999,14 @@ fn try_parse_number(tok: &str) -> Result<Option<Value>, ReadError> {
             return Err(malformed());
         }
         let signed = format!("{sign}{}", &unsigned[2..]);
-        let bi = num_bigint::BigInt::parse_bytes(signed.as_bytes(), 16).ok_or_else(malformed)?;
+        let bi = big::parse(&signed, 16).ok_or_else(malformed)?;
         return Ok(Some(int_literal_narrow(bi)));
     }
 
     // Octal: a leading 0 with more digits (`010` = 8), all in [0,7].
     if unsigned.len() > 1 && unsigned.starts_with('0') {
         let signed = format!("{sign}{}", &unsigned[1..]);
-        let bi = num_bigint::BigInt::parse_bytes(signed.as_bytes(), 8).ok_or_else(malformed)?;
+        let bi = big::parse(&signed, 8).ok_or_else(malformed)?;
         return Ok(Some(int_literal_narrow(bi)));
     }
 
@@ -995,7 +1017,7 @@ fn try_parse_number(tok: &str) -> Result<Option<Value>, ReadError> {
     match tok.parse::<i64>() {
         Ok(n) => Ok(Some(Value::Int(n))),
         Err(_) => {
-            let bi: num_bigint::BigInt = tok.parse().map_err(|_| malformed())?;
+            let bi = big::parse(tok, 10).ok_or_else(malformed)?;
             Ok(Some(bigint_literal_to_value(bi)))
         }
     }

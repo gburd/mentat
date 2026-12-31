@@ -36,6 +36,13 @@ pub unsafe trait Trace: Finalize {
     /// Runs `Finalize::finalize()` on this object and all
     /// contained subobjects
     fn finalize_glue(&self);
+
+    /// mentat: the bytes this value owns outside its own size, such as a
+    /// string's or a vector's buffer. What its `Gc`s point to isn't included.
+    /// Types that don't override this own nothing worth counting.
+    fn heap_size(&self) -> usize {
+        0
+    }
 }
 
 /// This rule implements the trace methods with empty implementations.
@@ -140,7 +147,6 @@ simple_empty_finalize_trace![
     f32,
     f64,
     char,
-    String,
     str,
     Rc<str>,
     Path,
@@ -172,6 +178,14 @@ simple_empty_finalize_trace![
     SipHasher,
     RandomState
 ];
+
+impl Finalize for String {}
+unsafe impl Trace for String {
+    unsafe_empty_trace!();
+    fn heap_size(&self) -> usize {
+        self.capacity()
+    }
+}
 
 impl<T, const N: usize> Finalize for [T; N] {}
 unsafe impl<T: Trace, const N: usize> Trace for [T; N] {
@@ -215,6 +229,11 @@ macro_rules! tuple_finalize_trace {
                 let &($(ref $args,)*) = this;
                 $(mark($args);)*
             });
+            fn heap_size(&self) -> usize {
+                #[allow(non_snake_case)]
+                let &($(ref $args,)*) = self;
+                0 $(+ $args.heap_size())*
+            }
         }
     }
 }
@@ -267,6 +286,10 @@ unsafe impl<T: Trace> Trace for Vec<T> {
             mark(e);
         }
     });
+    fn heap_size(&self) -> usize {
+        self.capacity() * std::mem::size_of::<T>()
+            + self.iter().map(Trace::heap_size).sum::<usize>()
+    }
 }
 
 impl<T> Finalize for Option<T> {}
@@ -276,6 +299,9 @@ unsafe impl<T: Trace> Trace for Option<T> {
             mark(v);
         }
     });
+    fn heap_size(&self) -> usize {
+        self.as_ref().map_or(0, Trace::heap_size)
+    }
 }
 
 impl<T, E> Finalize for Result<T, E> {}
@@ -325,6 +351,9 @@ unsafe impl<K: Trace, V: Trace, S: Trace> Trace for HashMap<K, V, S> {
             mark(v);
         }
     });
+    fn heap_size(&self) -> usize {
+        self.capacity() * (std::mem::size_of::<(K, V)>() + 1)
+    }
 }
 
 impl<T, S> Finalize for HashSet<T, S> {}

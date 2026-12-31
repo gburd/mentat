@@ -11,6 +11,10 @@ fn derive_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
             .any(|attr| attr.path().is_ident("unsafe_ignore_trace"))
     });
     let trace_body = s.each(|bi| quote!(mark(#bi)));
+    let size_body = s.fold(
+        quote!(0usize),
+        |sum, bi| quote!(#sum + ::gc::Trace::heap_size(#bi)),
+    );
 
     s.add_bounds(AddBounds::Fields);
     let trace_impl = s.unsafe_bound_impl(
@@ -48,6 +52,9 @@ fn derive_trace(mut s: Structure<'_>) -> proc_macro2::TokenStream {
                     ::gc::Trace::finalize_glue(it);
                 }
                 match *self { #trace_body }
+            }
+            fn heap_size(&self) -> usize {
+                match *self { #size_body }
             }
         },
     );

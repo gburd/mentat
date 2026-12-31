@@ -141,8 +141,33 @@ impl Env {
 
     /// Bind `sym` in THIS frame (does not touch parents).
     pub fn set(&self, sym: Symbol, val: Value) {
-        self.0.bindings.borrow_mut().insert(sym, val);
+        let mut bindings = self.0.bindings.borrow_mut();
+        let before = bindings.heap_size();
+        bindings.insert(sym, val);
+        let grown = bindings.heap_size() - before;
+        drop(bindings);
+        if grown > 0 {
+            Gc::grow(&self.0, grown);
+        }
     }
+
+    /// This frame's bindings and aliases, for [`Env::restore`].
+    pub(crate) fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            bindings: self.0.bindings.borrow().clone(),
+            aliases: self.0.aliases.borrow().clone(),
+        }
+    }
+
+    pub(crate) fn restore(&self, to: &Snapshot) {
+        self.0.bindings.borrow_mut().clone_from(&to.bindings);
+        self.0.aliases.borrow_mut().clone_from(&to.aliases);
+    }
+}
+
+pub(crate) struct Snapshot {
+    bindings: HashMap<Symbol, Value>,
+    aliases: HashMap<String, String>,
 }
 
 #[cfg(test)]

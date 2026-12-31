@@ -2,7 +2,7 @@ use crate::set_data_ptr;
 use crate::trace::Trace;
 use std::alloc::{alloc, dealloc, Layout};
 use std::cell::{Cell, RefCell};
-use std::mem;
+use std::mem::{self, ManuallyDrop};
 use std::ptr::{self, NonNull};
 
 #[cfg(feature = "nightly")]
@@ -12,7 +12,27 @@ struct GcState {
     stats: GcStats,
     config: GcConfig,
     boxes_start: Option<NonNull<GcBox<dyn Trace>>>,
+    // mentat: see `set_alarm`.
+    alarm_at: usize,
 }
+
+/// mentat: the least the heap grows between two collections, in bytes. Before
+/// the first one it is `GcConfig::threshold`.
+const MIN_GROWTH: usize = 8 << 20;
+
+impl GcState {
+    /// Record that the box `header` belongs to occupies `bytes` more.
+    fn add_bytes(&mut self, header: &GcBoxHeader, bytes: usize) {
+        header.bytes.set(header.bytes.get() + bytes);
+        self.stats.bytes_allocated += bytes;
+        if self.stats.bytes_allocated > self.alarm_at {
+            ALARM.with(|a| a.set(true));
+        }
+    }
+}
+
+// mentat: whether the heap has grown past `GcState::alarm_at`.
+thread_local!(static ALARM: Cell<bool> = const { Cell::new(false) });
 
 impl Drop for GcState {
     fn drop(&mut self) {
@@ -49,6 +69,7 @@ thread_local!(static GC_STATE: RefCell<GcState> = RefCell::new(GcState {
     stats: GcStats::default(),
     config: GcConfig::default(),
     boxes_start: None,
+    alarm_at: usize::MAX,
 }));
 
 const MARK_MASK: usize = 1 << (usize::BITS - 1);
@@ -61,6 +82,9 @@ pub(crate) struct GcBoxHeader {
     // mentat: this box as a `dyn Trace` box pointer, set in `insert_gcbox`, so
     // marking can queue a box without knowing its concrete type.
     this: Cell<Option<NonNull<GcBox<dyn Trace>>>>,
+    // mentat: what this box adds to `GcStats::bytes_allocated`, so that the
+    // sweep takes off exactly that.
+    bytes: Cell<usize>,
 }
 
 impl GcBoxHeader {
@@ -70,6 +94,7 @@ impl GcBoxHeader {
             roots: Cell::new(1), // unmarked and roots count = 1
             next: Cell::new(None),
             this: Cell::new(None),
+            bytes: Cell::new(0),
         }
     }
 
@@ -202,15 +227,14 @@ unsafe fn insert_gcbox(gcbox: NonNull<GcBox<dyn Trace>>) {
         if st.stats.bytes_allocated > st.config.threshold {
             collect_garbage(&mut st);
 
-            if st.stats.bytes_allocated as f64
-                > st.config.threshold as f64 * st.config.used_space_ratio
-            {
-                // we didn't collect enough, so increase the
-                // threshold for next time, to avoid thrashing the
-                // collector too much/behaving quadratically.
-                st.config.threshold =
-                    (st.stats.bytes_allocated as f64 / st.config.used_space_ratio) as usize;
-            }
+            // Collect again once the heap has grown by a fixed share of what
+            // is live now, to avoid thrashing the collector too much/behaving
+            // quadratically. mentat: the threshold also comes back down, so one
+            // big structure doesn't let garbage pile up for good, but not so
+            // far that a small heap is marked over and over.
+            let live = st.stats.bytes_allocated;
+            st.config.threshold =
+                ((live as f64 / st.config.used_space_ratio) as usize).max(live + MIN_GROWTH);
         }
 
         let next = st.boxes_start.replace(gcbox);
@@ -218,7 +242,9 @@ unsafe fn insert_gcbox(gcbox: NonNull<GcBox<dyn Trace>>) {
         gcbox.as_ref().header.this.set(Some(gcbox));
 
         // We allocated some bytes! Let's record it
-        st.stats.bytes_allocated += mem::size_of_val::<GcBox<_>>(gcbox.as_ref());
+        let gcbox = gcbox.as_ref();
+        let bytes = mem::size_of_val::<GcBox<_>>(gcbox) + gcbox.data.heap_size();
+        st.add_bytes(&gcbox.header, bytes);
     });
 }
 
@@ -247,7 +273,10 @@ impl<T: ?Sized> GcBox<T> {
 // directly) the old recursive behaviour is kept.
 thread_local! {
     // Boxes marked but not yet traced. `None` outside a mark pass.
-    static MARK_STACK: RefCell<Option<Vec<NonNull<GcBox<dyn Trace>>>>> = const { RefCell::new(None) };
+    // `ManuallyDrop` keeps it usable while the thread's other thread-locals are
+    // being destroyed: `GcState` collects then, and may still find roots.
+    static MARK_STACK: ManuallyDrop<RefCell<Option<Vec<NonNull<GcBox<dyn Trace>>>>>> =
+        const { ManuallyDrop::new(RefCell::new(None)) };
 }
 
 /// Trace everything reachable from the box at `root` without recursing on the
@@ -361,7 +390,7 @@ fn collect_garbage(st: &mut GcState) {
             }
             let incoming = node.incoming;
             let node = Box::from_raw(node.this.as_ptr());
-            *bytes_allocated -= mem::size_of_val::<GcBox<_>>(&*node);
+            *bytes_allocated -= node.header.bytes.get();
             incoming.set(node.header.next.take());
         }
     }
@@ -390,6 +419,38 @@ pub fn force_collect() {
         let mut st = st.borrow_mut();
         collect_garbage(&mut st);
     });
+}
+
+/// mentat: the bytes held by garbage-collected boxes on this thread, garbage
+/// not collected yet included, with the buffers they own (`Trace::heap_size`).
+#[must_use]
+pub fn allocated_bytes() -> usize {
+    GC_STATE.with(|st| st.borrow().stats.bytes_allocated)
+}
+
+/// mentat: make [`alarm`] return true once the heap grows past `bytes`, and
+/// clear it. Returns the previous threshold.
+///
+/// The collector can't refuse an allocation. This lets the program notice a
+/// heap that has grown too large at its next convenient point.
+pub fn set_alarm(bytes: usize) -> usize {
+    ALARM.with(|a| a.set(false));
+    GC_STATE.with(|st| mem::replace(&mut st.borrow_mut().alarm_at, bytes))
+}
+
+/// mentat: whether the heap has grown past [`set_alarm`]'s threshold since it
+/// was set.
+#[inline]
+#[must_use]
+pub fn alarm() -> bool {
+    ALARM.with(Cell::get)
+}
+
+impl<T: ?Sized> GcBox<T> {
+    /// mentat: see `Gc::grow`.
+    pub(crate) fn grow(&self, bytes: usize) {
+        GC_STATE.with(|st| st.borrow_mut().add_bytes(&self.header, bytes));
+    }
 }
 
 pub struct GcConfig {

@@ -132,7 +132,7 @@ fn partition(args: &[Value]) -> Result<TryClauses, Throw> {
     for clause in args {
         match clause_head(clause) {
             Some("catch") => {
-                let elems = list_elems(clause);
+                let elems = crate::eval::collect(clause);
                 // (catch e body...)          -> bare catch-all
                 // (catch Class e body...)    -> classed
                 // The clause has a class iff there are two leading symbols/
@@ -168,7 +168,7 @@ fn partition(args: &[Value]) -> Result<TryClauses, Throw> {
                 });
             }
             Some("finally") => {
-                c.finally_body = list_elems(clause).into_iter().skip(1).collect();
+                c.finally_body = crate::eval::collect(clause).into_iter().skip(1).collect();
                 c.has_finally = true;
             }
             _ => c.body.push(clause.clone()),
@@ -226,9 +226,7 @@ pub fn eval_try(it: &mut Interp, args: &[Value], env: &Env) -> Result<Value, Thr
 
     // A tripped resource limit is uncatchable: skip catch AND finally (any
     // eval would re-trip immediately) and propagate it as-is.
-    if let Some(p) = &it.tripped {
-        return Err(Throw(p.clone()));
-    }
+    it.settle()?;
 
     // 2. Catch: run the FIRST matching handler if the body threw.
     if let Err(Throw(raw)) = &result {
@@ -246,9 +244,7 @@ pub fn eval_try(it: &mut Interp, args: &[Value], env: &Env) -> Result<Value, Thr
         // No matching clause: `result` stays the original Err and propagates.
     }
 
-    if let Some(p) = &it.tripped {
-        return Err(Throw(p.clone()));
-    }
+    it.settle()?;
 
     // 3. Finally: run unconditionally; value discarded, errors in it propagate.
     if clauses.has_finally {
@@ -295,17 +291,6 @@ fn clause_head(v: &Value) -> Option<&'static str> {
         }
     }
     None
-}
-
-/// Collect a proper cons list's elements.
-fn list_elems(v: &Value) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut cur = v;
-    while let Value::Cons(cell) = cur {
-        out.push(cell.0.clone());
-        cur = &cell.1;
-    }
-    out
 }
 
 #[cfg(test)]

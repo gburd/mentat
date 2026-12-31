@@ -6,7 +6,7 @@ use crate::env::Env;
 use crate::error::{throw_str, Throw};
 use crate::eval::Interp;
 use crate::symbol::Symbol;
-use crate::value::Value;
+use crate::value::{PrimClosure, Value};
 use gc::{Finalize, Gc, Trace};
 
 /// One arity clause: the raw parameter vector (so full destructuring works),
@@ -56,7 +56,7 @@ pub fn make_fn(args: &[Value], env: &Env) -> Result<Value, Throw> {
         Value::Cons(_) => {
             let mut arities = Vec::new();
             for clause in rest {
-                let items = list_to_vec(clause);
+                let items = crate::eval::collect(clause);
                 if items.is_empty() {
                     return Err(throw_str("fn arity clause requires a parameter list"));
                 }
@@ -108,12 +108,20 @@ pub fn apply(it: &mut Interp, callee: &Value, args: &[Value]) -> Result<Value, T
     it.enter_frame()?;
     let r = match callee {
         Value::Prim(p) => (p.0)(it, args),
-        Value::PrimClosure(p) => (p.f)(it, args),
+        Value::PrimClosure(p) => call_host(it, p, args),
         Value::Fn(closure) => apply_closure(it, closure, callee, args),
         _ => apply_other(it, callee, args),
     };
-    it.depth -= 1;
-    r
+    it.leave_apply(r)
+}
+
+#[inline(never)]
+fn call_host(it: &mut Interp, p: &PrimClosure, args: &[Value]) -> Result<Value, Throw> {
+    let f = p.f.borrow().clone();
+    match f {
+        Some(f) => f(it, args),
+        None => Err(throw_str(&format!("{}: its interpreter is gone", p.name))),
+    }
 }
 
 /// The non-fn callables (keyword/symbol/collection lookups, vars), out of
@@ -228,17 +236,6 @@ fn pick_arity(closure: &Closure, n: usize) -> Result<&Arity, Throw> {
 #[inline(never)]
 fn wrong_arity(n: usize) -> Throw {
     throw_str(&format!("wrong number of args ({n}) passed to fn"))
-}
-
-/// Collect a proper cons list into a Vec (stops at nil / improper tail).
-fn list_to_vec(list: &Value) -> Vec<Value> {
-    let mut out = Vec::new();
-    let mut cur = list;
-    while let Value::Cons(cell) = cur {
-        out.push(cell.0.clone());
-        cur = &cell.1;
-    }
-    out
 }
 
 #[cfg(test)]

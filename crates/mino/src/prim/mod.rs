@@ -1,5 +1,6 @@
 //! Primitive installation table. Ports the registration in `src/prim/install.c`.
 
+pub mod big;
 pub mod collections;
 pub mod numeric;
 pub mod reflection;

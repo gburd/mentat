@@ -15,10 +15,12 @@
 
 use crate::env::Env;
 use crate::eval::Interp;
-use crate::printer::print_str;
+use crate::printer::print_str_checked;
 use crate::symbol::Symbol;
 use crate::value::{Prim, PrimClosure, Value};
 use gc::Gc;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::error::Throw;
 pub use crate::value::PrimFn;
@@ -29,9 +31,15 @@ pub use crate::value::PrimFn;
 /// `{:mino/kind :eval/limit :mino/code "MLM001" :mino/data {:limit :steps|:heap|:depth ..}}`
 /// (a `try`/`catch` inside the script cannot swallow it).
 ///
-/// * `steps` — eval steps, plus one per element produced by a bulk prim.
+/// * `steps` — eval steps, plus one per element a bulk prim handles, plus one
+///   per [`NS_PER_STEP`](crate::work::NS_PER_STEP) nanoseconds of other native
+///   work (big numbers, comparing, hashing, printing, regexes), estimated and
+///   charged before it starts. With this limit or a check hook set, one native
+///   operation that would take over about half a second is refused.
 /// * `heap_bytes` — bytes charged BEFORE bulk allocations (`range`, `vec`,
-///   `into`, `concat`, `str`, print capture, ...), cumulative per eval.
+///   `into`, `concat`, `str`, print capture, ...), cumulative per eval. The
+///   eval may also hold at most three times this much on the
+///   garbage-collected heap, and garbage is collected at four times.
 /// * `depth` — nesting of eval + fn-application frames. This is what turns
 ///   runaway non-tail recursion into an error instead of a Rust stack
 ///   overflow (which aborts the whole process).
@@ -54,8 +62,8 @@ pub use crate::value::PrimFn;
 /// own frames): **2 MB stack: 300 debug / 1400 release; 8 MB stack: 1000
 /// debug / 5000 release.** [`Interpreter::sandboxed`] sets no limits.
 ///
-/// Out of scope here: deeply nested *data* (reader, printer, `=`, GC drop)
-/// still recurses without a depth check.
+/// Data nested deeper than [`MAX_DATA_DEPTH`](crate::depth::MAX_DATA_DEPTH) is
+/// an error where reading, printing or comparing it would recurse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Limits {
     pub steps: Option<u64>,
@@ -69,14 +77,56 @@ pub struct Limits {
 /// bundled library (`clojure.string`/`set`/`instant`, regex, atoms, and the
 /// `mino.store` EAVT store) loaded, ready to [`eval`](Interpreter::eval).
 pub struct Interpreter {
-    it: Interp,
+    /// `None` only while dropping.
+    it: Option<Interp>,
 }
+
+/// How many booted interpreters a thread keeps: one, and one for a transaction
+/// function run by a script.
+const POOL: usize = 2;
+
+thread_local! {
+    // Booting reads and evaluates the bundled libraries, which takes about a
+    // tenth of a second.
+    static BOOTED: std::cell::RefCell<Vec<Interp>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl Drop for Interpreter {
+    fn drop(&mut self) {
+        let Some(mut it) = self.it.take() else { return };
+        it.release_host_prims();
+        // Unwinding may have left it halfway through anything.
+        if !it.sandboxed || std::thread::panicking() {
+            return;
+        }
+        // An error means the thread is exiting.
+        let _ = BOOTED.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < POOL {
+                it.reset();
+                pool.push(it);
+            } else {
+                drop(it);
+            }
+            // The next script on this thread may be a long time coming.
+            if gc::allocated_bytes() > IDLE_HEAP {
+                gc::force_collect();
+            }
+        });
+    }
+}
+
+/// The heap, in bytes, above which a finished script's garbage is collected
+/// right away. Two booted interpreters take about half of this.
+const IDLE_HEAP: usize = 32 << 20;
 
 impl Interpreter {
     /// A fresh interpreter: primitives installed and all bundled Clojure libs
     /// (incl. `mino.store`) loaded.
     pub fn new() -> Self {
-        Interpreter { it: Interp::new() }
+        Interpreter {
+            it: Some(Interp::new()),
+        }
     }
 
     /// A fresh interpreter with NO host access: the filesystem prims
@@ -84,29 +134,37 @@ impl Interpreter {
     /// durable (path) `mino.store/open` throws, and `print`/`println`/`prn`
     /// output is captured (read it with [`take_output`](Interpreter::take_output)).
     /// No limits are set; the host decides via [`set_limits`](Interpreter::set_limits).
+    ///
+    /// The thread keeps finished sandboxed interpreters and hands them out
+    /// again, reset to their state after boot.
     pub fn sandboxed() -> Self {
+        // Thread-locals are destroyed in the reverse order of their first use,
+        // and the pool has to go before the collector's.
+        let _ = gc::allocated_bytes();
+        let booted = BOOTED.with(|pool| pool.borrow_mut().pop());
         Interpreter {
-            it: Interp::new_sandboxed(),
+            it: Some(booted.unwrap_or_else(Interp::new_sandboxed)),
         }
     }
 
     /// Set the resource limits applied to each subsequent top-level eval.
     pub fn set_limits(&mut self, limits: Limits) {
-        self.it.limits = limits;
+        self.interp().limits = limits;
     }
 
-    /// Called every 4096 eval steps and each time eval depth crosses a
-    /// multiple of 64. Returning Err aborts the current top-level eval with
+    /// Called about every 4096 eval steps (native work counts, see [`Limits`])
+    /// and each time eval depth crosses a multiple of 64. Returning Err aborts the current top-level eval with
     /// that Throw's message (uncatchable, like a limit). Use it for host
     /// cancellation / wall-clock timeouts.
     pub fn set_check_hook(&mut self, hook: Box<dyn FnMut() -> Result<(), Throw>>) {
-        self.it.check_hook = Some(hook);
+        self.interp().check_hook = Some(hook);
     }
 
     /// Sandboxed interpreters capture print output instead of writing stdout.
     /// Returns and clears it (always `""` for a non-sandboxed interpreter).
     pub fn take_output(&mut self) -> String {
-        self.it.out.as_mut().map(std::mem::take).unwrap_or_default()
+        let out = self.interp().out.as_mut();
+        out.map(std::mem::take).unwrap_or_default()
     }
 
     /// Eval a source string (one or more forms) and return the value of the
@@ -114,20 +172,24 @@ impl Interpreter {
     /// (mino's `pr-str` of the diagnostic), via [`crate::error::Throw`]'s
     /// `Display`.
     pub fn eval(&mut self, src: &str) -> Result<Value, String> {
-        self.it.eval_str(src).map_err(|t| t.to_string())
+        self.run(|it| it.eval_str(src))
     }
 
     /// Eval a source string and return `pr-str` of the result — the EDN text
     /// that is this API's natural boundary type.
     pub fn eval_to_string(&mut self, src: &str) -> Result<String, String> {
-        self.eval(src).map(|v| print_str(&v))
+        self.run(|it| {
+            let v = it.eval_str(src)?;
+            print_str_checked(&v)
+        })
     }
 
     /// Run `f` on the underlying [`Interp`] as one top-level eval: a fresh
     /// step/heap budget covers everything `f` does. For a host that builds or
     /// reads [`Value`]s itself instead of going through source text.
     pub fn run<R>(&mut self, f: impl FnOnce(&mut Interp) -> Result<R, Throw>) -> Result<R, String> {
-        self.it.top_level(f).map_err(|t| t.to_string())
+        let it = self.interp();
+        it.top_level(f).map_err(|t| it.describe(&t))
     }
 
     /// Register a native primitive under `name`. A `ns/name` spelling binds a
@@ -162,10 +224,12 @@ impl Interpreter {
             _ => Symbol::plain(name),
         };
         let pc = PrimClosure {
-            f: Box::new(f),
+            f: RefCell::new(Some(Rc::new(f))),
             name: name.to_string(),
         };
-        self.root().set(sym, Value::PrimClosure(Gc::new(pc)));
+        let pc = Gc::new(pc);
+        self.interp().host_prims.push(pc.clone());
+        self.root().set(sym, Value::PrimClosure(pc));
     }
 
     /// Register a namespace alias so `alias/foo` resolves to `target/foo`.
@@ -183,11 +247,11 @@ impl Interpreter {
 
     /// The underlying [`Interp`], for hosts that need the lower-level API.
     pub fn interp(&mut self) -> &mut Interp {
-        &mut self.it
+        self.it.as_mut().expect("present until drop")
     }
 
-    fn root(&self) -> Env {
-        self.it.root.clone()
+    fn root(&mut self) -> Env {
+        self.interp().root.clone()
     }
 }
 
@@ -261,8 +325,6 @@ mod tests {
     fn register_prim_fn_captures_host_state() {
         // The capability the Mentat SQLite bridge needs: a prim closing over
         // mutable host state. Here a shared counter stands in for a Store.
-        use std::cell::RefCell;
-        use std::rc::Rc;
         let counter = Rc::new(RefCell::new(0i64));
         let mut it = Interpreter::new();
         let c1 = counter.clone();
