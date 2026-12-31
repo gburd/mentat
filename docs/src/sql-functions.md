@@ -78,14 +78,17 @@ two new entities claiming one unique value, or a write racing a many-to-one
 alteration can both commit and leave two live values. See "Transaction
 isolation" in `crates/pg/pg_mentat/sql/README.md`.
 
-Three things read the database before those locks are taken: a transaction
-function (`:db/fn`) while it builds its tx-data, `:db/retractEntity` when it
-lists the entity's datoms, and a lookup ref (`[:attr value]`) when it
-resolves. Under READ COMMITTED they can act on a value another transaction
-is changing: a tx-function increment that returns a plain assertion loses
-updates, and a write that races a `retractEntity` can survive it. Run
-read-modify-write through them at SERIALIZABLE (and retry on 40001), or
-have the tx-function return a `:db/cas`, which is compared after the locks.
+Everything a transaction reads to decide what to write, it reads under those
+locks: the entity a lookup ref (`[:attr value]`) or an upsert names, and the
+datoms a `:db/retractEntity` retracts (since 1.23.0). A transaction that calls
+a transaction function (`:db/fn`), or retracts a `:db/ident`, has the store to
+itself: it waits for the store's open transactions, and later ones wait for it.
+So a transaction function that reads a value and returns a plain assertion of
+a new one loses no update, as in Datomic. If one takes long, or your own
+transaction stays open after it, every other writer of the store waits.
+
+The transaction gets its id (`basis-t`) once it holds its locks. See
+[Transaction IDs](time-travel.md#transaction-ids) for the order that gives.
 
 ```sql
 SELECT mentat.t('[

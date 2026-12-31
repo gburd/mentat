@@ -15,20 +15,15 @@ accessors and autovacuum defaults described here is **1.4.0**.
 
 Each `mentat.t()` call does, regardless of batch size:
 
-1. Allocate a transaction id (`nextval` on the tx sequence) and insert
-   the `mentat.transactions` row + the `:db/txInstant` datom.
-2. Parse the EDN, resolve idents / tempids, validate constraints.
-3. Per **cardinality-one** datom, look up the current value to decide
-   assert / replace / skip.
+1. Parse the EDN and resolve idents and tempids.
+2. Lock what it writes and look up the current values, to resolve lookup refs
+   and upserts, check constraints, and decide assert / replace / skip: a few
+   SELECTs per touched type table, whatever the number of datoms.
+3. Draw a transaction id and insert the `mentat.transactions` row + the
+   `:db/txInstant` datom.
 4. Batch-insert the new datom rows (one INSERT per touched type table).
 
-Step 3 used to run a **9-way `UNION ALL`** probe per datom. As of 1.4.0
-it is a single indexed lookup on the one narrow table matching the
-value's type — a measured **~1.8× speedup** on a cardinality-one
-re-assertion workload (6.2 s → 3.4 s for 2000 calls in the project's
-microbenchmark).
-
-The residual per-call floor (~1–2 ms in that benchmark; higher under
+The per-call floor (~1–2 ms in the project's benchmark; higher under
 production latency and replication) is **tx allocation + the txInstant
 datom + savepoint setup**. It is *fixed per call*, so the way to amortize
 it is fewer, larger transactions — not smaller batches.

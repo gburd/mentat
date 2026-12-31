@@ -5,6 +5,56 @@
 -- pin search_path per DO block with pg_catalog.set_config and restore it, and
 -- never SET LOCAL search_path (scripts/pg/check-script-search-path.py).
 
+-- === pgw: transaction id sequences ===
+-- Transaction ids must be handed out in order (#412), so every store's
+-- partition_tx_seq gets CACHE 1.  ALTER SEQUENCE also throws away the ids that
+-- open sessions have cached: the next id is above every id handed out or cached.
+--
+-- It needs a lock that conflicts with each transaction that has drawn an id and
+-- is still open.  Each try takes all of them under a 1 ms lock_timeout, or lets
+-- go of what it got and tries again 50-150 ms later, so the upgrade never waits
+-- for a writer while it holds a lock another writer wants.  After 30 s it stops
+-- with SQLSTATE 55P03 and has changed nothing.  Once it has them, new writes wait
+-- until the upgrade commits, holding what they have read: nothing after this may
+-- lock a store's tables.  Add such locks to this block instead.
+DO $txseq$
+DECLARE
+    seq REGCLASS;
+    seqs REGCLASS[];
+    deadline TIMESTAMPTZ := pg_catalog.clock_timestamp() + INTERVAL '30 seconds';
+    old_timeout TEXT := pg_catalog.current_setting('lock_timeout');
+    old_path TEXT := pg_catalog.current_setting('search_path');
+BEGIN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
+    LOOP
+        BEGIN
+            PERFORM pg_catalog.set_config('lock_timeout', '1ms', true);
+            -- No store is made, dropped or renamed meanwhile.
+            LOCK TABLE mentat.stores IN SHARE MODE;
+            SELECT pg_catalog.array_agg(c.oid::regclass ORDER BY s.store_id) INTO seqs
+              FROM mentat.stores s
+              JOIN pg_namespace n ON n.nspname = s.schema_name
+              JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'partition_tx_seq'
+                             AND c.relkind = 'S'
+             WHERE s.schema_name = 'mentat' OR s.schema_name = 'mentat_' || s.store_name;
+            FOREACH seq IN ARRAY seqs LOOP
+                EXECUTE pg_catalog.format('ALTER SEQUENCE %s CACHE 1', seq);
+            END LOOP;
+            EXIT;
+        EXCEPTION WHEN lock_not_available THEN
+            IF pg_catalog.clock_timestamp() > deadline THEN
+                RAISE EXCEPTION USING ERRCODE = 'lock_not_available',
+                    MESSAGE = 'pg_mentat upgrade: the stores stayed busy for 30 seconds',
+                    HINT = 'A transaction that wrote to a store is still open. Run ALTER EXTENSION pg_mentat UPDATE again once it has ended.';
+            END IF;
+        END;
+        PERFORM pg_catalog.pg_sleep(0.05 + 0.1 * pg_catalog.random());
+    END LOOP;
+    PERFORM pg_catalog.set_config('lock_timeout', old_timeout, true);
+    PERFORM pg_catalog.set_config('search_path', old_path, true);
+END
+$txseq$;
+
 -- === pgw ===
 -- The write side.  Every function below is the definition a fresh install gets
 -- (src/upgrade_path_tests.rs compares them); its body runs when it is called,

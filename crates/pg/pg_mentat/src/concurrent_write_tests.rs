@@ -782,8 +782,156 @@ mod tests {
         assert!(snapshot.contains("excision-isolation"), "{snapshot}");
     }
 
+    const ORDER_SCHEMA: &str = "[{:db/ident :o/id :db/valueType :db.type/string \
+           :db/cardinality :db.cardinality/one :db/unique :db.unique/identity} \
+          {:db/ident :o/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+          {:db/ident :o/tag :db/valueType :db.type/string :db/cardinality :db.cardinality/many}]";
+
+    /// Two sessions take turns changing the same datoms (#412). Each change has
+    /// a larger tx than the one before it, so as-of any of them shows the values
+    /// at that point: one value of a cardinality-one attribute, and a tag that
+    /// comes and goes. In a store whose tx sequence still has the old CACHE 100
+    /// too, where each session used to hand out ids from its own block.
+    #[pg_test]
+    fn tx_ids_follow_the_order_of_changes() {
+        for cache in [1, 100] {
+            let Some(r) = Race::new("cw_txorder") else {
+                return;
+            };
+            let st = r.store.clone();
+            on(
+                "cw_a",
+                &format!("ALTER SEQUENCE mentat_{st}.partition_tx_seq CACHE {cache}"),
+            );
+            r.t("cw_a", ORDER_SCHEMA);
+            let e = tempid(&r.t("cw_b", "[{:db/id \"e\" :o/n 0}]"), "e");
+            let mut seen = Vec::new();
+            for i in 1..=6 {
+                let c = if i % 2 == 0 { "cw_a" } else { "cw_b" };
+                let op = if i % 2 == 0 { "retract" } else { "add" };
+                let report = r.t(
+                    c,
+                    &format!("[[:db/add {e} :o/n {i}] [:db/{op} {e} :o/tag \"t\"]]"),
+                );
+                seen.push((i, report["db-after"]["basis-t"].as_i64().expect("tx")));
+            }
+            let as_of = |tx: i64, attr: &str| {
+                get(
+                    "cw_a",
+                    &format!(
+                        "q('{st}', '[:find [?v ...] :where [{e} :o/{attr} ?v]]', \
+                           '{{\"asOf\": {tx}}}'::jsonb) -> 'result'"
+                    ),
+                )
+            };
+            let shown: Vec<_> = seen
+                .iter()
+                .map(|&(i, tx)| (i, as_of(tx, "n"), as_of(tx, "tag")))
+                .collect();
+            r.finish();
+            assert!(seen.windows(2).all(|w| w[0].1 < w[1].1), "{seen:?}");
+            for (i, n, tag) in shown {
+                assert_eq!(n, format!("[{i}]"), "CACHE {cache}");
+                assert_eq!(
+                    tag,
+                    if i % 2 == 0 { "[]" } else { "[\"t\"]" },
+                    "CACHE {cache}"
+                );
+            }
+        }
+    }
+
+    /// A retraction waits for an open assertion of the same value of a
+    /// cardinality-many attribute, then retracts it, with a larger tx. A second
+    /// value of the attribute doesn't wait.
+    #[pg_test]
+    fn writers_of_one_cardinality_many_value_wait() {
+        let Some(r) = Race::new("cw_many") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/n 0}]"), "e");
+        let add = |v: &str| format!("[[:db/add {e} :o/tag \"{v}\"]]");
+        let same = r.race(&add("x"), &format!("[[:db/retract {e} :o/tag \"x\"]]"));
+        let live = r.live("current_text", e, "o/tag");
+        let log = get(
+            "cw_a",
+            &format!(
+                "SELECT string_agg(added::text, ',' ORDER BY tx) \
+                   FROM mentat_{}.datoms_text_new WHERE e = {e}",
+                r.store
+            ),
+        );
+        let other = r.race(&add("y"), &add("z"));
+        r.finish();
+        assert_eq!(same, (true, String::new()), "the retraction waited");
+        assert!(live.is_empty(), "{live:?}");
+        assert_eq!(log, "true,false", "asserted, then retracted");
+        assert_eq!(other, (false, String::new()), "another value doesn't wait");
+    }
+
+    /// :db/retractEntity and lookup refs are resolved under the locks (#410):
+    /// a write that commits while a retractEntity waits is retracted too, and a
+    /// lookup ref to an entity retracted meanwhile names nothing.
+    #[pg_test]
+    fn retract_entity_and_lookup_refs_see_what_they_waited_for() {
+        let Some(r) = Race::new("cw_retent") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let write = "[[:db/add [:o/id \"r\"] :o/n 5] [:db/add [:o/id \"r\"] :o/tag \"t\"]]";
+        let retract = "[[:db/retractEntity [:o/id \"r\"]]]";
+        let mut seen = Vec::new();
+        for (a, b) in [(write, retract), (retract, write)] {
+            let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/id \"r\"}]"), "e");
+            let (waited, err) = r.race(a, b);
+            let left = get(
+                "cw_a",
+                &format!(
+                    "SELECT count(*) FROM mentat_{}.current_datoms WHERE e = {e}",
+                    r.store
+                ),
+            );
+            seen.push((waited, err, left));
+        }
+        r.finish();
+        assert_eq!(seen[0], (true, String::new(), "0".into()), "write first");
+        assert!(seen[1].0, "the write waited for the retraction");
+        assert!(seen[1].1.contains("lookup-ref-not-found"), "{}", seen[1].1);
+        assert_eq!(seen[1].2, "0", "retraction first");
+    }
+
+    /// A transaction function reads what it changes with no other writer
+    /// running (#410), so a read-modify-write that returns a plain assertion
+    /// loses no update.
+    #[cfg(feature = "script")]
+    #[pg_test]
+    fn transaction_functions_run_alone() {
+        let Some(r) = Race::new("cw_txfn") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        r.t(
+            "cw_a",
+            "[{:db/ident :o/inc :db/fn \"(fn [db id] \
+                (let [n (ffirst (mentat.store/q db \
+                          (quote [:find ?n :in $ ?id :where [?e :o/id ?id] [?e :o/n ?n]]) id))] \
+                  [[:db/add [:o/id id] :o/n (+ n 1)]]))\"}]",
+        );
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/id \"c\" :o/n 0}]"), "e");
+        let call = "[[:o/inc \"c\"]]";
+        let two = r.race(call, call);
+        let plain = r.race("[[:db/add [:o/id \"c\"] :o/n 10]]", call);
+        let live = r.live("current_long", e, "o/n");
+        r.finish();
+        assert_eq!(two, (true, String::new()));
+        assert_eq!(plain, (true, String::new()));
+        assert_eq!(live, vec!["11"], "0 + 1 + 1, then 10 + 1");
+    }
+
     /// The store key the repair computes in plpgsql is the transactor's: an
-    /// edn_t call holds it shared ("Mnt0" = 0x4d6e7430).
+    /// edn_t call holds it ("Mnt0" = 0x4d6e7430), in a mode the repair's
+    /// ExclusiveLock conflicts with.
     #[pg_test]
     fn store_key_in_sql_matches_the_transactor() {
         crate::ensure_extension_loaded();
@@ -796,7 +944,7 @@ mod tests {
         .unwrap()
         .unwrap();
         let (ns, h) = crate::functions::write_locks::store_key(0);
-        assert_eq!(held, format!("{ns:x} {h:x} ShareLock"));
+        assert_eq!(held, format!("{ns:x} {h:x} RowShareLock"));
         // The repair's computation, from the function's source.
         let src = include_str!("../sql/32_moved_idents.sql");
         let a = src.find("        h := 2166136261;").unwrap();
@@ -813,7 +961,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(mine, format!("{ns:x} {h:x}"), "the key edn_t took shared");
+        assert_eq!(mine, format!("{ns:x} {h:x}"), "the key edn_t took");
         for sid in [1_i64, 7, 1 << 40, -1] {
             let block = format!(
                 "DO $d$ DECLARE sid BIGINT := {sid}; h BIGINT; BEGIN {} \
@@ -872,7 +1020,8 @@ mod tests {
     }
 
     /// One transaction's keys, in one backend (a pgrx test is one transaction,
-    /// so counts are deltas): each written attribute shared, each cardinality-one
+    /// so counts are deltas): each written attribute ROW EXCLUSIVE (which writers
+    /// don't conflict on), each cardinality-one
     /// (e, a) and unique value exclusive. Over the budget (max_locks_per_transaction
     /// per-value keys) the attributes are locked exclusive instead, and the
     /// transaction still commits.
@@ -891,7 +1040,8 @@ mod tests {
         assert_eq!(
             gained(&before),
             vec![
-                "4d6e7431 ShareLock +2",
+                "4d6e7430 RowShareLock +1",
+                "4d6e7431 RowExclusiveLock +2",
                 "4d6e7432 ExclusiveLock +1",
                 "4d6e7433 ExclusiveLock +2"
             ]

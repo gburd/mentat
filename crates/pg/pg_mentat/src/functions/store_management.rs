@@ -1,4 +1,5 @@
 use crate::error::MentatError;
+use crate::functions::write_locks::{lock_store, StoreUse};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::JsonB;
@@ -124,23 +125,22 @@ fn get_store_schema(store_name: &str) -> Result<Option<String>, pgrx::spi::SpiEr
     })
 }
 
-/// Create or bump the store's row in mentat.cache_generation, so every
-/// backend reloads its schema cache for that name.
-/// Take the store's write key (`write_locks::lock_store`) before its
-/// `cache_generation` row, the order `edn_t` and `repair_moved_idents` use, so
-/// this can't deadlock with a repair queued behind a writer. A store that isn't
-/// registered (yet) has no writers to order against.
+/// Wait for the store's open writers and hold off new ones, before its tables
+/// go or move: a writer that comes second then finds no such store, instead of
+/// deadlocking on them. A store that isn't registered has no writers.
 fn lock_store_by_name(store_name: &str) -> Result<(), pgrx::spi::SpiError> {
     // An aggregate always returns a row (NULL when the store isn't there).
     if let Some(id) = Spi::get_one_with_args::<i64>(
         "SELECT pg_catalog.min(store_id) FROM mentat.stores WHERE store_name = $1",
         &[DatumWithOid::from(store_name)],
     )? {
-        crate::functions::write_locks::lock_store(id);
+        lock_store(id, StoreUse::Whole);
     }
     Ok(())
 }
 
+/// Create or bump the store's row in mentat.cache_generation, so every
+/// backend reloads its schema cache for that name.
 fn bump_generation(store_name: &str) -> Result<(), pgrx::spi::SpiError> {
     Spi::run_with_args(
         "INSERT INTO mentat.cache_generation (store_name, gen) VALUES ($1, 1) \

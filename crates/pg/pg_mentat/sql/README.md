@@ -210,11 +210,12 @@ live values, `:db/cas` compares and swaps atomically, a `:db/unique` value
 ends up on one entity, and a schema alteration to `:db.cardinality/one` or
 `:db/unique` can't race a write to the attribute. The transactor takes
 transaction-scoped advisory locks before it reads (`pg_locks` shows them as
-`locktype = 'advisory'`, `objsubid = 2`, `classid` 1299084337 to 1299084339);
+`locktype = 'advisory'`, `objsubid = 2`, `classid` 1299084337 to 1299084340);
 a second writer of the same value waits for the first to commit. Each call
-first takes its store's key (`classid` 1299084336) shared, which no other
-writer conflicts with; `mentat.repair_moved_idents` takes it exclusive, so
-the store's writers wait for the repair to commit. Under READ
+first takes its store's key (`classid` 1299084336), in a mode that writers of
+data don't conflict on; `mentat.repair_moved_idents`, `mentat_excise`, a
+transaction that calls a transaction function, and one that retracts a
+`:db/ident` take it exclusive, so the store's writers wait for them. Under READ
 COMMITTED it then sees the first writer's value: it replaces it, or its cas
 fails. Under SERIALIZABLE, PostgreSQL may abort it with a serialization
 failure instead (SQLSTATE 40001); retry the transaction.
@@ -226,21 +227,14 @@ two first assertions of one attribute on one entity, two new entities
 claiming one unique value, or a write racing a many-to-one alteration can
 both commit, and leave two live values.
 
-The locks are taken after three reads, so they don't cover them: a
-transaction function (`:db/fn`) reads the database while it builds its
-tx-data, `:db/retractEntity` reads the entity's datoms to retract them, and
-a lookup ref (`[:attr value]`) resolves to an entity. Under READ COMMITTED
-each can act on a value another transaction is changing. A tx-function that
-reads a counter and returns a plain assertion of the incremented value
-loses updates when two run at once, and a write committed while a
-`retractEntity` waits can survive it. Run read-modify-write through these
-at SERIALIZABLE and retry serialization failures, or have the tx-function
-return a `:db/cas`: the cas is compared after the locks, so the second of
-two racing increments fails instead of overwriting the first.
+Whatever a transaction reads to decide what to write, it reads under those
+locks, and it draws its transaction id once it holds them all. So the ids of
+one datom's changes follow their order (`docs/src/time-travel.md`). The rules
+are in `src/functions/write_locks.rs`.
 
 Schema changes on one store run one transaction at a time: an `edn_t` call
-that installs or alters an attribute first locks the store's row in
-`mentat.cache_generation`, and holds it until the transaction ends. A
+that installs or alters an attribute takes the store's key in a mode that
+other schema changes conflict with, and holds it until the transaction ends. A
 transaction that makes several `edn_t` calls should install its schema in
 the first one. Then two such transactions can't deadlock: the second waits
 at its first call, before it has locked anything. One that writes data and

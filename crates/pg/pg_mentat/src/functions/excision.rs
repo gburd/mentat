@@ -3,6 +3,7 @@ use pgrx::spi::Spi;
 use serde_json::json;
 
 use crate::functions::store_management::get_schema_for_store;
+use crate::functions::write_locks::{lock_store, StoreUse};
 
 /// Permanently excise (delete) entities from the database.
 ///
@@ -61,10 +62,8 @@ fn excise_internal(
         .into());
     }
     // Wait for every open writer of the store and hold off new ones: what one of
-    // them wrote on an excised entity must be deleted too. Before the generation
-    // row below, as edn_t and repair_moved_idents order them, so an excise can't
-    // deadlock with a queued repair.
-    crate::functions::write_locks::lock_store_exclusive(store_id);
+    // them wrote on an excised entity must be deleted too.
+    lock_store(store_id, StoreUse::Whole);
 
     // Check each entity: reject schema entities and verify partition allows excision
     for &eid in entity_ids {

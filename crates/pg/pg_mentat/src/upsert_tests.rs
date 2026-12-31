@@ -491,4 +491,36 @@ mod tests {
         }
         Spi::run("SELECT drop_store('up_move_s')").expect("drop_store");
     }
+    /// An identity attribute of type ref upserts when its value is a tempid that
+    /// upserts itself, as on the embedded engine, however long the chain.
+    #[pg_test]
+    fn upsert_through_a_ref_valued_identity() {
+        setup();
+        let t = |edn: &str| -> serde_json::Value {
+            let r = Spi::get_one_with_args::<String>("SELECT edn_t($1)", &[edn.into()])
+                .expect(edn)
+                .expect(edn);
+            serde_json::from_str(&r).expect("report")
+        };
+        t(
+            "[{:db/ident :ur/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+              :db/unique :db.unique/identity} \
+             {:db/ident :ur/acct :db/valueType :db.type/ref :db/cardinality :db.cardinality/one \
+              :db/unique :db.unique/identity} \
+             {:db/ident :ur/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        );
+        let load = |n: i64| {
+            t(&format!(
+                "[{{:db/id \"c\" :ur/acct \"b\" :ur/n {n}}} {{:db/id \"b\" :ur/acct \"a\"}} \
+                  {{:db/id \"a\" :ur/id \"A\"}}]"
+            ))
+        };
+        let (first, second) = (load(1), load(2));
+        assert_eq!(
+            first["tempids"], second["tempids"],
+            "the same three entities"
+        );
+        assert_eq!(second["datoms_asserted"], 1, "{second}");
+        assert_eq!(second["datoms_retracted"], 1, "{second}");
+    }
 }

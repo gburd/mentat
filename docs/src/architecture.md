@@ -193,7 +193,7 @@ Transaction processing (`pg_mentat/src/functions/transact.rs`) follows these ste
 
 ```
 EDN tx data --> Parse --> Schema detect --> Tempid allocate -->
-  Type route --> Upsert resolve --> Insert/Retract --> Commit
+  Lock and resolve --> Tx ID --> Type route --> Insert/Retract --> Commit
 ```
 
 ### Steps in Detail
@@ -202,19 +202,15 @@ EDN tx data --> Parse --> Schema detect --> Tempid allocate -->
 
 2. **Schema detection** -- operations targeting schema attributes (`:db/ident`, `:db/valueType`, etc.) are identified; these will update the schema table and invalidate caches
 
-3. **Transaction ID allocation** -- a new transaction ID is obtained from the `mentat.transactions` sequence
+3. **Tempid allocation** -- string tempids (`"tempid-1"`) are mapped to freshly allocated entity IDs from the partition sequence
 
-4. **Tempid resolution** -- string tempids (`"tempid-1"`) are mapped to freshly allocated entity IDs from the partition sequence
+4. **Locking and resolution** -- under advisory locks on what the transaction writes and looks up: lookup refs like `[:person/email "alice@example.com"]` and `:db.unique/identity` upserts are resolved to entities, `:db/retractEntity` is expanded, `:db.fn/cas` compares the current value, and the constraints are checked
 
-5. **Lookup ref resolution** -- lookup refs like `[:person/email "alice@example.com"]` are resolved to entity IDs
+5. **Transaction ID allocation** -- with every lock held, the transaction ID is drawn from the store's `partition_tx_seq`
 
-6. **Upsert handling** -- for attributes with `:db/unique :db.unique/identity`, existing entities are found and reused rather than creating duplicates
+6. **Type routing** -- each datom is inserted into the appropriate narrow table based on the attribute's value type
 
-7. **Type routing** -- each datom is inserted into the appropriate narrow table based on the attribute's value type
-
-8. **CAS validation** -- `:db.fn/cas` operations verify the current value matches the expected value before asserting the new value
-
-9. **Commit** -- the transaction record is written to `mentat.transactions`; if schema changed, the cache generation counter is bumped
+7. **Commit** -- the transaction record is written to `mentat.transactions`; if schema changed, the cache generation counter is bumped
 
 ### Speculative Transactions
 
