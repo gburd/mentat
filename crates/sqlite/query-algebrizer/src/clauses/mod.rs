@@ -177,6 +177,10 @@ pub struct ConjoiningClauses {
     /// Usually that state should be represented by `ValueTypeSet::Any`.
     pub known_types: BTreeMap<Variable, ValueTypeSet>,
 
+    /// Types that a variable has by one clause and can't have because of an `or-join`, if any.  A
+    /// comparison that needs one of them has no rows, but it isn't an error.
+    ruled_out_types: BTreeMap<Variable, ValueTypeSet>,
+
     /// A mapping, similar to `column_bindings`, but used to pull type tags out of the store at runtime.
     /// If a var isn't unit in `known_types`, it should be present here.
     pub extracted_types: BTreeMap<Variable, QualifiedAlias>,
@@ -297,6 +301,7 @@ impl Default for ConjoiningClauses {
             column_bindings: BTreeMap::new(),
             value_bindings: BTreeMap::new(),
             known_types: BTreeMap::new(),
+            ruled_out_types: BTreeMap::new(),
             extracted_types: BTreeMap::new(),
             untyped_columns: vec![],
             temporal: None,
@@ -395,6 +400,7 @@ impl ConjoiningClauses {
             input_variables: self.input_variables.clone(),
             value_bindings: self.value_bindings.clone(),
             known_types: self.known_types.clone(),
+            ruled_out_types: self.ruled_out_types.clone(),
             extracted_types: self.extracted_types.clone(),
             required_types: self.required_types.clone(),
             temporal: self.temporal,
@@ -412,6 +418,7 @@ impl ConjoiningClauses {
             input_variables: self.input_variables.intersection(vars).cloned().collect(),
             value_bindings: self.value_bindings.with_intersected_keys(vars),
             known_types: self.known_types.with_intersected_keys(vars),
+            ruled_out_types: self.ruled_out_types.with_intersected_keys(vars),
             extracted_types: self.extracted_types.with_intersected_keys(vars),
             required_types: self.required_types.with_intersected_keys(vars),
             temporal: self.temporal,

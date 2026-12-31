@@ -331,6 +331,39 @@ fn or_join_with_an_arm_of_the_wrong_type() {
     );
 }
 
+/// A comparison with a value of the wrong type is an error only if no clause lets the variable have
+/// a right one: here it has no rows.
+#[test]
+fn comparison_with_a_type_that_another_clause_rules_out() {
+    let s = setup();
+    let long_or_string = "(or [?e :v/l ?v] [?e :v/s ?v])";
+    let string = "(or [_ :v/s ?v] (and [_ :v/s ?v] [_ :v/l _]))";
+    let no_long = "(and [_ :v/l ?v] [(like ?v \"a%\")])";
+    let query = |find: &str, clauses: &str| format!("[:find {find} :where {clauses}]");
+    for clauses in [
+        format!("(or-join [?v] [_ :v/s ?v] {no_long}) [(!= ?v 5)]"),
+        format!("(or-join [?v] {no_long} [_ :v/s ?v]) [(!= ?v 5)]"),
+        format!("{long_or_string} {string} [(!= ?v 5)]"),
+        format!("(or-join [?v] (and {long_or_string} {string}) [_ :v/s ?v]) [(!= ?v 5)]"),
+    ] {
+        expect(&s, &query("[?v ...]", &clauses), &[]);
+    }
+    let not = format!("[?e :v/id ?i] {long_or_string} {string} (not [(< ?v 5)])");
+    expect(&s, &query("[?i ...]", &not), &["one"]);
+    // The type that is ruled out isn't one the results can have.
+    let sum = "(or-join [?v] [_ :v/l ?v] (and [_ :v/r ?v] [(like ?v \"a%\")]))";
+    expect(&s, &query("(sum ?v) .", sum), &["6"]);
+    for clauses in [
+        "[_ :v/s ?v]",
+        string,
+        "(or-join [?v] [_ :v/s ?v] [_ :v/k ?v])",
+    ] {
+        let e = s.q_once(&query("?v", &format!("{clauses} [(!= ?v 5)]")), None);
+        let e = e.expect_err("no clause lets ?v be a number").to_string();
+        assert!(e.contains("invalid argument"), "{e}");
+    }
+}
+
 /// An `or-join` arm that finds values of any type reads the type from its own table, also if the
 /// query around it knows a column with the type.
 #[test]

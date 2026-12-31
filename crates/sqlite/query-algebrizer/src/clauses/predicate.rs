@@ -141,11 +141,29 @@ impl ConjoiningClauses {
         }
     }
 
-    fn potential_types(&self, schema: &Schema, fn_arg: &FnArg) -> Result<ValueTypeSet> {
-        match fn_arg {
-            FnArg::Variable(ref v) => Ok(self.known_type_set(v)),
-            _ => fn_arg.potential_types(schema),
+    /// Those of the `supported` types that an argument of a comparison can have.  None is an error,
+    /// unless a clause gives the variable one that another clause rules out.
+    fn types_for_comparison(
+        &self,
+        schema: &Schema,
+        operator: &PlainSymbol,
+        position: usize,
+        arg: &FnArg,
+        supported: ValueTypeSet,
+    ) -> Result<ValueTypeSet> {
+        let (types, ruled_out) = match arg {
+            FnArg::Variable(ref v) => (self.known_type_set(v), self.ruled_out_types.get(v)),
+            _ => (arg.potential_types(schema)?, None),
+        };
+        let types = types.intersection(supported);
+        if types.is_empty() && ruled_out.map_or(true, |t| t.is_disjoint(supported)) {
+            bail!(AlgebrizerError::InvalidArgumentType(
+                operator.clone(),
+                supported,
+                position
+            ));
         }
+        Ok(types)
     }
 
     /// Apply a type annotation, which is a construct like a predicate that constrains the argument
@@ -192,27 +210,9 @@ impl ConjoiningClauses {
         // The types we're handling here must be the intersection of the possible types of the arguments,
         // the known types of any variables, and the types supported by our inequality operators.
         let supported_types = comparison.supported_types();
-        let mut left_types = self
-            .potential_types(known.schema, &left)?
-            .intersection(supported_types);
-        if left_types.is_empty() {
-            bail!(AlgebrizerError::InvalidArgumentType(
-                predicate.operator,
-                supported_types,
-                0
-            ));
-        }
-
-        let mut right_types = self
-            .potential_types(known.schema, &right)?
-            .intersection(supported_types);
-        if right_types.is_empty() {
-            bail!(AlgebrizerError::InvalidArgumentType(
-                predicate.operator,
-                supported_types,
-                1
-            ));
-        }
+        let (op, schema) = (&predicate.operator, known.schema);
+        let mut left_types = self.types_for_comparison(schema, op, 0, &left, supported_types)?;
+        let mut right_types = self.types_for_comparison(schema, op, 1, &right, supported_types)?;
 
         // We would like to allow longs to compare to doubles.
         // Do this by expanding the type sets. `resolve_numeric_argument` will

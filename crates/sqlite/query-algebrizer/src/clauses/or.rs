@@ -606,6 +606,8 @@ impl ConjoiningClauses {
 
         let mut acc = Vec::with_capacity(join_clauses.len());
         let mut empty_because: Option<EmptyBecause> = None;
+        // The types of the variables by the clauses so far, and by any arm.
+        let mut all_types = template.known_types.clone();
 
         for clause in join_clauses.into_iter() {
             let mut receptacle = template.make_receptacle();
@@ -623,6 +625,16 @@ impl ConjoiningClauses {
                 receptacle.expand_column_bindings();
                 receptacle.prune_extracted_types();
                 receptacle.process_required_types()?;
+                for var in &projected {
+                    for types in [&receptacle.known_types, &receptacle.ruled_out_types] {
+                        if let Some(types) = types.get(var) {
+                            let all = all_types
+                                .entry(var.clone())
+                                .or_insert_with(ValueTypeSet::none);
+                            *all = all.union(*types);
+                        }
+                    }
+                }
                 // An arm that a required type rules out turns out to be empty only now.  In the
                 // UNION it would be a SELECT with LIMIT 0, which SQL applies to the whole UNION.
                 if receptacle.is_known_empty() {
@@ -735,6 +747,13 @@ impl ConjoiningClauses {
         }
         self.from.push(SourceAlias(table, alias));
         self.narrow_types(types);
+        for (var, types) in all_types {
+            let ruled_out = self
+                .ruled_out_types
+                .entry(var)
+                .or_insert_with(ValueTypeSet::none);
+            *ruled_out = ruled_out.union(types);
+        }
         Ok(())
     }
 }
