@@ -171,17 +171,7 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
     let has = |name: &str| tables.contains(name);
     let path = conn.path().unwrap_or_default();
     let has_names = has("datoms") && has("timelined_transactions");
-    let has_store = has_names
-        && conn.query_row(
-            "SELECT count(*) = 12 FROM
-                 (SELECT 1 FROM pragma_table_info('datoms')
-                   WHERE name IN ('e', 'a', 'v', 'tx', 'value_type_tag')
-                  UNION ALL
-                  SELECT 1 FROM pragma_table_info('timelined_transactions')
-                   WHERE name IN ('e', 'a', 'v', 'tx', 'added', 'value_type_tag', 'timeline'))",
-            [],
-            |row| row.get(0),
-        )?;
+    let has_store = has_names && has_store_columns(conn)?;
     Ok(if version == 0 && has_store {
         // SQLite's `.dump` leaves user_version out.
         Some(format!(
@@ -223,6 +213,22 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
     } else {
         None
     })
+}
+
+/// Whether the tables `datoms` and `timelined_transactions` have the columns of a store.  Every
+/// `open` asks, and preparing a statement with the columns is much faster than `pragma_table_info`.
+fn has_store_columns(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let columns = conn.prepare(
+        "SELECT d.e, d.a, d.v, d.tx, d.value_type_tag,
+                t.e, t.a, t.v, t.tx, t.added, t.value_type_tag, t.timeline
+         FROM datoms AS d, timelined_transactions AS t",
+    );
+    match columns {
+        Ok(_) => Ok(true),
+        // "no such column".  Other errors say that the file can't be read.
+        Err(rusqlite::Error::SqlInputError { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// WAL size (bytes) past which a writer tries to restart the log after commit:
