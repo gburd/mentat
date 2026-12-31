@@ -135,6 +135,26 @@ mod tests {
         assert_eq!(down[":l/friend"][0][":l/name"], "bob");
     }
 
+    /// Bob is ann's friend, and she is his boss: two recursions reach him in
+    /// one step, each with steps left that the other has used.
+    #[pg_test]
+    fn an_entity_is_pulled_as_deep_as_each_way_to_it_allows() {
+        let [a, b, c, d, _] = setup();
+        let cid = json!({":db/id": c, ":l/name": "cid"});
+        let mut cid_and_dee = cid.clone();
+        cid_and_dee[":l/_boss"] = json!([{":db/id": d, ":l/name": ":dee"}]);
+        assert_eq!(
+            pull("[:l/name {:l/_boss 2} {:l/friend 1}]", &[a], false),
+            [json!({
+                ":db/id": a,
+                ":l/name": "ann",
+                ":l/_boss": [{":db/id": b, ":l/name": "bob", ":l/_boss": [cid],
+                              ":l/friend": [{":db/id": a}]}],
+                ":l/friend": [{":db/id": b, ":l/name": "bob", ":l/_boss": [cid_and_dee]}]
+            })]
+        );
+    }
+
     /// An unbounded recursion that is too deep is an error, not a cut-off
     /// answer.
     #[pg_test]

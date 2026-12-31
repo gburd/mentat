@@ -579,7 +579,10 @@ impl<'p> Puller<'p> {
                     None => patterns.push((d.pattern, vec![d.entity])),
                 }
             }
-            for (pattern, ids) in patterns {
+            for (pattern, mut ids) in patterns {
+                // An entity is here once for each depth it is asked for with.
+                ids.sort_unstable();
+                ids.dedup();
                 self.read_forward(client, pattern, &ids)?;
                 self.read_reverse(client, pattern, &ids)?;
             }
