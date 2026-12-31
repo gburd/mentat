@@ -373,6 +373,73 @@ mod tests {
         Spi::run("RESET ROLE").expect("reset role");
     }
 
+    // ---- pg_terminate_backend ends only the session it names ----
+
+    /// End a session inside a script and inside a transaction function. Its
+    /// exit must be an orderly one: a backend that aborts makes the postmaster
+    /// restart the server, which would also end the session of this test.
+    /// Skipped (passes) without dblink.
+    #[pg_test]
+    fn ending_a_session_inside_a_script_leaves_the_others_connected() {
+        crate::ensure_extension_loaded();
+        let available = "SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'dblink')";
+        if Spi::get_one::<bool>(available) != Ok(Some(true)) {
+            return;
+        }
+        Spi::run("CREATE EXTENSION IF NOT EXISTS dblink").expect("dblink");
+        let install = r#"DO $do$ BEGIN PERFORM edn_t(
+            '[{:db/ident :kill/me :db/fn "(fn [db] (loop [] (recur)))"}]'); END $do$"#;
+        for (prepare, spin) in [
+            (
+                "SET LOCAL application_name = 'kill'",
+                "SELECT edn_eval('(loop [] (recur))')",
+            ),
+            (install, "SELECT edn_t('[[:kill/me]]')"),
+        ] {
+            Spi::run(
+                "SELECT dblink_connect('kill', pg_catalog.format('dbname=%s port=%s host=%s', \
+                   current_database(), current_setting('port'), \
+                   split_part(current_setting('unix_socket_directories'), ',', 1)))",
+            )
+            .expect("connect");
+            let on = |sql: &str| {
+                Spi::run_with_args("SELECT dblink_exec('kill', $1)", &[sql.into()])
+                    .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            };
+            on("BEGIN");
+            on("SET LOCAL mentat.script_max_steps = 2000000000");
+            on(prepare);
+            Spi::run_with_args("SELECT dblink_send_query('kill', $1)", &[spin.into()]).expect(spin);
+            // The transaction would see the first round's sessions again.
+            Spi::run("SELECT pg_sleep(0.5), pg_stat_clear_snapshot()").expect("sleep");
+            let pid = Spi::get_one_with_args::<i32>(
+                "SELECT pid FROM pg_stat_activity \
+                 WHERE query = $1 AND state = 'active' AND datname = current_database()",
+                &[spin.into()],
+            );
+            let pid = pid
+                .expect("spi")
+                .unwrap_or_else(|| panic!("not running: {spin}"));
+            Spi::run(&format!("SELECT pg_terminate_backend({pid})")).expect("terminate");
+            Spi::run("SELECT FROM dblink_get_result('kill', false) AS t(r TEXT)").expect("result");
+            let error = Spi::get_one::<String>("SELECT dblink_error_message('kill')")
+                .expect("spi")
+                .unwrap_or_default();
+            assert!(
+                error.contains("due to administrator command"),
+                "{spin}: {error}"
+            );
+            Spi::run("SELECT dblink_disconnect('kill')").expect("disconnect");
+            // The session reports the error before it exits, or aborts.
+            let exited = (0..100).any(|_| {
+                Spi::run("SELECT pg_sleep(0.1), pg_stat_clear_snapshot()").expect("sleep");
+                let left = format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}");
+                Spi::get_one::<i64>(&left) == Ok(Some(0))
+            });
+            assert!(exited, "{spin}: still there");
+        }
+    }
+
     // ---- statement_timeout still applies, via the interrupt hook ----
 
     /// A superuser raises the step limit past reach, sets a short
