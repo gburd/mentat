@@ -200,15 +200,13 @@ impl MentatStoring for DuckStoring<'_> {
                     SqlValue::Integer(tag.into()),
                 ]);
             }
-            // The VALUES list can't carry the store's UNION type for `v`, so
-            // compare through the same member: cast the probe into it.
+            // A column of a VALUES list has one type, so make every value the store's UNION.
             let sql = format!(
                 "WITH t(search_id, a, v, value_type_tag) AS (VALUES {}) \
                  SELECT t.search_id, d.e FROM t, all_datoms AS d \
                  WHERE d.index_avet AND d.a = t.a AND d.value_type_tag = t.value_type_tag \
-                   AND d.v = t.v::{}",
-                values(per, chunk.len()),
-                schema::VALUE_TYPE
+                   AND d.v = t.v",
+                vec![format!("(?, ?, ?::{}, ?)", schema::VALUE_TYPE); chunk.len()].join(", ")
             );
             let rows = self
                 .conn

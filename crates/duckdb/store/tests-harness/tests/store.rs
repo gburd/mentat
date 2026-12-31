@@ -1131,6 +1131,39 @@ fn tempids_that_share_a_new_identity_value_are_one_entity() {
     assert_eq!(r.tempids["x"], r.tempids["y"]);
 }
 
+/// One transaction can look up identity values of several types.
+#[test]
+fn identity_values_of_several_types() {
+    let c = Connection::open_in_memory().unwrap();
+    let s = seeded(&c);
+    s.transact(
+        r#"[{:db/ident :i/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity :db/index true}
+            {:db/ident :i/k :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity :db/index true}
+            {:db/ident :i/d :db/valueType :db.type/double :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity :db/index true}
+            {:db/ident :i/u :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity :db/index true}
+            {:db/ident :i/r :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}]"#,
+    )
+    .unwrap();
+    let all = r#"{:db/id "x" :person/name "Alice" :i/n 3 :i/k :k/a :i/d 3.0
+                  :i/u #uuid "11111111-1111-4111-8111-111111111111"}"#;
+    let x = s.transact(&format!("[{all}]")).unwrap().tempids["x"];
+    assert_eq!(s.transact(&format!("[{all}]")).unwrap().tempids["x"], x);
+    let r = s
+        .transact(
+            r#"[{:db/id "a" :i/n 3 :i/r [:person/name "Alice"]} {:db/id "b" :i/d 3.0}
+                {:db/id "c" :i/k :k/a} [:db/add [:i/n 3] :person/age 5]
+                {:db/id "d" :i/u #uuid "11111111-1111-4111-8111-111111111111"}
+                {:db/id "new" :i/n 4 :i/d 4.0}]"#,
+        )
+        .unwrap();
+    assert_eq!(["a", "b", "c", "d"].map(|t| r.tempids[t]), [x; 4]);
+    assert_ne!(r.tempids["new"], x);
+}
+
 /// A transaction that fails after its datoms are written (a unique attribute needs :db/index)
 /// leaves nothing, and its id goes to the next one.
 #[test]

@@ -482,18 +482,13 @@ where
                 }
             }
         }
-        // One value type per resolve_avs call: DuckDB's VALUES list can't mix
-        // types in one column.
-        let mut by_type: BTreeMap<ValueType, Vec<&AVPair>> = BTreeMap::new();
-        for (av, _, _) in &held {
-            if !holders.contains_key(av) {
-                by_type.entry(av.1.value_type()).or_default().push(av);
-            }
-        }
-        for avs in by_type.values() {
-            for (&av, &e) in self.store.resolve_avs(&avs[..])?.iter() {
-                holders.insert(av.clone(), e);
-            }
+        let others: Vec<&AVPair> = held
+            .iter()
+            .map(|(av, ..)| av)
+            .filter(|av| !holders.contains_key(av))
+            .collect();
+        for (&av, &e) in self.store.resolve_avs(&others)?.iter() {
+            holders.insert(av.clone(), e);
         }
         for (av @ (a, v), attribute, e) in &held {
             let Some(&holder) = holders.get(av) else {
