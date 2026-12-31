@@ -81,6 +81,70 @@ mod tests {
         assert!(e.contains("must be a JSON array"), "{e}");
     }
 
+    /// Each tag gives a value of its type, and nothing else.
+    #[test]
+    fn test_tagged_inputs() {
+        let mut s = store();
+        let types = "string keyword instant uuid double bytes";
+        for ty in types.split(' ') {
+            s.transact(&format!(
+                "[{{:db/ident :t/{ty} :db/valueType :db.type/{ty} :db/cardinality :db.cardinality/one}}]"
+            ))
+            .unwrap();
+        }
+        s.transact(
+            r#"[{:t/string ":bob" :t/keyword :bob :t/instant #inst "2024-01-15T10:20:00Z"
+                 :t/uuid #uuid "550e8400-e29b-41d4-a716-446655440000" :t/double 2.5 :t/bytes #bytes 0a0b}]"#,
+        )
+        .unwrap();
+        let found = |ty: &str, input: Json| {
+            let q = format!("[:find ?e :in ?v :where [?e :t/{ty} ?v]]");
+            let (i, _) = opts(&s, &q, json!({ "inputs": [input] }))?;
+            s.q_once(&q, i).into_rel_result().map(|r| r.row_count())
+        };
+        for (ty, tag, v) in [
+            ("string", "string", json!(":bob")),
+            ("keyword", "keyword", json!(":bob")),
+            ("instant", "inst", json!(1_705_314_000_000_000_i64)),
+            (
+                "uuid",
+                "uuid",
+                json!("550e8400-e29b-41d4-a716-446655440000"),
+            ),
+            ("double", "double", json!(2.5)),
+            ("bytes", "bytes", json!("0a0b")),
+        ] {
+            assert_eq!(
+                found(ty, json!({"_t": tag, "v": v})).unwrap(),
+                1,
+                "{tag} {v}"
+            );
+        }
+        for v in ["NaN", "Infinity", "-Infinity"] {
+            let q = "[:find ?e :in ?v :where [?e :t/double ?v]]";
+            opts(&s, q, json!({"inputs": [{"_t": "double", "v": v}]})).expect(v);
+        }
+        assert_eq!(found("string", json!(":bob")).unwrap_or(0), 0);
+        for bad in [
+            json!({}),
+            json!({"_t": "string"}),
+            json!({"_t": "string", "v": 1}),
+            json!({"_t": "string", "v": "a", "w": 1}),
+            json!({"_t": "keyword", "v": "bob"}),
+            json!({"_t": "keyword", "v": ":a :b"}),
+            json!({"_t": "inst", "v": "2024-01-15"}),
+            json!({"_t": "inst", "v": i64::MAX}),
+            json!({"_t": "uuid", "v": "x"}),
+            json!({"_t": "double", "v": "2.5"}),
+            json!({"_t": "bytes", "v": "0a 0b"}),
+            json!({"_t": "bytes", "v": "0"}),
+            json!({"_t": "long", "v": 1}),
+        ] {
+            let e = found("string", bad.clone()).expect_err("bad").to_string();
+            assert!(e.contains("unsupported input value"), "{bad}: {e}");
+        }
+    }
+
     #[test]
     fn test_inputs_bind_and_run() {
         let mut s = store();

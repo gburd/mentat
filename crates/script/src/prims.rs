@@ -261,7 +261,8 @@ pub fn install_for_tx_fn(it: &mut mino_rs::Interpreter, backend: Backend) {
 // ---------------------------------------------------------------------------
 
 /// A `q` input as JSON, the `"inputs"` element shape: keywords as `":ns/n"`
-/// text, vectors/lists/sets as arrays (collection, tuple, relation).
+/// text, so a string that starts with a colon is tagged as a string;
+/// vectors/lists/sets as arrays (collection, tuple, relation).
 fn input_json(prim: &str, it: &mut Interp, v: &Value) -> Result<serde_json::Value, Throw> {
     use edn::Value as E;
     use serde_json::Value as J;
@@ -271,6 +272,7 @@ fn input_json(prim: &str, it: &mut Interp, v: &Value) -> Result<serde_json::Valu
             E::Boolean(b) => J::Bool(*b),
             E::Integer(n) => J::from(*n),
             E::Float(f) => J::from(f.into_inner()),
+            E::Text(s) if s.starts_with(':') => serde_json::json!({"_t": "string", "v": s}),
             E::Text(s) => J::String(s.clone()),
             E::Keyword(k) => J::String(k.to_string()),
             E::Vector(xs) => J::Array(all(&mut xs.iter())?),

@@ -35,7 +35,8 @@ DuckDB extensions), parsed by the same `mentat::options_from_json`:
 
 `inputs` has one element per `:in` binding form: a value for `?x`, an array for
 `[?x ...]` or `[?a ?b]`, an array of arrays for `[[?a ?b]]`. An integer bound to
-an entity position is a ref, `":kw"` a keyword. Queries, transactions and
+an entity position is a ref, `":kw"` a keyword, and `{"_t": "string", "v": ":x"}`
+a string that starts with a colon. Queries, transactions and
 scripts may span lines; the REPL keeps reading until the form closes.
 
 ## Batch mode

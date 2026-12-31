@@ -322,6 +322,7 @@ JSON -> value (mirrors pg_mentat's `bind_input_value`):
 | `true` / `false` | `Boolean` |
 | string starting with `:` | `Keyword` (`":person/name"`) |
 | any other string | `String` |
+| `{"_t": type, "v": value}` | a value of that type: `"string"` for a string that starts with `:`, `"keyword"`, `"inst"` (microseconds since 1970), `"uuid"`, `"double"` (also `"NaN"`, `"Infinity"`, `"-Infinity"`), `"bytes"` (hex) |
 
 ### Output rendering (`edn_q`)
 

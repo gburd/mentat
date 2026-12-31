@@ -19,7 +19,8 @@
 //! not one). A scalar `?x` takes a JSON value; `[?x ...]` an array;
 //! `[?a ?b]` an array (one row); `[[?a ?b]]` an array of arrays. A JSON
 //! integer bound to an entity variable becomes a ref, else a long; `":kw"` is
-//! a keyword; any other string a string. `asOf` and `since` may be combined:
+//! a keyword; any other string a string; `{"_t": type, "v": value}` a value of
+//! that type (see `tagged_to_typed`). `asOf` and `since` may be combined:
 //! the datoms with `since < tx <= asOf` (Datomic's `(since (as-of db T) S)`).
 
 use serde_json::Value as Json;
@@ -118,9 +119,38 @@ fn ref_vars(clauses: &[WhereClause], schema: &Schema, out: &mut Vec<Variable>) {
     }
 }
 
+/// The keyword that `s` spells, colon included.
+fn keyword(s: &str) -> Option<TypedValue> {
+    match edn::parse::value(s).ok()?.without_spans() {
+        edn::Value::Keyword(k) => Some(TypedValue::from(k)),
+        _ => None,
+    }
+}
+
+/// The value of `{"_t": tag, "v": v}`, with pg_mentat's tags. Plain JSON can't
+/// express some values, such as a string that starts with a colon.
+fn tagged_to_typed(tag: &str, v: &Json) -> Option<TypedValue> {
+    Some(match (tag, v.as_str()) {
+        ("string", Some(s)) => TypedValue::typed_string(s),
+        ("keyword", Some(s)) => keyword(s)?,
+        ("inst", _) => edn::DateTime::from_timestamp_micros(v.as_i64()?)?.into(),
+        ("uuid", Some(s)) => edn::Uuid::parse_str(s).ok()?.into(),
+        ("double", Some("NaN")) => f64::NAN.into(),
+        ("double", Some("Infinity")) => f64::INFINITY.into(),
+        ("double", Some("-Infinity")) => f64::NEG_INFINITY.into(),
+        ("double", None) => v.as_f64()?.into(),
+        ("bytes", Some("")) => TypedValue::from(&[][..]),
+        ("bytes", Some(s)) => match edn::parse::bytes(&format!("#bytes {s}")).ok()? {
+            edn::SpannedValue::Bytes(b) => TypedValue::Bytes(b),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 /// JSON -> TypedValue, mirroring pg_mentat's `bind_input_value`: integer ->
 /// Long (Ref for an entity var), float -> Double, bool -> Boolean, `":kw"` ->
-/// Keyword, other string -> String.
+/// Keyword, other string -> String, a tagged value -> the type of its tag.
 fn json_to_typed(j: &Json, is_ref: bool) -> Result<TypedValue> {
     Ok(match j {
         Json::Bool(b) => TypedValue::Boolean(*b),
@@ -130,13 +160,17 @@ fn json_to_typed(j: &Json, is_ref: bool) -> Result<TypedValue> {
             (None, Some(f)) => TypedValue::from(f),
             _ => return err(format!("unrepresentable number {n}")),
         },
-        Json::String(s) if s.starts_with(':') => {
-            match edn::parse::value(s).map(|v| v.without_spans()) {
-                Ok(edn::Value::Keyword(k)) => TypedValue::from(k),
-                _ => return err(format!("invalid keyword input {s}")),
+        Json::String(s) if s.starts_with(':') => match keyword(s) {
+            Some(k) => k,
+            None => return err(format!("invalid keyword input {s}")),
+        },
+        Json::String(s) => TypedValue::typed_string(s),
+        Json::Object(o) if o.len() == 2 && o.contains_key("_t") && o.contains_key("v") => {
+            match o["_t"].as_str().and_then(|t| tagged_to_typed(t, &o["v"])) {
+                Some(v) => v,
+                None => return err(format!("unsupported input value {j}")),
             }
         }
-        Json::String(s) => TypedValue::typed_string(s),
         other => return err(format!("unsupported input value {other}")),
     })
 }

@@ -457,6 +457,41 @@ pub fn cas_and_retract_entity(it: &mut Interpreter) {
     assert_eq!(person(it, "Alice"), alice);
 }
 
+/// A string is a string for `q`, also one that starts with a colon. As a
+/// keyword it matched no name, and a transaction function that keeps names
+/// unique accepted it twice.
+pub fn a_string_with_a_colon_is_an_input(it: &mut Interpreter) {
+    seed_people(it);
+    it.eval(
+        r#"(mentat.store/transact c
+             [{:db/ident :person/tag :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
+              {:db/ident :person/register :db/fn "(fn [db n]
+                 (if (mentat.store/q db '[:find ?e . :in $ ?n :where [?e :person/name ?n]] n)
+                   (throw (ex-info \"taken\" {}))
+                   [{:db/id \"new\" :person/tag :a/b} [:db/add \"new\" :person/name n]]))"}])"#,
+    )
+    .expect("install");
+    for name in ["bob", ":bob", ":a/b", ": x"] {
+        let register = format!("(mentat.store/transact c [[:person/register {name:?}]])");
+        it.eval(&register).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let again = it.eval_to_string(&register).expect_err(name);
+        assert!(again.contains("taken"), "{name}: {again}");
+    }
+    let count = |it: &mut Interpreter, attr: &str, input: &str| {
+        it.eval_to_string(&format!(
+            "(count (mentat.store/q (mentat.store/db c) \
+               '[:find ?e :in $ [?v ...] :where [?e {attr} ?v]] {input}))"
+        ))
+        .unwrap()
+    };
+    assert_eq!(
+        count(it, ":person/name", r#"[":bob" "bob" ":nobody"]"#),
+        "2"
+    );
+    assert_eq!(count(it, ":person/tag", "[:a/b]"), "4");
+    assert_eq!(count(it, ":person/tag", r#"[":a/b"]"#), "0");
+}
+
 /// A lookup ref names an entity by a value. A symbol isn't one: in a query it
 /// would match every value, and a transaction function would act on an entity
 /// that its caller couldn't name.

@@ -129,7 +129,8 @@ JSON values are converted to mentat types the way pg_mentat's `bind_input_value`
 | `true` / `false` | `Boolean` |
 | `":ns/name"` (string starting with `:`) | `Keyword` |
 | other string | `String` |
-| `null`, object | error |
+| `{"_t": type, "v": value}` | a value of that type: `"string"` for a string that starts with `:`, `"keyword"`, `"inst"` (microseconds since 1970), `"uuid"`, `"double"` (also `"NaN"`, `"Infinity"`, `"-Infinity"`), `"bytes"` (hex) |
+| `null`, other object | error |
 
 A query can bind either scalar inputs or one collection/tuple/relation input,
 but not both. `QueryInputs` cannot merge the two kinds yet. The DuckDB
