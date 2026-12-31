@@ -60,6 +60,132 @@ $txseq$;
 -- (src/upgrade_path_tests.rs compares them); its body runs when it is called,
 -- not in this script.
 
+-- src/functions/transact/tx_order.rs, as pgrx writes it for a fresh install
+CREATE FUNCTION mentat."_lock_store"("store_id" bigint)
+RETURNS void
+STRICT LANGUAGE c
+AS 'MODULE_PATHNAME', 'lock_whole_store_wrapper';
+
+CREATE FUNCTION mentat."repair_tx_order"(
+    "store" TEXT DEFAULT 'default',
+    "dry_run" bool DEFAULT true
+) RETURNS TABLE ("entity" bigint, "attribute" TEXT, "value" TEXT, "action" TEXT)
+STRICT LANGUAGE c
+AS 'MODULE_PATHNAME', 'repair_tx_order_wrapper';
+
+-- sql/24_current_projection.sql
+CREATE OR REPLACE FUNCTION mentat.rebuild_current_projection(store BIGINT DEFAULT 0)
+RETURNS BIGINT
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    s TEXT;
+    total BIGINT := 0;
+    n BIGINT;
+    ty TEXT;
+    kept TEXT[] := '{}';
+    more TEXT[];
+    types TEXT[] := ARRAY['ref', 'long', 'text', 'double', 'instant',
+                          'keyword', 'uuid', 'bytes', 'boolean'];
+    -- What the log says of each datom: asserted at all, retracted at all, live
+    -- in its latest row, and its latest assertion.
+    log TEXT := 'SELECT e, a, v, bool_or(added) AS asserted, bool_or(NOT added) AS retracted, '
+                '(array_agg(added ORDER BY tx DESC))[1] AS latest, '
+                'max(tx) FILTER (WHERE added) AS tx '
+                'FROM %1$I.datoms_%2$s_new WHERE store_id = $1 GROUP BY e, a, v';
+BEGIN
+    SELECT schema_name INTO s FROM mentat.stores WHERE store_id = store;
+    IF s IS NULL THEN
+        RAISE EXCEPTION ':db.error/store-not-found No store has store_id %.', store;
+    END IF;
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'pg_mentat: rebuild_current_projection must run under READ COMMITTED, not %',
+            current_setting('transaction_isolation');
+    END IF;
+    PERFORM mentat._lock_store(store);
+    FOREACH ty IN ARRAY types LOOP
+        EXECUTE format($q$
+            DELETE FROM %1$I.current_%2$s c
+             WHERE c.store_id = $1
+               AND NOT EXISTS (SELECT 1 FROM ($q$ || log || $q$) l
+                                WHERE (l.e, l.a, l.v) = (c.e, c.a, c.v) AND l.asserted)$q$, s, ty)
+            USING store;
+        EXECUTE format($q$
+            INSERT INTO %1$I.current_%2$s AS c (store_id, e, a, v, tx)
+            SELECT $1, l.e, l.a, l.v, l.tx FROM ($q$ || log || $q$) l
+             WHERE NOT l.retracted OR (l.latest AND EXISTS (
+                       SELECT 1 FROM %1$I.current_%2$s o
+                        WHERE (o.store_id, o.e, o.a, o.v) = ($1, l.e, l.a, l.v)))
+            ON CONFLICT (store_id, e, a, v) DO UPDATE SET tx = EXCLUDED.tx
+             WHERE c.tx <> EXCLUDED.tx$q$, s, ty) USING store;
+        EXECUTE format($q$
+            SELECT array_agg(format('[%%s %%s %%s]', l.e, coalesce(i.ident, l.a::text), left(l.v::text, 60))
+                             ORDER BY l.e, l.a)
+              FROM ($q$ || log || $q$) l
+              LEFT JOIN %1$I.current_%2$s c ON (c.store_id, c.e, c.a, c.v) = ($1, l.e, l.a, l.v)
+              LEFT JOIN %1$I.idents i ON i.entid = l.a
+             WHERE l.latest <> (c.e IS NOT NULL)$q$, s, ty) INTO more USING store;
+        kept := kept || more;
+        EXECUTE format('SELECT count(*) FROM %1$I.current_%2$s WHERE store_id = $1', s, ty)
+            INTO n USING store;
+        total := total + n;
+    END LOOP;
+    IF cardinality(kept) > 0 THEN
+        RAISE WARNING 'pg_mentat: kept the current state of % datoms whose latest log row disagrees with it: %',
+            cardinality(kept),
+            array_to_string(kept[1:20], ', ') || CASE WHEN cardinality(kept) > 20 THEN ', ...' ELSE '' END
+            USING HINT = 'Their history has transaction ids out of order, or their current state is damaged. See mentat.repair_tx_order.';
+    END IF;
+    RETURN total;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION mentat.verify_current_projection(store BIGINT DEFAULT 0)
+RETURNS BIGINT
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+    s TEXT;
+    mismatches BIGINT := 0;
+    n BIGINT;
+    ty TEXT;
+BEGIN
+    SELECT schema_name INTO s FROM mentat.stores WHERE store_id = store;
+    IF s IS NULL THEN
+        RAISE EXCEPTION ':db.error/store-not-found No store has store_id %.', store;
+    END IF;
+    FOREACH ty IN ARRAY ARRAY['ref', 'long', 'text', 'double', 'instant',
+                              'keyword', 'uuid', 'bytes', 'boolean'] LOOP
+        -- Symmetric difference between the projection and the log's latest rows.
+        EXECUTE format($q$
+            WITH resolved AS (
+                SELECT e, a, v
+                FROM (
+                    SELECT DISTINCT ON (e, a, v) e, a, v, added
+                    FROM %1$I.datoms_%2$s_new
+                    WHERE store_id = $1
+                    ORDER BY e, a, v, tx DESC
+                ) latest
+                WHERE latest.added
+            ),
+            proj AS (
+                SELECT e, a, v FROM %1$I.current_%2$s WHERE store_id = $1
+            )
+            SELECT count(*) FROM (
+                (SELECT * FROM resolved EXCEPT SELECT * FROM proj)
+                UNION ALL
+                (SELECT * FROM proj EXCEPT SELECT * FROM resolved)
+            ) diff
+        $q$, s, ty) INTO n USING store;
+        mismatches := mismatches + n;
+    END LOOP;
+
+    RETURN mismatches;
+END;
+$$;
+
 -- sql/29_pg_turbovec_helpers.sql
 CREATE OR REPLACE FUNCTION mentat.create_turbovec_index(
     attr_ident TEXT,

@@ -100,10 +100,19 @@ fn the_1_23_0_edge_has_the_fresh_definitions() {
         let end = body + tag_len + s[body + tag_len..].find(tag).expect("end of body");
         &s[start..end]
     };
-    for (fresh, names) in [(
-        include_str!("../sql/29_pg_turbovec_helpers.sql"),
-        &["mentat.create_turbovec_index"][..],
-    )] {
+    for (fresh, names) in [
+        (
+            include_str!("../sql/24_current_projection.sql"),
+            &[
+                "mentat.rebuild_current_projection",
+                "mentat.verify_current_projection",
+            ][..],
+        ),
+        (
+            include_str!("../sql/29_pg_turbovec_helpers.sql"),
+            &["mentat.create_turbovec_index"][..],
+        ),
+    ] {
         for name in names {
             assert_eq!(def(edge, name), def(fresh, name), "{name}");
         }

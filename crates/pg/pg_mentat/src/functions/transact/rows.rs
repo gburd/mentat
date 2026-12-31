@@ -54,6 +54,11 @@ pub(super) type Pair = (i64, i64);
 /// An (e, a, v) datom.
 pub(super) type Datom<'v> = (i64, i64, &'v TypedValue);
 
+/// The suffixes of the tables, one per value type.
+pub(super) const TYPES: [&str; 9] = [
+    "ref", "boolean", "long", "double", "instant", "text", "keyword", "uuid", "bytes",
+];
+
 /// The store a transaction writes.
 pub(super) struct Rows<'s> {
     /// The quoted PostgreSQL schema name.
@@ -124,7 +129,11 @@ fn value_sql(suffix: &str, text: &str) -> String {
 
 /// Read column `col`, a `v` of the `suffix` tables (an instant as its Unix
 /// microseconds).
-fn read_value(row: &SpiHeapTupleData<'_>, col: usize, suffix: &str) -> Result<TypedValue, BoxErr> {
+pub(super) fn read_value(
+    row: &SpiHeapTupleData<'_>,
+    col: usize,
+    suffix: &str,
+) -> Result<TypedValue, BoxErr> {
     let missing = || format!("no value in a current_{suffix} row");
     Ok(match suffix {
         "ref" => TypedValue::Ref(row.get(col)?.ok_or_else(missing)?),
@@ -282,9 +291,6 @@ impl Rows<'_> {
         &self,
         entities: &[i64],
     ) -> Result<Vec<(i64, i64, TypedValue)>, BoxErr> {
-        const TYPES: [&str; 9] = [
-            "ref", "boolean", "long", "double", "instant", "text", "keyword", "uuid", "bytes",
-        ];
         let mut out = Vec::new();
         for ty in TYPES {
             let v = match ty {

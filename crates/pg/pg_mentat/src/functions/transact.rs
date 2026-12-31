@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod plan;
 mod rows;
+mod tx_order;
 
 use crate::error::TX_PENDING;
 use plan::{lookup_placeholder, Change, Op, Plan, Request, Stop};

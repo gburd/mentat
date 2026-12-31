@@ -527,6 +527,62 @@ sequence to `GREATEST(intended_ceiling, current_head)` — never below the
 live head — so an overflowed store keeps working. Do not stop at 1.5.6 on
 a store whose sequences may have overflowed.
 
+### Transaction ids out of order (before 1.23.0)
+
+Up to 1.22.0, sessions drew transaction ids in blocks of 100, before they took
+their locks. When two sessions took turns changing one fact, the later change
+could get the smaller id. The current state is right in such a store, but its
+history isn't: `asOf` can return several values of a cardinality-one attribute,
+or a value that had been replaced, and `since` and history list the changes in
+the wrong order. Any store that several sessions wrote to can have this. 1.23.0
+stops it for new writes; it leaves what is already in the log alone.
+
+`mentat.verify_current_projection(store_id)` counts the facts whose newest log
+row disagrees with the current state, for any store (`mentat.stores` has the
+ids; 0 is the default store). To list and repair them:
+
+```sql
+SELECT * FROM mentat.repair_tx_order('default');          -- a dry run: lists
+-- back up, then (writers of the store wait until COMMIT):
+BEGIN;
+SELECT mentat.rebuild_current_projection(0);              -- first, see below
+SELECT * FROM mentat.repair_tx_order('default', false);
+SELECT mentat.verify_current_projection(0);               -- 0, or see below
+COMMIT;
+```
+
+For each entity and attribute (or value, for cardinality-many) whose history
+can't have happened in the order of its ids, the repair looks for an order that
+can: each change starts from the state the one before it left, and the last
+leaves the current value. It then gives the changes the same ids in that order.
+No id is added or removed, and no other fact changes. Know what that means:
+
+- the order is a possible one, not always the one that happened. If a value
+  came back (1, 2, 1, 3), several orders can fit, and it takes one of them;
+- a change can move to another of the transactions that changed the same fact.
+  A `tx` your application stored next to a fact, or the annotations of a
+  transaction, can then belong to a different change of that fact.
+
+Two sessions could also log one change of a cardinality-many value twice. Then
+the repair deletes the spare rows, which recorded no change.
+
+A fact it reports as `skipped` has rows missing from its log, so no order fits:
+its current value and its history stay as they are.
+
+`mentat.rebuild_current_projection(store_id)` repairs the current-state tables
+from the log, and is safe on such a store. It changes only what the log proves: a
+fact that was asserted and never retracted is live, and one that was never
+asserted is not. Where a fact was asserted and retracted, and its newest log row
+disagrees with the current state, it keeps the current state and names the fact
+in a `WARNING`. `repair_tx_order` settles most of those. For one it skips, look
+at the fact: if its current value is wrong, change it with a transaction.
+
+Up to 1.22.0 `rebuild_current_projection` went by the newest row, so on a store
+that several sessions wrote to it could make replaced values current: don't run
+that version there. If somebody did, a cardinality-one attribute can have several
+current values, and `repair_tx_order` finds the right one from the log. For a
+cardinality-many attribute nothing can tell.
+
 ## 7. Automatic index management
 
 `mentat_tune_indexes(dry_run BOOLEAN DEFAULT true)` adds indexes where

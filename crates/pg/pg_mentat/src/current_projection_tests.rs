@@ -822,4 +822,215 @@ mod tests {
         );
         assert_eq!(locked, "0", "a second run of $rls$ locks nothing");
     }
+    /// Give the log rows of (e, attr) in `sch` the tx ids `to` instead of
+    /// `from`, as two sessions of 1.22.0 taking turns wrote them.
+    fn move_txs(sch: &str, ty: &str, e: i64, attr: &str, from: &[i64], to: &[i64]) {
+        let scope =
+            format!("e = {e} AND a = (SELECT entid FROM {sch}.idents WHERE ident = '{attr}')");
+        for (from, to) in from.iter().zip(to) {
+            Spi::run(&format!(
+                "UPDATE {sch}.datoms_{ty}_new SET tx = -{to} WHERE {scope} AND tx = {from}"
+            ))
+            .expect("move");
+        }
+        Spi::run(&format!(
+            "UPDATE {sch}.datoms_{ty}_new SET tx = -tx WHERE {scope} AND tx < 0; \
+             UPDATE {sch}.current_{ty} c SET tx = (SELECT max(tx) FROM {sch}.datoms_{ty}_new d \
+                WHERE d.added AND (d.e, d.a, d.v) = (c.e, c.a, c.v)) WHERE {scope}"
+        ))
+        .expect("move back");
+    }
+
+    /// History written by 1.22.0 with transaction ids out of order (#412):
+    /// verify reports it, rebuild keeps the correct current values, and
+    /// repair_tx_order puts the changes back in order. On the default store and
+    /// on a named one, whose own tables verify and rebuild read.
+    #[pg_test]
+    fn out_of_order_history_is_kept_and_repaired() {
+        setup();
+        Spi::run("SELECT create_store('txo_s')").expect("create_store");
+        for (store, sch) in [("default", "mentat"), ("txo_s", "mentat_txo_s")] {
+            let one = |sql: &str| Spi::get_one::<i64>(sql).expect(sql).expect(sql);
+            let id = one(&format!(
+                "SELECT store_id FROM mentat.stores WHERE store_name = '{store}'"
+            ));
+            let verify = || one(&format!("SELECT mentat.verify_current_projection({id})"));
+            let t = |edn: &str| -> serde_json::Value {
+                let r = Spi::get_one_with_args::<String>(
+                    "SELECT t($1, $2)",
+                    &[store.into(), edn.into()],
+                )
+                .expect(edn)
+                .expect(edn);
+                serde_json::from_str(&r).expect("report")
+            };
+            let q = |attr: &str, e: i64, opts: String| -> String {
+                Spi::get_one::<String>(&format!(
+                    "SELECT (q('{store}', '[:find [?v ...] :where [{e} {attr} ?v]]', \
+                              '{opts}'::jsonb) -> 'result')::text"
+                ))
+                .expect("q")
+                .expect("NULL")
+            };
+            t("[{:db/ident :tx/age :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
+                {:db/ident :tx/tag :db/valueType :db.type/string :db/cardinality :db.cardinality/many} \
+                {:db/ident :tx/other :db/valueType :db.type/string :db/cardinality :db.cardinality/one}]");
+            let r = t("[{:db/id \"e\" :tx/other \"o\"}]");
+            let e = r["tempids"]["e"].as_i64().expect("e");
+            let tx = |r: serde_json::Value| r["db-after"]["basis-t"].as_i64().expect("tx");
+            let ages: Vec<i64> = (1..=5)
+                .map(|n| tx(t(&format!("[[:db/add {e} :tx/age {n}]]"))))
+                .collect();
+            let tags: Vec<i64> = ["add", "retract", "add"]
+                .iter()
+                .map(|op| tx(t(&format!("[[:db/{op} {e} :tx/tag \"t\"]]"))))
+                .collect();
+            assert_eq!(verify(), 0, "{store}");
+
+            // Session A wrote 1, 3 and 5, with ids from its older block.
+            let mixed = [ages[0], ages[3], ages[1], ages[4], ages[2]];
+            move_txs(sch, "long", e, ":tx/age", &ages, &mixed);
+            move_txs(
+                sch,
+                "text",
+                e,
+                ":tx/tag",
+                &tags,
+                &[tags[0], tags[2], tags[1]],
+            );
+            // 2 and 4 look live, "t" looks retracted.
+            assert_eq!(verify(), 3, "{store}");
+            assert_ne!(q(":tx/age", e, format!("{{\"asOf\": {}}}", ages[4])), "[5]");
+
+            // Damage the current state as well. A rebuild repairs what the log
+            // proves ("o" is live, and nothing asserts 9), and does not make 2
+            // and 4 current or "t" retracted.
+            Spi::run(&format!(
+                "DELETE FROM {sch}.current_text WHERE e = {e} AND v = 'o'; \
+                 INSERT INTO {sch}.current_long (store_id, e, a, v, tx) \
+                 SELECT store_id, e, a, 9, tx FROM {sch}.current_long WHERE e = {e}"
+            ))
+            .expect("damage");
+            assert_eq!(verify(), 5, "{store}");
+            one(&format!("SELECT mentat.rebuild_current_projection({id})"));
+            assert_eq!(q(":tx/age", e, "{}".into()), "[5]", "{store}");
+            assert_eq!(q(":tx/tag", e, "{}".into()), "[\"t\"]", "{store}");
+            assert_eq!(q(":tx/other", e, "{}".into()), "[\"o\"]", "{store}");
+            assert_eq!(verify(), 3, "{store}: only the order of the ids is wrong");
+            if store == "txo_s" {
+                // A rebuild by 1.22.0 made 2 and 4 current: the repair finds 5.
+                Spi::run(&format!(
+                    "INSERT INTO {sch}.current_long (store_id, e, a, v, tx) \
+                     SELECT store_id, e, a, n, tx FROM {sch}.current_long, unnest(ARRAY[2, 4]) n \
+                      WHERE e = {e}"
+                ))
+                .expect("old rebuild");
+            }
+
+            let repair = |dry: bool| -> String {
+                Spi::get_one::<String>(&format!(
+                    "SELECT string_agg(format('%s %s %s %s', entity = {e}, attribute, value, action), \
+                                       '; ' ORDER BY attribute) \
+                       FROM mentat.repair_tx_order('{store}', {dry})"
+                ))
+                .expect("repair")
+                .unwrap_or_default()
+            };
+            assert_eq!(
+                repair(true),
+                "t :tx/age  would repair; t :tx/tag \"t\" would repair"
+            );
+            assert_eq!(
+                repair(false),
+                "t :tx/age  repaired; t :tx/tag \"t\" repaired"
+            );
+            assert_eq!(verify(), 0, "{store}");
+            assert_eq!(repair(false), "", "{store}: nothing left");
+            for (i, tx) in ages.iter().enumerate() {
+                let as_of = q(":tx/age", e, format!("{{\"asOf\": {tx}}}"));
+                assert_eq!(as_of, format!("[{}]", i + 1), "{store}");
+            }
+            for (tx, want) in tags.iter().zip(["[\"t\"]", "[]", "[\"t\"]"]) {
+                assert_eq!(
+                    q(":tx/tag", e, format!("{{\"asOf\": {tx}}}")),
+                    want,
+                    "{store}"
+                );
+            }
+        }
+    }
+
+    /// The log of a :db/noHistory attribute can hold a retraction after the
+    /// assertion of a value that is live: two sessions of 1.22.0 raced, and the
+    /// assertion the retraction belongs to is gone. rebuild keeps the value and
+    /// repair_tx_order drops the retraction.
+    #[pg_test]
+    fn rebuild_keeps_a_live_value_of_a_pruned_log() {
+        setup();
+        Spi::run(
+            "SELECT edn_t('[{:db/ident :nh/n :db/valueType :db.type/long \
+                             :db/cardinality :db.cardinality/many :db/noHistory true}]')",
+        )
+        .expect("schema");
+        Spi::run("SELECT edn_t('[{:nh/n 1}]')").expect("tx");
+        let of = "a = (SELECT entid FROM mentat.idents WHERE ident = ':nh/n')";
+        Spi::run(&format!(
+            "INSERT INTO mentat.datoms_long_new (store_id, e, a, v, tx, added) \
+             SELECT store_id, e, a, v, tx + 1, false FROM mentat.datoms_long_new WHERE {of}"
+        ))
+        .expect("late retraction");
+        for repair in [
+            "SELECT mentat.rebuild_current_projection(0)",
+            "SELECT mentat.repair_tx_order('default', false)",
+        ] {
+            Spi::run(repair).expect(repair);
+            let live = Spi::get_one::<i64>(&format!(
+                "SELECT count(*) FROM mentat.current_long WHERE {of}"
+            ));
+            assert_eq!(live.unwrap(), Some(1), "{repair}");
+        }
+        verify_clean();
+    }
+
+    /// 1.22.0 could log one change of a cardinality-many value twice, so a value
+    /// asserted twice and retracted can be live or not. rebuild keeps what is
+    /// current, and repair_tx_order makes the log say the same.
+    #[pg_test]
+    fn doubled_changes_keep_the_current_state() {
+        setup();
+        schema();
+        Spi::run("SELECT edn_t('[{:db/id \"p\" :p/email \"a@x.io\" :p/tag \"x\"}]'::TEXT)")
+            .expect("tx");
+        let e = email_eid("a@x.io");
+        Spi::run(&format!(
+            "CREATE TEMP TABLE tag AS SELECT * FROM mentat.current_text WHERE e = {e} AND v = 'x'"
+        ))
+        .expect("tag");
+        for (flags, live) in [
+            ("true, false, true", false),
+            ("false, true, true", false),
+            ("true, true, false", true),
+        ] {
+            Spi::run(&format!(
+                "DELETE FROM mentat.datoms_text_new WHERE e = {e} AND v = 'x'; \
+                 DELETE FROM mentat.current_text WHERE e = {e} AND v = 'x'; \
+                 INSERT INTO mentat.datoms_text_new (store_id, e, a, v, tx, added) \
+                 SELECT store_id, e, a, v, tx + n, (ARRAY[{flags}])[n] \
+                   FROM tag, generate_series(1, 3) n; \
+                 INSERT INTO mentat.current_text SELECT * FROM tag WHERE {live}"
+            ))
+            .expect("damage");
+            let is_live = || {
+                Spi::get_one::<bool>(&format!(
+                    "SELECT EXISTS (SELECT 1 FROM mentat.current_text WHERE e = {e} AND v = 'x')"
+                ))
+                .unwrap()
+            };
+            Spi::get_one::<i64>("SELECT mentat.rebuild_current_projection(0)").expect("rebuild");
+            assert_eq!(is_live(), Some(live), "{flags}: rebuilt");
+            Spi::run("SELECT mentat.repair_tx_order('default', false)").expect("repair");
+            assert_eq!(is_live(), Some(live), "{flags}: repaired");
+            verify_clean();
+        }
+    }
 }

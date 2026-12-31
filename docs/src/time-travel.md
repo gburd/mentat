@@ -26,7 +26,9 @@ changes with `since`, serialize the writers yourself: take one advisory lock of
 your own at the start of each writing transaction, and hold it to the end.
 
 Before 1.23.0, sessions drew ids in blocks of 100 and before they took their
-locks, so the ids of one fact could be out of order.
+locks, so the ids of one fact could be out of order. See
+[Operations](operations.md#transaction-ids-out-of-order-before-1230) for how to
+find and repair such history.
 
 ### Basis-t
 

@@ -191,14 +191,19 @@ pub fn bootstrap_schema() -> Result<(), Box<dyn std::error::Error + Send + Sync>
         ",
     )?;
 
-    // Seed the current-state projection with the bootstrap datoms. These are
-    // written directly to the datom tables above (bypassing the transact
-    // path's maintain_current_projection), so the projection must be seeded
-    // here or it will disagree with the log for the built-in attributes.
-    // rebuild_current_projection is idempotent and correct-by-construction
-    // (latest-tx-wins over the log), so it is safe to call after CREATE
-    // EXTENSION's bootstrap and after any re-bootstrap.
-    Spi::run("SELECT mentat.rebuild_current_projection(0)")?;
+    // Seed the current-state projection with the bootstrap datoms, which were
+    // written directly to the log above: those that nothing has changed since.
+    for ty in ["keyword", "ref", "boolean"] {
+        Spi::run(&format!(
+            "INSERT INTO mentat.current_{ty} (store_id, e, a, v, tx) \
+             SELECT store_id, e, a, v, tx FROM mentat.datoms_{ty}_new d \
+              WHERE store_id = 0 AND tx = 1000000 AND e < 100 \
+                AND NOT EXISTS (SELECT 1 FROM mentat.datoms_{ty}_new l \
+                                 WHERE l.store_id = 0 AND l.e = d.e AND l.a = d.a AND l.v = d.v \
+                                   AND l.tx <> d.tx) \
+             ON CONFLICT DO NOTHING"
+        ))?;
+    }
 
     Ok(())
 }
