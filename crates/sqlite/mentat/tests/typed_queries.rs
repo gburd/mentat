@@ -124,6 +124,41 @@ fn not_join_over_an_or_join() {
     );
 }
 
+/// A constant in :find is still something to group by.
+#[test]
+fn aggregates_over_a_constant() {
+    let s = setup();
+    let input =
+        |v| QueryInputs::with_value_sequence(vec![(var("?i"), TypedValue::typed_string(v))]);
+    let q = "[:find ?i (count ?e) :in ?i :where [?e :v/id ?i]]";
+    expect_in(&s, q, input("nobody"), &[]);
+    expect_in(&s, q, input("one"), &["one 1"]);
+    expect(
+        &s,
+        "[:find (max ?n) :with ?e :where [?e :v/id _] [(ground 7) ?n]]",
+        &["7"],
+    );
+    expect(
+        &s,
+        "[:find (sum ?n) :with ?e :where [?e :v/id _] [(ground 7) ?n]]",
+        &["14"],
+    );
+    // Over no rows a count is 0, also when the query is empty for any data.
+    for q in [
+        r#"[:find (count ?e) . :where [?e :v/id "nobody"]]"#,
+        r#"[:find (count ?e) . :where [?e :v/l "a string"]]"#,
+        r#"[:find (count-distinct ?e) :where [?e :v/l "a string"]]"#,
+    ] {
+        expect(&s, q, &["0"]);
+    }
+    expect(&s, r#"[:find (max ?e) . :where [?e :v/l "a string"]]"#, &[]);
+    expect(
+        &s,
+        r#"[:find ?e (count ?e) :where [?e :v/l "a string"]]"#,
+        &[],
+    );
+}
+
 /// Infinities can be stored and looked for; NaN can't.
 #[test]
 fn numbers_that_are_not_finite() {

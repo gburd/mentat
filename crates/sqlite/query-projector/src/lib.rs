@@ -121,6 +121,8 @@ use mentat_query_algebrizer::{AlgebraicQuery, VariableBindings};
 
 use mentat_query_sql::{GroupBy, Projection};
 
+use query_projector_traits::aggregates::SimpleAggregation;
+
 pub mod translate;
 
 mod binding_tuple;
@@ -166,19 +168,6 @@ impl From<QueryOutput> for QueryResults {
 }
 
 impl QueryOutput {
-    pub fn empty_factory(spec: &FindSpec) -> Box<dyn Fn() -> QueryResults> {
-        use self::FindSpec::*;
-        match *spec {
-            FindScalar(_) => Box::new(|| QueryResults::Scalar(None)),
-            FindTuple(_) => Box::new(|| QueryResults::Tuple(None)),
-            FindColl(_) => Box::new(|| QueryResults::Coll(vec![])),
-            FindRel(ref es) => {
-                let width = es.len();
-                Box::new(move || QueryResults::Rel(RelResult::empty(width)))
-            }
-        }
-    }
-
     pub fn len(&self) -> usize {
         self.results.len()
     }
@@ -187,13 +176,29 @@ impl QueryOutput {
         self.results.is_empty()
     }
 
+    /// The output of a query that matches nothing.
     pub fn empty(spec: &Rc<FindSpec>) -> QueryOutput {
         use self::FindSpec::*;
+        // A count over no rows is 0, unless it is per value of something.
+        let only_counts = spec.columns().all(|e| match e {
+            Element::Aggregate(a) => a.to_simple().is_some_and(|a| !a.is_nullable()),
+            _ => false,
+        });
+        let zero = || Binding::Scalar(TypedValue::Long(0));
         let results = match **spec {
-            FindScalar(_) => QueryResults::Scalar(None),
-            FindTuple(_) => QueryResults::Tuple(None),
-            FindColl(_) => QueryResults::Coll(vec![]),
-            FindRel(ref es) => QueryResults::Rel(RelResult::empty(es.len())),
+            FindScalar(_) => QueryResults::Scalar(only_counts.then(zero)),
+            FindTuple(ref es) => {
+                QueryResults::Tuple(only_counts.then(|| es.iter().map(|_| zero()).collect()))
+            }
+            FindColl(_) => QueryResults::Coll(only_counts.then(zero).into_iter().collect()),
+            FindRel(ref es) => QueryResults::Rel(RelResult {
+                width: es.len(),
+                values: if only_counts {
+                    es.iter().map(|_| zero()).collect()
+                } else {
+                    vec![]
+                },
+            }),
         };
         QueryOutput {
             spec: spec.clone(),
@@ -531,8 +536,9 @@ pub fn query_projection(
         Ok(Either::Left(ConstantProjector::new(spec, f)))
     } else if query.is_known_empty() {
         // Do a few gyrations to produce empty results of the right kind for the query.
-        let empty = QueryOutput::empty_factory(&spec);
-        Ok(Either::Left(ConstantProjector::new(spec, empty)))
+        let empty = QueryOutput::empty(&spec).results;
+        let f = Box::new(move || empty.clone());
+        Ok(Either::Left(ConstantProjector::new(spec, f)))
     } else {
         match *query.find_spec {
             FindColl(ref element) => {

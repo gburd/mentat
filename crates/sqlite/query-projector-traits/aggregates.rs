@@ -159,14 +159,6 @@ impl SimpleAggregate {
         format!("({} {})", op, self.var.name())
     }
 
-    pub fn use_static_value(&self) -> bool {
-        use self::SimpleAggregationOp::*;
-        match self.op {
-            Avg | Max | Min => true,
-            Count | CountDistinct | Sum => false,
-        }
-    }
-
     /// The aggregate's argument: `arg`, or for `count-distinct` `DISTINCT(arg)`, so
     /// the call renders as `count(DISTINCT(arg))`.
     pub fn distinct_arg(&self, arg: ColumnOrExpression) -> ColumnOrExpression {
@@ -222,35 +214,16 @@ pub fn projected_column_for_simple_aggregate(
 ) -> Result<(ProjectedColumn, ValueType)> {
     let known_types = cc.known_type_set(&simple.var);
     let return_type = simple.op.is_applicable_to_types(known_types)?;
-    let projected_column_or_expression = if let Some(value) = cc.bound_value(&simple.var) {
-        // Oh, we already know the value!
-        if simple.use_static_value() {
-            // We can statically compute the aggregate result for some operators -- not count or
-            // sum, but avg/max/min are OK.
-            ColumnOrExpression::Value(value)
-        } else {
-            let expression = Expression::Unary {
-                sql_op: simple.op.to_sql(),
-                arg: simple.distinct_arg(ColumnOrExpression::Value(value)),
-            };
-            if simple.is_nullable() {
-                ColumnOrExpression::NullableAggregate(Box::new(expression), return_type)
-            } else {
-                ColumnOrExpression::Expression(Box::new(expression), return_type)
-            }
-        }
+    // The inner query projects the variable, a constant one too.
+    let name = VariableColumn::Variable(simple.var.clone()).column_name();
+    let expression = Expression::Unary {
+        sql_op: simple.op.to_sql(),
+        arg: simple.distinct_arg(key.unwrap_or(ColumnOrExpression::ExistingColumn(name))),
+    };
+    let projected_column_or_expression = if simple.is_nullable() {
+        ColumnOrExpression::NullableAggregate(Box::new(expression), return_type)
     } else {
-        // The common case: the values are bound during execution.
-        let name = VariableColumn::Variable(simple.var.clone()).column_name();
-        let expression = Expression::Unary {
-            sql_op: simple.op.to_sql(),
-            arg: simple.distinct_arg(key.unwrap_or(ColumnOrExpression::ExistingColumn(name))),
-        };
-        if simple.is_nullable() {
-            ColumnOrExpression::NullableAggregate(Box::new(expression), return_type)
-        } else {
-            ColumnOrExpression::Expression(Box::new(expression), return_type)
-        }
+        ColumnOrExpression::Expression(Box::new(expression), return_type)
     };
     Ok((
         ProjectedColumn(projected_column_or_expression, simple.column_name()),
