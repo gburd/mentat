@@ -370,7 +370,7 @@ mod tests {
         setup();
         setup_cas_schema();
         let r = Spi::get_one::<String>(
-            "SELECT edn_t('[[:db/add \"e\" :cas/val 10 :cas/name \"test\"]]'::TEXT)",
+            "SELECT edn_t('[[:db/add \"e\" :cas/val 10] [:db/add \"e\" :cas/name \"test\"]]'::TEXT)",
         )
         .expect("tx")
         .expect("NULL");

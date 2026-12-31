@@ -283,9 +283,9 @@ mod tests {
         setup();
         // Deeply nested EDN that might cause stack overflow
         let deep = "[[[[[[[[[[[[[[[[[[[[\"deep\"]]]]]]]]]]]]]]]]]]]]";
-        let result = Spi::get_one::<String>(&format!("SELECT edn_t('{}'::TEXT)", deep));
-        // Should handle without stack overflow
-        drop(result);
+        // A clean error, without a stack overflow.
+        let err = error_message(&format!("SELECT edn_t('{}'::TEXT)", deep));
+        assert!(err.contains("doesn't start with an operation"), "{err}");
     }
 
     #[pg_test]

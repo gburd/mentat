@@ -2,7 +2,7 @@ use crate::error::{self, MentatError};
 use crate::functions::store_management;
 use crate::functions::write_locks::{CallLocks, StoreUse};
 use crate::types::instant::{sql_instant_from_micros, sql_micros_from_instant};
-use edn::entities::{BuiltinTxFn, OpType, TX_TEMPID};
+use edn::entities::TX_TEMPID;
 use edn::parse;
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
@@ -520,22 +520,80 @@ fn is_serialization_failure(err: &(dyn std::error::Error + Send + Sync)) -> bool
 // Transaction Function Framework
 // ============================================================================
 
-/// Recognize a keyword as a built-in transaction function invocation.
-///
-/// Returns `Some(BuiltinTxFn)` if the keyword matches a known transaction
-/// function, or `None` if it's not a recognized function.
-///
-/// Supported patterns:
-///   - `:db.fn/cas` -> `BuiltinTxFn::Cas`
-///   - `:db.fn/retractEntity` -> `BuiltinTxFn::RetractEntity`
-///   - `:db/retractEntity` -> `BuiltinTxFn::RetractEntity`
-fn recognize_tx_fn(kw: &edn::symbols::Keyword) -> Option<BuiltinTxFn> {
-    match (kw.namespace(), kw.name()) {
-        (Some("db.fn"), "cas") | (Some("db"), "cas") => Some(BuiltinTxFn::Cas),
-        (Some("db.fn"), "retractEntity")
-        | (Some("db"), "retractEntity")
-        | (None, "retractEntity") => Some(BuiltinTxFn::RetractEntity),
-        _ => None,
+/// One item of a transaction, as given.
+enum Form<'v> {
+    /// `[:db/add e a v]` or `[:db/retract e a v]`.
+    Write {
+        added: bool,
+        e: &'v edn::Value,
+        a: &'v edn::Value,
+        v: &'v edn::Value,
+    },
+    /// `[:db/cas e a old new]`.
+    Cas {
+        e: &'v edn::Value,
+        a: &'v edn::Value,
+        old: &'v edn::Value,
+        new: &'v edn::Value,
+    },
+    /// `[:db/retractEntity e]`.
+    RetractEntity(&'v edn::Value),
+    /// `{:db/id e a v ...}`.
+    Map(&'v BTreeMap<edn::Value, edn::Value>),
+}
+
+/// Read one item of a transaction. Anything else than the forms above is an
+/// error: skipping it would lose data and report success.
+fn read_form(item: &edn::Value) -> Result<Form<'_>, MentatError> {
+    const FORMS: &str = "Expected [:db/add e a v], [:db/retract e a v], [:db/cas e a old new], \
+                         [:db/retractEntity e], a map, or a call of a transaction function";
+    let invalid = |message: String| MentatError::InvalidTransaction { message };
+    let items = match item {
+        edn::Value::Map(map) => return Ok(Form::Map(map)),
+        edn::Value::Vector(items) => items,
+        other => {
+            return Err(invalid(format!(
+                "a transaction can't contain a {} ({other}). {FORMS}.",
+                value_type_name(other)
+            )))
+        }
+    };
+    let Some(edn::Value::Keyword(op)) = items.first() else {
+        return Err(invalid(format!(
+            "{item} doesn't start with an operation. {FORMS}."
+        )));
+    };
+    match (op.namespace(), op.name(), &items[1..]) {
+        (Some("db"), "add", [e, a, v]) => Ok(Form::Write {
+            added: true,
+            e,
+            a,
+            v,
+        }),
+        (Some("db"), "retract", [e, a, v]) => Ok(Form::Write {
+            added: false,
+            e,
+            a,
+            v,
+        }),
+        (Some("db" | "db.fn"), "cas", [e, a, old, new]) => Ok(Form::Cas { e, a, old, new }),
+        (Some("db" | "db.fn") | None, "retractEntity", [e]) => Ok(Form::RetractEntity(e)),
+        (Some("db"), "add" | "retract", args) => Err(invalid(format!(
+            "malformed assertion: {op} takes 3 arguments (e a v), got {}. To add several values \
+             of a cardinality-many attribute, use one {op} for each, or a map.",
+            args.len()
+        ))),
+        (Some("db" | "db.fn"), "cas", args) => Err(invalid(format!(
+            "{op} takes 4 arguments (e a old new), got {}.",
+            args.len()
+        ))),
+        (Some("db" | "db.fn") | None, "retractEntity", args) => Err(invalid(format!(
+            "{op} takes 1 argument (e), got {}.",
+            args.len()
+        ))),
+        _ => Err(invalid(format!(
+            "unknown transaction operation '{op}'. {FORMS}."
+        ))),
     }
 }
 
@@ -897,11 +955,11 @@ fn store_use(value: &edn::Value) -> StoreUse {
     }
     // Planning can find that a retraction needs the store to itself (plan.rs),
     // but not once a schema change is written.
-    let retracts = |entity: &edn::Value| match entity {
-        edn::Value::Vector(items) => {
-            matches!(items.first(), Some(edn::Value::Keyword(kw)) if kw.name().starts_with("retract"))
-        }
-        _ => false,
+    let retracts = |item: &edn::Value| {
+        matches!(
+            read_form(item),
+            Ok(Form::RetractEntity(_) | Form::Write { added: false, .. })
+        )
     };
     if entities.iter().any(retracts) {
         StoreUse::Whole
@@ -1049,25 +1107,30 @@ fn schema_attribute(attr: &edn::Value) -> Option<i64> {
 /// The transaction's assertions of schema-defining attributes, in order.
 fn schema_assertions(entities: &[edn::Value]) -> Vec<(SchemaEntity<'_>, i64, &edn::Value)> {
     let mut found = Vec::new();
-    for (i, entity) in entities.iter().enumerate() {
-        match entity {
-            edn::Value::Vector(items) if items.len() >= 4 => {
-                let is_add = matches!(&items[0], edn::Value::Keyword(kw) if kw.name() == "add");
-                if let Some(a) = schema_attribute(&items[2]).filter(|_| is_add) {
-                    found.push((SchemaEntity::Given(&items[1]), a, &items[3]));
+    for (i, item) in entities.iter().enumerate() {
+        match read_form(item) {
+            Ok(Form::Write {
+                added: true,
+                e,
+                a,
+                v,
+                ..
+            }) => {
+                if let Some(a) = schema_attribute(a) {
+                    found.push((SchemaEntity::Given(e), a, v));
                 }
             }
-            edn::Value::Map(map) => {
-                let id = map.get(&edn::Value::Keyword(edn::symbols::Keyword::namespaced(
-                    "db", "id",
-                )));
+            Ok(Form::Map(map)) => {
                 for (attr, value) in map {
                     if let Some(a) = schema_attribute(attr) {
-                        let entity = id.map_or(SchemaEntity::Anonymous(i), SchemaEntity::Given);
+                        let entity = map
+                            .get(&db_id())
+                            .map_or(SchemaEntity::Anonymous(i), SchemaEntity::Given);
                         found.push((entity, a, value));
                     }
                 }
             }
+            // parse_ops reports a malformed item.
             _ => {}
         }
     }
@@ -1138,121 +1201,47 @@ fn schema_change(
 /// is resolvable now, including the ones this transaction defines.
 fn parse_ops(entities: &[edn::Value], names: &mut Names<'_>) -> Result<Vec<Op>, BoxErr> {
     let mut ops: Vec<Op> = Vec::new();
-
-    for (entity_idx, entity_value) in entities.iter().enumerate() {
-        match entity_value {
-            // Handle built-in transaction functions via the dispatch framework.
-            // Recognized functions: :db.fn/cas, :db/cas, :db.fn/retractEntity,
-            // :db/retractEntity, :retractEntity
-            edn::Value::Vector(ref entity_vec)
-                if entity_vec.len() >= 2
-                    && matches!(&entity_vec[0], edn::Value::Keyword(kw) if recognize_tx_fn(kw).is_some()) =>
-            {
-                let kw = match &entity_vec[0] {
-                    edn::Value::Keyword(kw) => kw,
-                    _ => continue, // unreachable due to guard
-                };
-                let tx_fn = match recognize_tx_fn(kw) {
-                    Some(f) => f,
-                    None => continue, // unreachable due to guard
-                };
-
-                match tx_fn {
-                    BuiltinTxFn::RetractEntity => {
-                        if entity_vec.len() != 2 {
-                            return Err(MentatError::InvalidTransaction {
-                                message: format!(
-                                    ":db.fn/retractEntity requires exactly 1 argument (entity-id), \
-                                     got {}. Format: [:db.fn/retractEntity entity-id]",
-                                    entity_vec.len() - 1
-                                ),
-                            }
-                            .into());
-                        }
-                        let e = resolve_entity_place(&entity_vec[1], names)?;
-                        if e == TX_PENDING {
-                            return Err(MentatError::InvalidTransaction {
-                                message: ":db/retractEntity cannot retract the transaction \
-                                          being committed"
-                                    .to_string(),
-                            }
-                            .into());
-                        }
-                        ops.push(Op::RetractEntity(e));
+    for (i, item) in entities.iter().enumerate() {
+        match read_form(item)? {
+            Form::RetractEntity(e) => {
+                let e = resolve_entity_place(e, names)?;
+                if e == TX_PENDING {
+                    return Err(MentatError::InvalidTransaction {
+                        message: ":db/retractEntity cannot retract the transaction being committed"
+                            .to_string(),
                     }
-                    BuiltinTxFn::Cas => {
-                        if entity_vec.len() != 5 {
-                            return Err(MentatError::InvalidTransaction {
-                                message: format!(
-                                    ":db.fn/cas requires exactly 4 arguments \
-                                     (entity attr old-value new-value), got {}. \
-                                     Format: [:db.fn/cas e a old-val new-val]",
-                                    entity_vec.len() - 1
-                                ),
-                            }
-                            .into());
-                        }
-                        let e = resolve_entity_place(&entity_vec[1], names)?;
-                        let a = resolve_attribute(&entity_vec[2])?;
-                        ops.extend(cas_ops(e, a, &entity_vec[3], &entity_vec[4], names)?);
-                    }
+                    .into());
                 }
+                ops.push(Op::RetractEntity(e));
             }
-            // Handle :db/add and :db/retract - format: [:db/add e a v] or [:db/retract e a v]
-            edn::Value::Vector(ref entity_vec) if entity_vec.len() >= 4 => {
-                let op = match &entity_vec[0] {
-                    edn::Value::Keyword(kw) if kw.name() == "add" => OpType::Add,
-                    edn::Value::Keyword(kw) if kw.name() == "retract" => OpType::Retract,
-                    // Fail loud: a vector that begins with a keyword but is not a
-                    // recognized operation (e.g. [:db/invalid ...]) is an unknown
-                    // transaction operation, not silently-skippable data.
-                    edn::Value::Keyword(kw) => {
-                        return Err(MentatError::InvalidTransaction {
-                            message: format!(
-                                "unknown transaction operation '{}'. Expected one of \
-                                 :db/add, :db/retract, :db/cas, :db.fn/cas, \
-                                 :db/retractEntity, :db.fn/retractEntity.",
-                                kw
-                            ),
-                        }
-                        .into());
-                    }
-                    _ => continue,
-                };
-
-                let e = resolve_entity_place(&entity_vec[1], names)?;
-                let a = resolve_attribute(&entity_vec[2])?;
-                let added = matches!(op, OpType::Add);
+            Form::Cas { e, a, old, new } => {
+                let e = resolve_entity_place(e, names)?;
+                let a = resolve_attribute(a)?;
+                ops.extend(cas_ops(e, a, old, new, names)?);
+            }
+            Form::Write { added, e, a, v } => {
+                let e = resolve_entity_place(e, names)?;
+                let a = resolve_attribute(a)?;
                 // List form takes one value (Datomic's grammar), so on a ref attribute a
                 // vector is a lookup ref under any :db/unique attribute, never a list (#152).
                 let values = if lookup_value_type(a).as_deref() == Some("ref") {
-                    vec![&entity_vec[3]]
+                    vec![v]
                 } else {
-                    exploded_values(a, &entity_vec[3])
+                    exploded_values(a, v)
                 };
                 for value in values {
                     let v = encode_attr_value(a, value, names)?;
                     ops.push(Op::Write(PendingDatom { e, a, v, added }));
                 }
             }
-            edn::Value::Map(ref map) => {
-                let e = if let Some(id_val) = map.get(&edn::Value::Keyword(
-                    edn::symbols::Keyword::namespaced("db", "id"),
-                )) {
-                    resolve_entity_place(id_val, names)?
-                } else {
-                    names.anonymous(entity_idx)?
+            Form::Map(map) => {
+                let e = match map.get(&db_id()) {
+                    Some(place) => resolve_entity_place(place, names)?,
+                    None => names.anonymous(i)?,
                 };
-
-                for (attr_key, attr_value) in map {
-                    if let edn::Value::Keyword(kw) = attr_key {
-                        if is_db_id(kw) {
-                            continue;
-                        }
-                    }
-
-                    let a = resolve_attribute(attr_key)?;
-                    for value in exploded_values(a, attr_value) {
+                for (attr, value) in map.iter().filter(|(attr, _)| **attr != db_id()) {
+                    let a = resolve_attribute(attr)?;
+                    for value in exploded_values(a, value) {
                         let v = encode_attr_value(a, value, names)?;
                         ops.push(Op::Write(PendingDatom {
                             e,
@@ -1263,30 +1252,6 @@ fn parse_ops(entities: &[edn::Value], names: &mut Names<'_>) -> Result<Vec<Op>, 
                     }
                 }
             }
-            // Fail loud: a vector beginning with a keyword that reached here
-            // matched none of the operation arms above (too few elements, e.g.
-            // [:db/add] or [:db/add "e"]). Such an assertion is malformed
-            // rather than silently-skippable data.
-            edn::Value::Vector(ref entity_vec)
-                if matches!(entity_vec.first(), Some(edn::Value::Keyword(_))) =>
-            {
-                let kw = match entity_vec.first() {
-                    Some(edn::Value::Keyword(kw)) => kw,
-                    _ => unreachable!("guard guarantees leading keyword"),
-                };
-                return Err(MentatError::InvalidTransaction {
-                    message: format!(
-                        "malformed assertion starting with '{}': got {} element(s). \
-                         Expected [:db/add e a v] or [:db/retract e a v] (4 elements), \
-                         [:db/cas e a old new] (5 elements), or \
-                         [:db/retractEntity e] (2 elements).",
-                        kw,
-                        entity_vec.len()
-                    ),
-                }
-                .into());
-            }
-            _ => {}
         }
     }
     Ok(ops)
@@ -1460,23 +1425,9 @@ fn write_plan(
     })
 }
 
-/// Collect schema-defining assertions for an entity.
-///
-/// When an assertion targets a built-in schema attribute (:db/ident, :db/valueType, etc.),
-/// record the value in the SchemaBuilder for that entity so we can install the attribute
-/// definition before inserting datoms.
-/// Returns true if `kw` is the `:db/id` pseudo-attribute used to bind a
-/// tempid to an entity inside a map-form entity.
-///
-/// EDN parses `:db/id` as `Keyword::namespaced("db", "id")`. Older code in
-/// this file compared `kw.name() == "db/id"` and looked up the map with
-/// `Keyword::plain("db/id")` — both of those silently fail for the parsed
-/// keyword (namespace="db", name="id"), so `:db/id` was being treated as
-/// an unknown user attribute. That broke every `{:db/id ... :foo 1}`
-/// map-form transaction. Always go through this helper.
-#[inline]
-fn is_db_id(kw: &edn::symbols::Keyword) -> bool {
-    kw.namespace() == Some("db") && kw.name() == "id"
+/// The `:db/id` pseudo-attribute, which names the entity of a map.
+fn db_id() -> edn::Value {
+    edn::Value::Keyword(edn::symbols::Keyword::namespaced("db", "id"))
 }
 
 /// Record that entity `e` asserts `[e :db/ident value]`.
@@ -1664,6 +1615,8 @@ fn resolve_ident_upserts(
     Ok(remaps)
 }
 
+/// Record the value of a schema-defining assertion in its entity's
+/// SchemaBuilder, so that the attribute can be installed before its datoms.
 fn collect_schema_assertion(
     entity_id: i64,
     attr_entid: i64,
@@ -1941,7 +1894,20 @@ fn resolve_entity_place(value: &edn::Value, names: &mut Names<'_>) -> Result<i64
             got_value: i.to_string(),
         }
         .into()),
-        edn::Value::Integer(i) => Ok(*i),
+        edn::Value::Integer(i) => {
+            // A datom on a transaction id nobody has had yet would become part of
+            // the transaction that gets it.
+            if *i >= TX_PARTITION && !transaction_exists(*i, names.qs)? {
+                return Err(MentatError::EntityNotFound {
+                    ident: i.to_string(),
+                    message: "It is in the transaction partition, and no transaction has had this \
+                              id. To annotate this transaction, use \"datomic.tx\"."
+                        .to_string(),
+                }
+                .into());
+            }
+            Ok(*i)
+        }
         edn::Value::Text(s) => names.tempid(s),
         edn::Value::Keyword(kw) => {
             let ident_str = format!("{}", kw);
@@ -1998,6 +1964,14 @@ fn resolve_entity_place(value: &edn::Value, names: &mut Names<'_>) -> Result<i64
         }
         .into()),
     }
+}
+
+/// Where the transaction partition (:db.part/tx) starts.
+const TX_PARTITION: i64 = 1_000_000_000_000;
+
+fn transaction_exists(tx: i64, qs: &str) -> Result<bool, BoxErr> {
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM {qs}.transactions WHERE tx = $1)");
+    Ok(Spi::get_one_with_args::<bool>(&sql, &[tx.into()])?.unwrap_or(false))
 }
 
 /// Resolve attribute (entid or ident) using cache. Errors if the ident is not found.

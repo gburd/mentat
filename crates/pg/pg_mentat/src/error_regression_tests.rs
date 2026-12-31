@@ -239,6 +239,74 @@ mod tests {
         ));
     }
 
+    /// Every item of a transaction is read whole or refused: nothing is skipped,
+    /// cut short, or taken for another operation.
+    #[pg_test]
+    fn malformed_transaction_items_are_errors() {
+        setup();
+        Spi::run(
+            "SELECT edn_t('[{:db/ident :mf/id :db/valueType :db.type/string \
+                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity} \
+                {:db/ident :mf/tag :db/valueType :db.type/string :db/cardinality :db.cardinality/many}]')",
+        )
+        .expect("schema");
+        Spi::run("SELECT edn_t('[{:mf/id \"x\" :mf/tag \"kept\"}]')").expect("data");
+        for (item, says) in [
+            (r#"(:db/add "t" :mf/tag "a")"#, "can't contain a list"),
+            (r#""hello""#, "can't contain a text/string"),
+            ("42", "can't contain a integer"),
+            ("nil", "can't contain a nil"),
+            ("[]", "doesn't start with an operation"),
+            (r#"["t" :mf/tag "a"]"#, "doesn't start with an operation"),
+            (
+                r#"[:db/add "t" :mf/tag "a" "b"]"#,
+                ":db/add takes 3 arguments (e a v), got 4",
+            ),
+            (
+                r#"[:db/retract [:mf/id "x"] :mf/tag]"#,
+                ":db/retract takes 3 arguments",
+            ),
+            (
+                r#"[:db/cas [:mf/id "x"] :mf/id "x"]"#,
+                ":db/cas takes 4 arguments",
+            ),
+            (
+                r#"[:db/retractEntity [:mf/id "x"] 1]"#,
+                ":db/retractEntity takes 1 argument",
+            ),
+            (
+                r#"[:acct/add [:mf/id "x"] :mf/tag "a"]"#,
+                "unknown transaction operation ':acct/add'",
+            ),
+            (
+                r#"[:acct/retract [:mf/id "x"] :mf/tag "kept"]"#,
+                "':acct/retract'",
+            ),
+            (
+                r#"[:add [:mf/id "x"] :mf/tag "a"]"#,
+                "unknown transaction operation ':add'",
+            ),
+            (r#"[:db/add -1 :mf/tag "a"]"#, "invalid-entity-place"),
+            (
+                r#"[:db/add 1500000000000 :mf/tag "a"]"#,
+                "no transaction has had this id",
+            ),
+        ] {
+            let tx = format!(r#"[{{:mf/id "y"}} {item}]"#);
+            let err = error_message(&format!("SELECT edn_t('{tx}')"));
+            assert!(err.contains(says), "{item}: {err}");
+        }
+        let tags = Spi::get_one::<String>(
+            "SELECT string_agg(v, ',' ORDER BY v) FROM mentat.current_text c JOIN mentat.idents i ON i.entid = c.a \
+              WHERE i.ident IN (':mf/tag', ':mf/id')",
+        );
+        assert_eq!(
+            tags.unwrap().as_deref(),
+            Some("kept,x"),
+            "nothing was written"
+        );
+    }
+
     // ========================================================================
     // :db.error/invalid-query
     // ========================================================================
