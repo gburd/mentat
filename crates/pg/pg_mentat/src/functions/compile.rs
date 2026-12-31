@@ -461,11 +461,19 @@ impl<'q> Compiler<'q> {
         if history {
             return rows;
         }
+        format!("{rows} AND {}", self.holds(ty, "g"))
+    }
+
+    /// The condition that row `x` of the log of type `ty` still holds at the
+    /// basis: it asserts, and no later row up to the basis retracts it.
+    fn holds(&self, ty: Ty, x: &str) -> String {
+        let (prefix, sid, table) = (&self.prefix, &self.sid, ty.table());
+        let as_of = self.as_of.as_ref().map(|t| format!(" AND r.tx <= {t}"));
         format!(
-            "{rows} AND g.added AND NOT EXISTS (SELECT 1 FROM {log} AS r \
-             WHERE r.store_id = {sid} AND r.e = g.e AND r.a = g.a AND r.v = g.v AND NOT r.added \
-             AND r.tx > g.tx{})",
-            bound(&self.as_of, "<=", "r.tx")
+            "{x}.added AND NOT EXISTS (SELECT 1 FROM {prefix}datoms_{table}_new AS r \
+             WHERE r.store_id = {sid} AND r.e = {x}.e AND r.a = {x}.a AND r.v = {x}.v \
+             AND NOT r.added AND r.tx > {x}.tx{})",
+            as_of.unwrap_or_default()
         )
     }
 
@@ -648,8 +656,16 @@ impl<'q> Compiler<'q> {
         let d = self.alias('d');
         let value = match ty {
             Some(ty) => {
-                let datoms = self.datoms(ty, attr, history);
+                // As of a transaction, the check for retractions goes beside
+                // the joins of the body, not in the subquery. There it would
+                // count as a relation to join, and the planner orders only
+                // join_collapse_limit (8) of those together.
+                let as_of = self.as_of.is_some() && !history;
+                let datoms = self.datoms(ty, attr, history || as_of);
                 b.from.push(format!("({datoms}) AS {d}"));
+                if as_of {
+                    b.conds.push(self.holds(ty, &d));
+                }
                 self.typed_scans += 1;
                 Term::One(format!("{d}.v"), ty)
             }
