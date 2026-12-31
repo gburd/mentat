@@ -9,6 +9,7 @@
 //! change starts from the state the one before it left, and which ends at the
 //! current value, and hands the changes the same ids in that order.
 
+use super::bootstrap_entids::{DB_CARDINALITY, DB_CARDINALITY_MANY as MANY};
 use super::rows::{by_index, read_value, run, Datom, Pair, Rows, TYPES};
 use super::{format_typed_value, BoxErr, TypedValue};
 use crate::error::MentatError;
@@ -128,6 +129,10 @@ fn repair_tx_order(
 /// The histories of one value type that can't have happened in tx order: a
 /// datom asserted while live or retracted while not, a cardinality-one (e, a)
 /// with two values, or a last row that disagrees with the current state.
+///
+/// An attribute that was ever cardinality-many could have several values then, and
+/// the ids don't say reliably when it was altered: its values are looked at one by
+/// one, like those of an attribute that is cardinality-many now.
 fn out_of_order(ty: &str, rows: &Rows<'_>) -> Result<Vec<History>, BoxErr> {
     let v = match ty {
         "instant" => crate::types::instant::sql_micros_from_instant("v"),
@@ -136,15 +141,20 @@ fn out_of_order(ty: &str, rows: &Rows<'_>) -> Result<Vec<History>, BoxErr> {
     let sql = format!(
         "SELECT e, a, many, tx, added, {v}, no_history FROM ( \
            SELECT l.*, pg_catalog.bool_or(bad) OVER (PARTITION BY e, a, CASE WHEN many THEN v END) AS any_bad \
-             FROM (SELECT d.*, s.cardinality::text = 'many' AS many, s.no_history, \
+             FROM (SELECT d.*, s.many, s.no_history, \
                           d.added = coalesce(pg_catalog.lag(d.added) OVER (PARTITION BY d.e, d.a, d.v \
                                                                 ORDER BY d.tx), false) \
                        OR (pg_catalog.lead(d.added) OVER (PARTITION BY d.e, d.a, d.v ORDER BY d.tx) IS NULL \
                            AND d.added <> (c.e IS NOT NULL)) \
-                       OR (s.cardinality::text = 'one' \
+                       OR (NOT s.many \
                            AND pg_catalog.sum(CASE WHEN d.added THEN 1 ELSE -1 END) \
                                  OVER (PARTITION BY d.e, d.a ORDER BY d.tx) > 1) AS bad \
-                     FROM {qs}.datoms_{ty}_new d JOIN {qs}.schema s ON s.entid = d.a \
+                     FROM {qs}.datoms_{ty}_new d \
+                     JOIN (SELECT entid, no_history, cardinality::text = 'many' OR EXISTS ( \
+                                    SELECT 1 FROM {qs}.datoms_ref_new c \
+                                     WHERE c.store_id = $1 AND c.e = entid \
+                                       AND c.a = {DB_CARDINALITY} AND c.v = {MANY}) AS many \
+                             FROM {qs}.schema) s ON s.entid = d.a \
                      LEFT JOIN {qs}.current_{ty} c \
                        ON (c.store_id, c.e, c.a, c.v) = (d.store_id, d.e, d.a, d.v) \
                     WHERE d.store_id = $1) l) x \

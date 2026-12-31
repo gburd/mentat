@@ -137,6 +137,8 @@ mod bootstrap_entids {
     #[expect(dead_code)]
     pub const DB_DOC: i64 = 19;
     pub const DB_TX_INSTANT: i64 = 50;
+    /// `:db.cardinality/many`.
+    pub const DB_CARDINALITY_MANY: i64 = 81;
 }
 
 /// Schema attribute properties collected during the first pass.

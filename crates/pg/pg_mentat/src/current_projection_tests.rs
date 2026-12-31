@@ -1033,4 +1033,56 @@ mod tests {
             verify_clean();
         }
     }
+
+    /// An attribute had several values at once, rightly, before it became
+    /// cardinality-one. Also when it went back and forth, and for a unique one.
+    #[pg_test]
+    fn repair_leaves_the_history_of_altered_attributes_alone() {
+        setup();
+        let t = |edn: &str| {
+            Spi::run_with_args("SELECT edn_t($1)", &[edn.into()])
+                .unwrap_or_else(|e| panic!("{edn}: {e}"))
+        };
+        for (name, unique, again) in [
+            ("a", "", false),
+            ("b", "", true),
+            ("u", ":db/unique :db.unique/identity", true),
+        ] {
+            t(&format!(
+                "[{{:db/ident :al/{name} :db/valueType :db.type/string \
+                   :db/cardinality :db.cardinality/many {unique}}} \
+                  {{:db/ident :al/id{name} :db/valueType :db.type/string \
+                   :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}} \
+                  {{:al/id{name} \"e\"}}]"
+            ));
+            let to = |cardinality: &str| {
+                t(&format!(
+                    "[[:db/add :al/{name} :db/cardinality :db.cardinality/{cardinality}]]"
+                ))
+            };
+            let each = |op: &str, values: &[&str]| {
+                for v in values {
+                    t(&format!(
+                        "[[:db/{op} [:al/id{name} \"e\"] :al/{name} \"{v}\"]]"
+                    ));
+                }
+            };
+            each("add", &["x", "y"]);
+            each("retract", &["x"]);
+            to("one");
+            each("add", &["z"]);
+            if again {
+                to("many");
+                each("add", &["x", "y"]);
+                each("retract", &["z", "x"]);
+                to("one");
+                each("add", &["w"]);
+            }
+        }
+        verify_clean();
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT count(*) FROM mentat.repair_tx_order('default', false)"),
+            Ok(Some(0))
+        );
+    }
 }

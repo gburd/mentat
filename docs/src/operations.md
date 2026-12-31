@@ -569,6 +569,9 @@ the repair deletes the spare rows, which recorded no change.
 A fact it reports as `skipped` has rows missing from its log, so no order fits:
 its current value and its history stay as they are.
 
+The values of an attribute that was ever `:db.cardinality/many` are repaired one by
+one, also if it is `:db.cardinality/one` now: it could rightly hold several of them.
+
 `mentat.rebuild_current_projection(store_id)` repairs the current-state tables
 from the log, and is safe on such a store. It changes only what the log proves: a
 fact that was asserted and never retracted is live, and one that was never
