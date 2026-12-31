@@ -165,7 +165,14 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
     }
     let has = |name: &str| tables.contains(name);
     let path = conn.path().unwrap_or_default();
-    Ok(if version == 0 {
+    let has_store = has("datoms") && has("timelined_transactions");
+    Ok(if version == 0 && has_store {
+        // SQLite's `.dump` leaves user_version out.
+        Some(format!(
+            "{path} has mentat's tables but no store version (PRAGMA user_version), as a store \
+             restored from an SQL dump does: set it to the version of the store that was dumped"
+        ))
+    } else if version == 0 {
         tables.iter().min().map(|table| {
             format!(
                 "{path} is another application's database (it has a table \"{table}\"), and mentat \
@@ -181,7 +188,7 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
             "{path} was written by a newer mentat (store version {version}; this one reads up to \
              {CURRENT_VERSION})"
         ))
-    } else if !has("timelined_transactions") {
+    } else if !has_store {
         Some(format!(
             "{path} was written by Mozilla Mentat 0.10 or older, whose layout this version can't \
              read or upgrade"

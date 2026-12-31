@@ -79,6 +79,25 @@ fn stores_this_version_cannot_read_are_refused_untouched() {
     refused(&newer, "newer mentat (store version 1000");
 }
 
+/// An SQL dump leaves the store version out; the error says how to put it back.
+#[test]
+fn a_store_restored_from_a_dump_needs_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restored.db");
+    drop(Store::open(path.to_str().unwrap()).unwrap());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    c.pragma_update(None, "user_version", 0).unwrap();
+    drop(c);
+    refused(&path, "restored from an SQL dump");
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.pragma_update(None, "user_version", version).unwrap();
+    drop(c);
+    Store::open(path.to_str().unwrap()).unwrap();
+}
+
 #[test]
 fn an_empty_file_becomes_a_store() {
     let dir = tempfile::tempdir().unwrap();
