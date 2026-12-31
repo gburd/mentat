@@ -362,3 +362,40 @@ BEGIN
     RETURN idx_name;
 END;
 $$;
+
+-- === pgw: symbols of the functions that write ===
+-- The last block, so that it finds every function.  From sql/27_dump_config.sql.
+--
+-- A session keeps the library it has loaded, also when an upgrade replaces the file.  So
+-- each function that writes gets a C symbol which no library before 1.23.0 has: a session
+-- that still has one fails when it writes, instead of writing history out of order (#412).
+-- src/functions/write_symbols.rs says which functions have such a symbol; the statement
+-- fails for the others.  pg_get_functiondef() has everything that somebody may have set
+-- with ALTER FUNCTION, and CREATE OR REPLACE keeps what refers to the function.
+DO $write_symbols$
+DECLARE
+    f RECORD;
+    old_path TEXT := pg_catalog.current_setting('search_path');
+BEGIN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
+    FOR f IN
+        SELECT pg_catalog.pg_get_functiondef(p.oid) AS def, '$function$' || p.prosrc AS symbol
+          FROM pg_depend d
+          JOIN pg_proc p ON p.oid = d.objid
+          JOIN pg_language l ON l.oid = p.prolang
+         WHERE d.classid = 'pg_proc'::regclass
+           AND d.refclassid = 'pg_extension'::regclass
+           AND d.refobjid = (SELECT oid FROM pg_extension WHERE extname = 'pg_mentat')
+           AND d.deptype = 'e'
+           AND l.lanname = 'c'
+           AND p.prosrc LIKE '%\_wrapper'
+    LOOP
+        BEGIN
+            EXECUTE pg_catalog.replace(f.def, f.symbol, f.symbol || '_pg_mentat_was_upgraded_reconnect');
+        EXCEPTION WHEN undefined_function THEN
+            NULL;
+        END;
+    END LOOP;
+    PERFORM pg_catalog.set_config('search_path', old_path, true);
+END
+$write_symbols$;

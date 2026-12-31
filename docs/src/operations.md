@@ -850,37 +850,35 @@ ids `mentat.excision_log` lists after the upgrade.
 
 ## 10. Upgrading to 1.23.0
 
-Run `ALTER EXTENSION pg_mentat UPDATE` in a session you open after installing the
-new package. One that has used pg_mentat before has the old library loaded, and the
-update fails there with `could not find function "start_rebuild_wrapper"`.
+A session keeps the library it has loaded until it ends, also when the file on disk is a
+new one. The library of 1.22.0 and before draws transaction ids too early, so two
+sessions that have it can write history out of order
+([above](#transaction-ids-out-of-order-before-1230)). So after the update, a write fails
+in a session that still has it, and the session has to reconnect. In this order, no write
+fails:
 
-The update from 1.19.1 or later takes milliseconds once no transaction that wrote to
-a store is open. It waits for such a moment for up to 30 s, and gets it beside
-clients that write without a pause, if their transactions are short: with 16 of them,
-10 ms each, it took half a second. While it tries, a write or a query waits 0.25 s
-for it at most. If a transaction that wrote to a store stays open for the 30 s, the
-update fails with SQLSTATE 55P03, `the stores stayed busy`, and changes nothing. End
-that transaction, or stop the writers, and run it again.
+1. Install the new package.
+2. Reconnect every session: restart the application or its connection pool, and mentatd,
+   or end the sessions with `pg_terminate_backend`. If pg_mentat is in `shared_preload_libraries`,
+   restart the server: there, a new session gets the library that the server has loaded.
+   The new library runs the 1.22.0 catalog, so you can take the next step at any time.
+3. Run `ALTER EXTENSION pg_mentat UPDATE`.
+4. If you have subscriptions or `on_write` views, run
+   `SELECT mentat.restore_triggers();` ([SQL functions](sql-functions.md)).
 
-From 1.18.0, stop the writers for the update. The update runs the 1.18.0 to 1.19.1 step first
-([section 9](#9-upgrading-to-1190)), which needs a moment without any reader or writer
-of a store and gives up after 30 s (`could not lock the stores' tables`): four clients
-that write without a pause are enough to keep it out. If a transaction is open that
-wrote to a store and was rolled back to a savepoint, the update fails as well, at once.
+**A session that still has the old library after the update** can read, and every
+function that writes fails there with SQLSTATE 42883 and PostgreSQL's own message:
 
-Reconnect every session that writes, right after `ALTER EXTENSION pg_mentat
-UPDATE`: restart the application or its connection pool, or end the sessions with
-`pg_terminate_backend`. A session keeps the library it has loaded until it ends,
-also when the file on disk is a new one. The library of 1.22.0 and before draws
-transaction ids too early, so two sessions that have it can go on writing history
-out of order (see [above](#transaction-ids-out-of-order-before-1230)), however long
-ago the upgrade was. A server restart after installing the new package does it too.
+```text
+ERROR:  could not find function "mentat_transact_wrapper_pg_mentat_was_upgraded_reconnect" in file "/usr/lib/postgresql/17/lib/pg_mentat.so"
+```
 
-Until then an old and a new session write to one store in turns: each waits for the
-other's transaction to end, whatever the two write. That keeps their history right,
-but it is slow, and two such sessions that write to the same two stores in opposite
-order, in one transaction each, can deadlock. This lists the sessions to reconnect,
-on Linux, for a superuser:
+The first part of the name is that of the function you called, here `edn_t`. It is the
+same for a write from a view, a trigger, a PL/pgSQL function, or a prepared statement.
+Nothing is written; reconnect. (If new sessions fail too, the server has preloaded the
+old library: restart it.) A statement that was already running when the update committed
+still ends normally. The old package can't run the upgraded catalog for the same reason:
+to go back to 1.22.0, restore a backup. This lists such sessions, on Linux, for a superuser:
 
 ```sql
 SELECT a.pid, a.usename, a.application_name, a.backend_start
@@ -888,3 +886,27 @@ SELECT a.pid, a.usename, a.application_name, a.backend_start
  WHERE a.datname = current_database() AND a.backend_type = 'client backend'
    AND pg_read_file('/proc/' || a.pid || '/maps') ~ 'pg_mentat\.so \(deleted\)';
 ```
+
+Between steps 1 and 3, an old and a new session write to one store in turns: each waits
+for the other's transaction to end, whatever the two write. That keeps their history
+right, but it is slow, and two such sessions that write to the same two stores in
+opposite order, in one transaction each, can deadlock.
+
+**The update** itself has to run in a session you open after installing the package. In
+one that has the old library, it fails with `could not find function
+"start_rebuild_wrapper"`, and changes nothing.
+
+From 1.19.1 or later it takes milliseconds once no transaction that wrote to a store is
+open. It waits for such a moment for up to 30 s, and gets it beside clients that write
+without a pause, if their transactions are short: with 16 of them, 10 ms each, it took
+half a second. While it tries, a write or a query waits 0.25 s for it at most. If a
+transaction that wrote to a store stays open for the 30 s, the update fails with SQLSTATE
+55P03, `the stores stayed busy`, and changes nothing. End that transaction, or stop the
+writers, and run it again. It can also fail so if a transaction that has only read stays
+open, and others write to several stores each: end the one that reads.
+
+From 1.18.0, stop the writers for the update. The update runs the 1.18.0 to 1.19.1 step first
+([section 9](#9-upgrading-to-1190)), which needs a moment without any reader or writer
+of a store and gives up after 30 s (`could not lock the stores' tables`): four clients
+that write without a pause are enough to keep it out. If a transaction is open that
+wrote to a store and was rolled back to a savepoint, the update fails as well, at once.

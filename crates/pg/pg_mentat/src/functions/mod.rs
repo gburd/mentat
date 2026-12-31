@@ -23,3 +23,4 @@ pub mod transact;
 pub mod txfn;
 pub mod virtual_tables;
 pub mod write_locks;
+mod write_symbols;

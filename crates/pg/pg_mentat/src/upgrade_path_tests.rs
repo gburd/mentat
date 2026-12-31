@@ -122,3 +122,14 @@ fn the_1_23_0_edge_has_the_fresh_definitions() {
         }
     }
 }
+
+/// The upgrade to 1.23.0 gives the functions that write their new C symbols as a fresh
+/// install does, after everything else: a definition that came later would undo it.
+#[test]
+fn the_1_23_0_edge_ends_with_the_write_symbols() {
+    let block = |s: &'static str| &s[s.find("DO $write_symbols$").expect("the block")..];
+    assert_eq!(
+        block(include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql")),
+        block(include_str!("../sql/27_dump_config.sql"))
+    );
+}
