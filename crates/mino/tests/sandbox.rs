@@ -617,6 +617,12 @@ fn limited_scripts_use_limited_memory() {
         let peak = peak_of(&src, 1);
         assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);
     }
+    // A list that is too large is refused before it is made: here one of the 2.6
+    // million characters of a string, which took 490 MB.
+    let src = "(let [s (loop [i 0 s \"kkkkk\"] (if (< i 19) (recur (inc i) (str s s)) s))] \
+                 (count (rest s)))";
+    let peak = peak_of(src, 1);
+    assert!(peak < 100 * MB, "{src}: {} MB", peak / MB);
 }
 
 /// A thread's interpreters are freed when it ends: 6 MB each.
