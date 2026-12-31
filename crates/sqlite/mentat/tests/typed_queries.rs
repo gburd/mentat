@@ -381,6 +381,7 @@ fn comparison_with_a_type_that_another_clause_rules_out() {
     let long_or_string = "(or [?e :v/l ?v] [?e :v/s ?v])";
     let string = "(or [_ :v/s ?v] (and [_ :v/s ?v] [_ :v/l _]))";
     let no_long = "(and [_ :v/l ?v] [(like ?v \"a%\")])";
+    let no_x = "(and [_ :v/l ?x] [(like ?x \"a%\")])";
     let query = |find: &str, clauses: &str| format!("[:find {find} :where {clauses}]");
     for clauses in [
         format!("(or-join [?v] [_ :v/s ?v] {no_long}) [(!= ?v 5)]"),
@@ -389,6 +390,12 @@ fn comparison_with_a_type_that_another_clause_rules_out() {
         format!("(or-join [?v] (and {long_or_string} {string}) [_ :v/s ?v]) [(!= ?v 5)]"),
         // Every arm of the inner or-join is ruled out.
         format!("(or-join [?v] [_ :v/s ?v] (or-join [?v] {no_long} {no_long})) [(!= ?v 5)]"),
+        // An arm that can't match, whose ?v could have any type, or isn't looked at.
+        "(or-join [?v] [_ :v/s ?v] (and [_ :v/l ?x] [(like ?x \"a%\")] [_ _ ?v])) [(!= ?v 5)]"
+            .to_string(),
+        format!(
+            "(or-join [?v] [_ :v/s ?v] (and (or-join [?x] {no_x} {no_x}) [_ :v/l ?v])) [(!= ?v 5)]"
+        ),
         // The ?v of the or-join is another one.
         "[_ :v/r ?v] (or-join [?e] [?e :v/l ?v] [?e :v/b _]) [(!= ?v 5)]".to_string(),
     ] {

@@ -611,13 +611,11 @@ impl ConjoiningClauses {
         for local in mentioned_vars.difference(&projected) {
             all_types.insert(local.clone(), ValueTypeSet::any());
         }
-        let mut add_types = |arm: &BTreeMap<Variable, ValueTypeSet>| {
-            for (var, types) in arm {
-                let all = all_types
-                    .entry(var.clone())
-                    .or_insert_with(ValueTypeSet::none);
-                *all = all.union(*types);
-            }
+        let mut add_types = |var: &Variable, types: ValueTypeSet| {
+            let all = all_types
+                .entry(var.clone())
+                .or_insert_with(ValueTypeSet::none);
+            *all = all.union(types);
         };
 
         for clause in join_clauses.into_iter() {
@@ -630,23 +628,33 @@ impl ConjoiningClauses {
                     receptacle.apply_clause(known, clause)?;
                 }
             }
-            add_types(&receptacle.ruled_out_types);
+            for (var, types) in &receptacle.ruled_out_types {
+                add_types(var, *types);
+            }
             if receptacle.is_known_empty() {
                 empty_because = receptacle.empty_because;
             } else {
                 receptacle.expand_column_bindings();
                 receptacle.prune_extracted_types();
                 receptacle.process_required_types();
-                add_types(&receptacle.known_types);
                 // An arm that a required type rules out turns out to be empty only now.  In the
                 // UNION it would be a SELECT with LIMIT 0, which SQL applies to the whole UNION.
                 if receptacle.is_known_empty() {
                     empty_because = receptacle.empty_because;
                 } else {
+                    for var in &projected {
+                        add_types(var, receptacle.known_type_set(var));
+                    }
                     self.unbound = self.unbound.take().or(receptacle.unbound.take());
                     acc.push(receptacle);
+                    continue;
                 }
             }
+            // The rest of an arm that can't match isn't looked at, so its variables could have any
+            // type.
+            projected
+                .iter()
+                .for_each(|var| add_types(var, ValueTypeSet::any()));
         }
 
         for (var, types) in all_types {
