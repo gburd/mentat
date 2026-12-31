@@ -254,6 +254,17 @@ mod tests {
                 .unwrap_or_default()
         };
         let write = |edn: &str| error(&format!("SELECT t('bq', '{edn}')"));
+        // The store's triggers after it. (What restore_triggers() returns counts what other
+        // tests have committed too.)
+        let restore = || -> i64 {
+            run("SELECT mentat.restore_triggers()");
+            Spi::get_one(
+                "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'mentat_bq.datoms'::regclass \
+                  AND tgname ~ '^mentat_(sub|matview)_trg_'",
+            )
+            .expect("triggers")
+            .expect("count")
+        };
         let schema = "[{:db/ident :b/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one} \
                        {:db/ident :b/o :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]";
         assert_eq!(write(schema), "");
@@ -315,18 +326,17 @@ mod tests {
             set(":b/n", ":b/gone");
             let broken = write("[{:b/o 2}]");
             assert!(broken.contains(name) && broken.contains(remove), "{broken}");
-            // restore_triggers() goes on, and doesn't count it. After a restore, when it
-            // has no trigger, it gets none.
-            let restore = || Spi::get_one::<i64>("SELECT mentat.restore_triggers()");
-            let working = restore().expect("restore").expect("count");
+            // restore_triggers() goes on. After a restore, when it has no trigger, it gets
+            // none.
+            restore();
             run("DO $$ DECLARE t NAME; BEGIN \
                    FOR t IN SELECT tgname FROM pg_trigger WHERE tgrelid = 'mentat_bq.datoms'::regclass \
                               AND tgname ~ '^mentat_(sub|matview)_trg_' LOOP \
                      EXECUTE format('DROP TRIGGER %I ON mentat_bq.datoms', t); END LOOP; END $$");
-            assert_eq!(restore(), Ok(Some(working)));
+            assert_eq!(restore(), 0, "no trigger for {name}");
             assert_eq!(write("[{:b/o 3}]"), "", "{name} stops no write");
             set(":b/gone", ":b/n");
-            assert_eq!(restore(), Ok(Some(working + 1)));
+            assert_eq!(restore(), 1, "{name} works again");
             run(&format!("SELECT {remove}"));
         }
 
@@ -344,11 +354,8 @@ mod tests {
         run(&format!(
             "SELECT materialize('bq', 'bq_view', '{query}', 'on_write')"
         ));
-        let working = Spi::get_one::<i64>("SELECT mentat.restore_triggers()");
+        run("DROP TRIGGER mentat_matview_trg_bq_view ON mentat_bq.datoms");
         assert_eq!(write("[{:b/n 2}]"), "");
-        assert_eq!(
-            Spi::get_one::<i64>("SELECT mentat.restore_triggers()"),
-            working
-        );
+        assert_eq!(restore(), 1);
     }
 }

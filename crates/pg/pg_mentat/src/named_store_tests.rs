@@ -2692,7 +2692,16 @@ mod tests {
         .expect("as after a dump and restore");
         for _ in 0..2 {
             let n: Option<i64> = Spi::get_one("SELECT mentat.restore_triggers()").expect("restore");
-            assert_eq!(n, Some(3), "without rt_gone and rt_lost");
+            // It counts those that other tests have committed as well.
+            assert!(n >= Some(3), "{n:?}");
+            assert_eq!(
+                text(
+                    "SELECT string_agg(tgname, ' ' ORDER BY tgname) FROM pg_trigger \
+                      WHERE tgrelid = 'mentat.datoms'::regclass AND tgname ~ '_trg_rt_'"
+                ),
+                "mentat_matview_trg_rt_view mentat_sub_trg_rt_plain mentat_sub_trg_rt_token",
+                "without rt_gone and rt_lost"
+            );
         }
         assert_eq!(text(bodies), before);
         tx("default", "[{:p/name \"rt-1\"}]");
