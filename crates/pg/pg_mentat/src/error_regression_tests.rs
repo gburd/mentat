@@ -307,6 +307,22 @@ mod tests {
         );
     }
 
+    /// The user's value doesn't decide what kind of error it is: a conflict on
+    /// "40001" used to be retried five times and reported as a serialization
+    /// failure, because the message contains the value.
+    #[pg_test]
+    fn a_conflict_on_the_value_40001_is_a_unique_conflict() {
+        setup();
+        Spi::run(
+            "SELECT edn_t('[{:db/ident :zip/code :db/valueType :db.type/string \
+                 :db/cardinality :db.cardinality/one :db/unique :db.unique/value}]')",
+        )
+        .expect("schema");
+        Spi::run("SELECT edn_t('[{:zip/code \"40001\"}]')").expect("first");
+        let err = error_message("SELECT edn_t('[{:zip/code \"40001\"}]')");
+        assert!(err.starts_with(":db.error/unique-conflict"), "{err}");
+    }
+
     // ========================================================================
     // :db.error/invalid-query
     // ========================================================================

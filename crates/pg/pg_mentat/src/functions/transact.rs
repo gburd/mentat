@@ -75,12 +75,6 @@ impl Drop for TxContextGuard {
     }
 }
 
-/// Maximum number of retries for serialization failures (SQLSTATE 40001).
-const MAX_SERIALIZATION_RETRIES: u32 = 5;
-
-/// Base delay in milliseconds for exponential backoff on serialization retry.
-const BASE_RETRY_DELAY_MS: u64 = 10;
-
 /// Entids for built-in schema attributes (from bootstrap data in 06_bootstrap_data.sql).
 mod bootstrap_entids {
     pub const DB_IDENT: i64 = 10;
@@ -257,7 +251,6 @@ fn keyword_to_unique(kw: &edn::symbols::Keyword) -> Option<&'static str> {
     }
 }
 
-/// Helper to describe an EDN value type for error messages.
 /// Map a PostgreSQL schema name to a store name.
 ///
 /// `mentat` (the default schema) → `default`. Any other schema is expected
@@ -274,18 +267,7 @@ fn schema_to_store_name(schema: &str) -> &str {
     }
 }
 
-/// Check if a transaction result indicates schema-affecting changes.
-///
-/// The transaction result JSON includes a `"schema_changed"` field set by
-/// `execute_transaction_inner` when any datom's attribute matches a
-/// schema-defining entid (`:db/ident`, `:db/valueType`, `:db/cardinality`,
-/// `:db/unique`, `:db/index`, `:db/fulltext`, `:db/isComponent`,
-/// `:db/noHistory`).
-fn transaction_touched_schema(result_json: &str) -> bool {
-    // Fast path: check for the marker in the JSON result
-    result_json.contains("\"schema_changed\":true")
-}
-
+/// Describe an EDN value's type in error messages.
 fn value_type_name(value: &edn::Value) -> &'static str {
     match value {
         edn::Value::Nil => "nil",
@@ -502,18 +484,6 @@ fn resolve_store_schema(
     }
     store_management::validate_store_name(store_name)?;
     Ok(store_management::get_schema_for_store(store_name))
-}
-
-/// Check whether an error is a PostgreSQL serialization failure (SQLSTATE 40001)
-/// or deadlock detected (SQLSTATE 40P01). These are retriable errors.
-fn is_serialization_failure(err: &(dyn std::error::Error + Send + Sync)) -> bool {
-    let msg = err.to_string();
-    // PostgreSQL serialization failure indicators
-    msg.contains("40001")
-        || msg.contains("serialization_failure")
-        || msg.contains("could not serialize access")
-        || msg.contains("40P01")
-        || msg.contains("deadlock detected")
 }
 
 // ============================================================================
@@ -778,84 +748,14 @@ impl<'s> Names<'s> {
     }
 }
 
-/// Internal function containing the actual transaction logic.
+/// Run a transaction on the store in the PostgreSQL schema `schema` ("mentat" for
+/// the default store, or "mentat_<name>"), and return its report.
 ///
-/// The `schema` parameter is the PostgreSQL schema name (e.g., "mentat" for
-/// the default store, or "mentat_<name>" for a named store). All SQL
-/// queries are parameterized with this schema.
-///
-/// Runs within the caller's PostgreSQL transaction. Uses savepoints to ensure
-/// that schema installation and datom insertion are atomic: if Pass 2 (datom
-/// insertion) fails after schema was written in Pass 1, the savepoint rollback
-/// undoes the schema changes too.
-///
-/// Transaction isolation: Uses SERIALIZABLE isolation to prevent lost updates,
-/// non-repeatable reads, and phantom reads under concurrent writes. When two
-/// transactions conflict, PostgreSQL raises SQLSTATE 40001
-/// (serialization_failure). Serialization failures are automatically retried
-/// with exponential backoff (up to MAX_SERIALIZATION_RETRIES attempts).
-fn execute_transaction_body(
-    schema: &str,
-    edn_tx: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-    let mut attempt: u32 = 0;
-
-    loop {
-        attempt += 1;
-
-        match execute_transaction_inner(schema, edn_tx) {
-            Ok(result) => {
-                // Only invalidate the schema cache and bump the cross-backend
-                // generation counter if this transaction touched schema-defining
-                // attributes. Pure data writes skip this overhead.
-                let store_name = schema_to_store_name(schema);
-                if transaction_touched_schema(&result) {
-                    crate::cache::invalidate_store_cache(store_name);
-                    crate::cache::bump_store_generation(store_name);
-                }
-                crate::auto_index::after_transact();
-                return Ok(result);
-            }
-            Err(err) => {
-                if is_serialization_failure(err.as_ref()) && attempt < MAX_SERIALIZATION_RETRIES {
-                    // Exponential backoff: 10ms, 20ms, 40ms, 80ms, 160ms
-                    let delay_ms = BASE_RETRY_DELAY_MS * (1u64 << (attempt - 1));
-
-                    // Use pg_sleep for the delay since we're inside SPI.
-                    // Savepoint rollback happens automatically on error, so
-                    // the next attempt starts with a clean slate.
-                    let _ = Spi::run(&format!("SELECT pg_sleep({})", delay_ms as f64 / 1000.0));
-
-                    // Continue to next attempt
-                    continue;
-                }
-
-                // Not a serialization failure or retries exhausted
-                if is_serialization_failure(err.as_ref()) {
-                    return Err(MentatError::SerializationFailure {
-                        message: format!(
-                            "Transaction failed after {} attempts due to concurrent \
-                             modifications. The transaction was retried with exponential \
-                             backoff but could not be serialized. Original error: {}",
-                            attempt, err
-                        ),
-                        attempt,
-                    }
-                    .into());
-                }
-
-                return Err(err);
-            }
-        }
-    }
-}
-
-/// The inner transaction body, called by `execute_transaction_body` which
-/// handles retry logic for serialization failures.
-fn execute_transaction_inner(
-    schema: &str,
-    edn_tx: &str,
-) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+/// It runs in the caller's PostgreSQL transaction and at its isolation level. Any
+/// error aborts that transaction (or subtransaction), and undoes everything. A
+/// serialization failure or deadlock is PostgreSQL's own error, with its SQLSTATE,
+/// for the client to retry: a retry in here would run on the same snapshot.
+fn execute_transaction_body(schema: &str, edn_tx: &str) -> Result<String, BoxErr> {
     // Quote the schema name for safe SQL interpolation
     let qs = store_management::quote_ident(schema);
 
@@ -942,7 +842,14 @@ fn execute_transaction_inner(
     if !names.tx_named {
         written.tempids.remove(TX_TEMPID);
     }
-    Ok(report(&written, schema_change.changed()))
+    let schema_changed = schema_change.changed();
+    if schema_changed {
+        store_cache().invalidate();
+        crate::cache::bump_store_generation(store_name);
+    }
+    let report = report(&written, schema_changed);
+    crate::auto_index::after_transact();
+    Ok(report)
 }
 
 /// What the transaction as given does to the store as a whole.

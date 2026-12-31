@@ -277,39 +277,4 @@ mod tests {
         ))
         .expect(":db/retractEntity should still work");
     }
-
-    // ========================================================================
-    // Error type for serialization failure
-    // ========================================================================
-
-    #[pg_test]
-    fn test_serialization_failure_error_format() {
-        crate::ensure_extension_loaded();
-        // Test that the SerializationFailure error variant formats correctly
-        let err = crate::error::MentatError::SerializationFailure {
-            message: "test failure".to_string(),
-            attempt: 5,
-        };
-        let msg = format!("{}", err);
-        assert!(
-            msg.contains("serialization-failure"),
-            "error should contain serialization-failure: {}",
-            msg
-        );
-        assert!(
-            msg.contains("attempt 5"),
-            "error should contain attempt number: {}",
-            msg
-        );
-    }
-
-    #[pg_test]
-    fn test_serialization_failure_error_code() {
-        crate::ensure_extension_loaded();
-        let err = crate::error::MentatError::SerializationFailure {
-            message: "test".to_string(),
-            attempt: 1,
-        };
-        assert_eq!(err.error_code(), ":db.error/serialization-failure");
-    }
 }

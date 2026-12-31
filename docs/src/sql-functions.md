@@ -87,6 +87,9 @@ So a transaction function that reads a value and returns a plain assertion of
 a new one loses no update, as in Datomic. If one takes long, or your own
 transaction stays open after it, every other writer of the store waits.
 
+A serialization failure (SQLSTATE 40001) or a deadlock (40P01) is PostgreSQL's
+own error: retry the whole transaction. `edn_t` doesn't retry by itself.
+
 The transaction gets its id (`basis-t`) once it holds its locks. See
 [Transaction IDs](time-travel.md#transaction-ids) for the order that gives.
 
