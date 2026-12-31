@@ -120,6 +120,8 @@ impl Interp {
             boot.cells.iter().for_each(CellState::restore);
         }
         self.next_store_id = 0;
+        // Left over if the host caught a panic that came through here.
+        self.depth = 0;
         self.limits = Limits::default();
         self.check_hook = None;
         self.check_at = 0;

@@ -645,3 +645,26 @@ fn a_panicking_primitive_does_not_spoil_the_pool() {
     assert_eq!(it.eval_to_string("(map inc [1])").unwrap(), "(2)");
     assert_limit(&err_of(&mut it, "(loop [] (recur))"), ":steps");
 }
+
+/// So does one that the host catches before it drops the interpreter, however
+/// often: each leaves the depth it had reached.
+#[test]
+fn a_caught_panic_does_not_use_up_the_depth() {
+    for round in 0..20 {
+        let mut it = Interpreter::sandboxed();
+        it.set_limits(Limits {
+            depth: Some(100),
+            ..Default::default()
+        });
+        assert_eq!(
+            it.eval_to_string("(+ 1 (+ 2 3))").as_deref(),
+            Ok("6"),
+            "{round}"
+        );
+        it.register_prim_fn("host/boom", |_, _| panic!("boom"));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = it.eval("(+ 1 (+ 2 (+ 3 (host/boom))))");
+        }));
+        assert!(caught.is_err());
+    }
+}
