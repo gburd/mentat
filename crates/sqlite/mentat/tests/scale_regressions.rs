@@ -130,6 +130,43 @@ fn test_many_unique_values_in_one_tx() {
     assert!(unique < 8 * plain, "{plain:?}, unique: {unique:?}");
 }
 
+/// The value that a tempid upserts by is in the store: writing it again made an upsert as slow as
+/// a new entity.
+#[test]
+fn test_upserts_do_not_write_what_they_upsert_by() {
+    let mut store = Store::open("").expect("open");
+    store
+        .transact(
+            "[{:db/ident :u/id :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+               :db/unique :db.unique/identity :db/index true}
+              {:db/ident :u/key :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/unique :db.unique/identity :db/index true}
+              {:db/ident :u/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        )
+        .expect("schema");
+    store.transact("[{:u/id 1 :u/n 1}]").expect("new");
+    let report = store
+        .transact("[{:u/id 1 :u/key \"a\" :u/n 2} {:u/id 2 :u/n 3}]")
+        .expect("one upsert");
+    assert_eq!(
+        (report.datoms_asserted, report.datoms_retracted),
+        (Some(4), Some(1))
+    );
+    // What the transaction looked for in the datoms, to write what isn't there.
+    let mut searched = store
+        .sqlite_ref()
+        .prepare("SELECT i.v FROM idents AS i, temp.search_results WHERE i.e = a0 ORDER BY i.v")
+        .expect("search results");
+    let searched: Vec<String> = searched
+        .query_map([], |row| row.get(0))
+        .and_then(|rows| rows.collect())
+        .expect("search results");
+    assert_eq!(
+        searched,
+        [":db/txInstant", ":u/id", ":u/key", ":u/n", ":u/n"]
+    );
+}
+
 /// A list linked by identity refs resolves one link per step.  Each step looked at all links: a
 /// list of 3,000 took 10 times as long as in 1.22.0, and two equal ones of 1,000 a minute.
 #[test]

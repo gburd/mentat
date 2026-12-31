@@ -462,13 +462,16 @@ where
     /// transaction entity (#414), or a :db.unique/value assertion: none of them upserts.
     ///
     /// `holders` has the values that upserting has found in the store.
+    ///
+    /// Drops the values that their entity holds already, as every tempid does that has upserted:
+    /// the check is what tells, and writing them again would cost as much as writing new ones.
     fn check_unique_values(
         &self,
-        trie: &AEVTrie,
+        trie: &mut AEVTrie,
         mut holders: HashMap<AVPair, Entid>,
     ) -> Result<()> {
         let mut held: Vec<(AVPair, &Attribute, Entid)> = vec![];
-        for ((a, attribute), evs) in trie {
+        for ((a, attribute), evs) in trie.iter() {
             if attribute.unique.is_none() {
                 continue;
             }
@@ -490,10 +493,15 @@ where
         for (&av, &e) in self.store.resolve_avs(&others)?.iter() {
             holders.insert(av.clone(), e);
         }
+        let mut present = vec![];
         for (av @ (a, v), attribute, e) in &held {
             let Some(&holder) = holders.get(av) else {
                 continue;
             };
+            if holder == *e {
+                present.push(((*a, *attribute), *e, v));
+                continue;
+            }
             let released = trie
                 .get(&(*a, *attribute))
                 .and_then(|evs| evs.get(&holder))
@@ -501,8 +509,13 @@ where
                     o.retract.contains(v)
                         || (!attribute.multival && !o.add.is_empty() && !o.add.contains(v))
                 });
-            if holder != *e && !released {
+            if !released {
                 bail!(self.unique_conflict(*a, attribute, v, holder, *e));
+            }
+        }
+        for (key, e, v) in present {
+            if let Some(ars) = trie.get_mut(&key).and_then(|evs| evs.get_mut(&e)) {
+                ars.add.remove(v);
             }
         }
         Ok(())
@@ -1367,7 +1380,7 @@ where
                 ));
             }
 
-            self.check_unique_values(&aev_trie, holders)?;
+            self.check_unique_values(&mut aev_trie, holders)?;
 
             // Pipeline stage 4: final terms (after rewriting) -> DB insertions.
             // Collect into non_fts_*.

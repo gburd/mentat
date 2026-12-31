@@ -823,11 +823,11 @@ fn is_exact_as_double(c: &ColumnOrExpression) -> bool {
 ///
 /// They are compared as DOUBLEs.  That rounds a long past 2^53, which can make two numbers equal
 /// but never swaps them, so for equal DOUBLEs the exact integers decide.  (A double that large is
-/// an integer; one past HUGEINT is NULL as an integer, and equals no long.)  A row of the two
-/// compares in that order, and DuckDB can join on it.
+/// an integer.  2^63, to which the greatest longs round, is NULL as a BIGINT, and in a row a NULL
+/// is greater than any number.)  A row of the two compares in that order, and DuckDB can join on
+/// it.
 ///
-/// Both sides must be known to be numbers, or checked for it: in a row, a NULL is greater than
-/// any number.
+/// Both sides must be known to be numbers, or checked for it, because of those NULLs.
 fn push_duckdb_number_comparison(
     out: &mut dyn QueryBuilder,
     op: &str,
@@ -851,7 +851,7 @@ fn push_duckdb_number_comparison(
     push_side(out, right)
 }
 
-/// The number in a value on DuckDB, as a DOUBLE or as an `exact` HUGEINT.
+/// The number in a value on DuckDB, as a DOUBLE or as an `exact` BIGINT.
 fn push_duckdb_number(
     out: &mut dyn QueryBuilder,
     c: &ColumnOrExpression,
@@ -876,13 +876,9 @@ fn push_duckdb_number(
     }
     out.push_sql("coalesce(");
     part(out, "i")?;
-    out.push_sql(if exact {
-        "::HUGEINT, TRY_CAST("
-    } else {
-        "::DOUBLE, "
-    });
+    out.push_sql(if exact { ", TRY_CAST(" } else { "::DOUBLE, " });
     part(out, "d")?;
-    out.push_sql(if exact { " AS HUGEINT))" } else { ")" });
+    out.push_sql(if exact { " AS BIGINT))" } else { ")" });
     Ok(())
 }
 
