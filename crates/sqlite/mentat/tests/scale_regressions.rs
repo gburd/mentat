@@ -642,6 +642,40 @@ fn test_hashing_texts_does_not_cost_a_transaction_on_a_full_disk() {
     assert_eq!(count(&s, "[:find (count ?e) . :where [?e :t/n _]]"), 2);
 }
 
+/// Hashing many texts is spread over many transactions.  Each stops after 50 ms and writes only the
+/// pages of a part of the index: all pages of one large index took longer than the hashes.
+#[test]
+fn test_texts_are_hashed_in_short_steps() {
+    let (_dir, s) = store_without_hashes("steps");
+    let c = s.sqlite_ref();
+    mentat_db::db::extend_fulltext_hashes(c).expect("the table");
+    // 500,000 texts with a hash, of which only the last one has to be right.
+    c.execute_batch(
+        "WITH RECURSIVE i(x) AS (SELECT 3001 UNION ALL SELECT x + 1 FROM i WHERE x < 499999)
+         INSERT INTO fulltext_hashes (docid, hash) SELECT x, random() FROM i;
+         INSERT INTO fulltext_hashes (docid, hash) VALUES (500000, -5808556873153909620);
+         INSERT INTO fulltext_values_content (docid, c0text) VALUES (500000, 'a');",
+    )
+    .expect("hashes");
+    let one = |sql: &str, i: usize| -> i64 { c.query_row(sql, [], |r| r.get(i)).expect(sql) };
+    // More texts, without their words, which would take long to make.
+    let step = |from: i64, to: i64| {
+        c.execute_batch(&format!(
+            "WITH RECURSIVE i(x) AS (SELECT {from} UNION ALL SELECT x + 1 FROM i WHERE x < {to})
+             INSERT INTO fulltext_values_content (docid, c0text) SELECT x, x || ' is a text' FROM i;
+             PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        .expect("texts");
+        mentat_db::db::extend_fulltext_hashes(c).expect("a step");
+        let pages = one("PRAGMA wal_checkpoint", 1);
+        (one("SELECT count(*) FROM fulltext_hashes", 0), pages)
+    };
+    let (hashed, pages) = step(500_001, 505_000);
+    assert!(hashed > 500_000 && pages < 600, "{hashed}, {pages} pages");
+    let (more, _) = step(505_001, 750_000);
+    assert!(hashed < more && more < 750_000, "{hashed} -> {more}");
+}
+
 /// Hashing texts doesn't wait for another connection's write, on top of the wait of the
 /// transaction it comes before.
 #[test]

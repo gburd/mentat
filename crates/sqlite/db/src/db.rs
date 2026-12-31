@@ -1404,10 +1404,13 @@ fn resolve_avs_sql(count: usize) -> String {
 /// A text is never changed or removed, and docids only grow, so the table covers the texts up to
 /// its highest docid.  Those after it are found by reading them: a store that was made or written
 /// by a version before 1.23.0 has some, until `extend_fulltext_hashes` has caught up.
+///
+/// The index has a part for every 65,536 docids.  Hashes are in no order, so the next few thousand
+/// would each go to another page of one large index, and a commit would write most of it.
 const FULLTEXT_HASHES: [&str; 2] = [
     "CREATE TABLE IF NOT EXISTS main.fulltext_hashes
          (docid INTEGER PRIMARY KEY, hash INTEGER NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS main.idx_fulltext_hashes ON fulltext_hashes (hash)",
+    "CREATE INDEX IF NOT EXISTS main.idx_fulltext_hashes ON fulltext_hashes (docid >> 16, hash)",
 ];
 
 /// 64-bit FNV-1a.  Stores hold these, so it can't change.
@@ -1524,24 +1527,27 @@ fn fulltext_docids<'a>(
         return Ok(found);
     }
     let (covered, last) = fulltext_extent(conn)?;
-    // Looking up a text takes about as long as reading ten in order.
+    // Looking up a text in a part of the index takes about as long as reading ten in order.
+    let parts = |covered: i64| (covered >> 16) + 1;
     let covered = match covered {
-        Some(covered) if (wanted.len() as i64) < last / 10 => covered,
+        Some(covered) if (wanted.len() as i64) * parts(covered) < last / 10 => covered,
         _ => 0,
     };
     if covered > 0 {
         let mut stmt = conn.prepare_cached(
             "SELECT f.docid FROM main.fulltext_hashes AS h CROSS JOIN main.fulltext_values_content AS f
-             WHERE h.hash = ? AND f.docid = h.docid AND f.c0text = ?",
+             WHERE h.docid >> 16 = ? AND h.hash = ? AND f.docid = h.docid AND f.c0text = ?",
         )?;
         for text in &wanted {
-            let docid = stmt
-                .query_row(rusqlite::params![text_hash(text.as_bytes()), text], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            if let Some(docid) = docid {
-                found.insert(*text, docid);
+            let hash = text_hash(text.as_bytes());
+            for part in 0..parts(covered) {
+                let docid = stmt
+                    .query_row(rusqlite::params![part, hash, text], |row| row.get(0))
+                    .optional()?;
+                if let Some(docid) = docid {
+                    found.insert(*text, docid);
+                    break;
+                }
             }
         }
         wanted.retain(|text| !found.contains_key(text));
