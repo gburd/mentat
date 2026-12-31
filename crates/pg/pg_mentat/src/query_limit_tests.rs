@@ -1,0 +1,188 @@
+// mentat.query_timeout_ms stops the statement that runs the query, and no
+// limit of a query outlives it. The timeout used to be a SET LOCAL
+// statement_timeout, which has no effect on the running statement and stayed
+// for the rest of the transaction, over the caller's own.
+
+#[cfg(any(test, feature = "pg_test"))]
+#[pgrx::pg_schema]
+mod tests {
+    use pgrx::prelude::*;
+
+    /// 300 entities; `SLOW` joins them four times, which takes minutes.
+    const SLOW: &str = "[:find (count ?v) . :where [_ :ql/n ?v] [_ :ql/n ?b] [_ :ql/n ?c] \
+                        [_ :ql/n ?d] [(+ ?b ?c) ?x] [(< ?x ?d)]]";
+
+    fn setup() {
+        crate::ensure_extension_loaded();
+        Spi::run("SELECT bootstrap_schema()").expect("bootstrap_schema failed");
+        Spi::run(
+            "SELECT edn_t('[{:db/ident :ql/n :db/valueType :db.type/long \
+             :db/cardinality :db.cardinality/one}]')",
+        )
+        .expect("schema");
+        Spi::run(
+            "SELECT edn_t('[' || string_agg('{:ql/n ' || i || '}', ' ') || ']') \
+             FROM generate_series(1, 300) i",
+        )
+        .expect("data");
+        // Runs `stmt` in a subtransaction: its SQLSTATE, message and hint, or ''.
+        Spi::run(
+            "CREATE FUNCTION pg_temp.try(stmt TEXT) RETURNS TEXT LANGUAGE plpgsql AS $$
+             DECLARE h TEXT;
+             BEGIN
+               EXECUTE stmt;
+               RETURN '';
+             EXCEPTION WHEN query_canceled OR others THEN
+               GET STACKED DIAGNOSTICS h = PG_EXCEPTION_HINT;
+               RETURN SQLSTATE || ' ' || SQLERRM || ' ' || h;
+             END $$",
+        )
+        .expect("try");
+    }
+
+    fn text(sql: &str) -> String {
+        Spi::get_one::<String>(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .unwrap_or_default()
+    }
+
+    fn attempt(stmt: &str) -> String {
+        text(&format!(
+            "SELECT pg_temp.try('{}')",
+            stmt.replace('\'', "''")
+        ))
+    }
+
+    #[pg_test]
+    fn query_timeout_stops_the_running_statement() {
+        setup();
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 200").expect("guc");
+        // Any number: a rule that counts up for ever.
+        let endless = "[:find (max ?n) . :rules [[(n ?x) [(ground 1) ?x]] \
+                       [(n ?y) (n ?x) [(+ ?x 1) ?y]]] :where (n ?n)]";
+        for query in [SLOW, endless] {
+            for call in [
+                format!("SELECT edn_q('{query}', '{{}}')"),
+                format!("SELECT * FROM edn_q_rows('{query}', '{{}}')"),
+                format!("SELECT * FROM mentat_query_view('{query}', '{{}}')"),
+            ] {
+                let start = std::time::Instant::now();
+                let err = attempt(&call);
+                assert!(
+                    err.starts_with("57014 :db.error/query-timeout"),
+                    "{call}: {err}"
+                );
+                assert!(
+                    err.contains("SET LOCAL mentat.query_timeout_ms = 2000"),
+                    "{err}"
+                );
+                assert!(
+                    start.elapsed().as_secs() < 20,
+                    "{call}: {:?}",
+                    start.elapsed()
+                );
+            }
+        }
+    }
+
+    /// The timer is off after a query, whether it answers or fails, and each
+    /// query of a statement has its own time.
+    #[pg_test]
+    fn query_timeout_ends_with_the_query() {
+        setup();
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 300").expect("guc");
+        let quick = "SELECT edn_q('[:find (count ?e) . :where [?e :ql/n _]]', '{}')";
+        let fails =
+            "SELECT edn_q('[:find ?x :where [?e :ql/n ?n] [(- ?n ?n) ?z] [(/ ?n ?z) ?x]]', \
+                     '{}')";
+        for (stmt, sqlstate) in [(quick, ""), (fails, "22012")] {
+            assert_eq!(attempt(stmt).get(..5).unwrap_or(""), sqlstate, "{stmt}");
+            assert_eq!(attempt("SELECT pg_sleep(0.6)"), "", "after {stmt}");
+        }
+        // A timeout that was caught leaves nothing behind either.
+        let slow = format!("SELECT edn_q('{SLOW}', '{{}}')");
+        assert!(attempt(&slow).starts_with("57014"));
+        assert_eq!(attempt("SELECT pg_sleep(0.6)"), "");
+        // Eight times 100 ms, in one statement.
+        let many = format!("SELECT ({quick}), pg_sleep(0.1) FROM generate_series(1, 8)");
+        assert_eq!(attempt(&many), "");
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 0").expect("guc");
+        assert_eq!(attempt(quick), "");
+    }
+
+    /// A query leaves the caller's settings as they were.
+    #[pg_test]
+    fn settings_do_not_outlive_the_query() {
+        setup();
+        for guc in [
+            "statement_timeout = '10min'",
+            "temp_file_limit = '7MB'",
+            "work_mem = '3MB'",
+            "enable_seqscan = on",
+            "mentat.enable_optimizer_hints = on",
+        ] {
+            Spi::run(&format!("SET LOCAL {guc}")).expect(guc);
+        }
+        let settings = || {
+            text(
+                "SELECT string_agg(name || '=' || setting, ' ' ORDER BY name) FROM pg_settings \
+                 WHERE name IN ('statement_timeout', 'temp_file_limit', 'work_mem', \
+                 'enable_seqscan')",
+            )
+        };
+        let before = settings();
+        for query in [
+            "[:find (count ?e) . :where [?e :ql/n _]]",
+            "[:find ?x :where [?e :ql/n _]]",
+        ] {
+            attempt(&format!("SELECT edn_q('{query}', '{{}}')"));
+            attempt(&format!("SELECT * FROM edn_q_rows('{query}', '{{}}')"));
+            assert_eq!(settings(), before, "{query}");
+        }
+    }
+
+    /// mentat.temp_file_limit = '-1' is no limit, as the error's hint says.
+    #[pg_test]
+    fn temp_file_limit_can_be_turned_off() {
+        setup();
+        Spi::run("SET LOCAL work_mem = '64kB'").expect("guc");
+        Spi::run("SET LOCAL temp_file_limit = '64kB'").expect("guc");
+        let sort = "SELECT edn_q('[:find ?a ?b :where [?a :ql/n ?x] [?b :ql/n ?y] [(+ ?x ?y) ?z] \
+                    :order ?z :limit 50000]', '{}')";
+        Spi::run("SET LOCAL mentat.temp_file_limit = '64kB'").expect("guc");
+        assert!(attempt(sort).contains("(or '-1' for no limit)"));
+        Spi::run("SET LOCAL mentat.temp_file_limit = '-1'").expect("guc");
+        assert_eq!(attempt(sort), "");
+    }
+
+    /// recursive()'s max_depth is a depth, not a number of rows.
+    #[pg_test]
+    fn recursive_view_limits_depth() {
+        setup();
+        Spi::run(
+            "CREATE TABLE ql_edge AS SELECT 0 AS parent, i AS child FROM generate_series(1, 150) i",
+        )
+        .expect("edges");
+        Spi::run("INSERT INTO ql_edge SELECT i, i + 1 FROM generate_series(150, 400) i")
+            .expect("chain");
+        let rows = |depth: &str| {
+            Spi::get_one_with_args::<String>(
+                &format!("SELECT recursive('default', 'ql_v', 'r', $1, $2 {depth})"),
+                &[
+                    "SELECT child, ARRAY[child] AS path FROM ql_edge WHERE parent = 0".into(),
+                    "SELECT e.child, r.path || e.child FROM r JOIN ql_edge e ON e.parent = r.child"
+                        .into(),
+                ],
+            )
+            .expect("recursive");
+            let n = Spi::get_one::<i64>("SELECT count(*) FROM mentat.ql_v");
+            Spi::run("SELECT drop_recursive('default', 'ql_v')").expect("drop");
+            n.expect("count").expect("NULL")
+        };
+        // 150 children, and below the last one a chain of 251.
+        assert_eq!(rows(""), 150 + 99);
+        assert_eq!(rows(", 1"), 150);
+        assert_eq!(rows(", 3"), 152);
+        assert_eq!(rows(", 0"), 150 + 251);
+    }
+}

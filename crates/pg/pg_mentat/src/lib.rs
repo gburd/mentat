@@ -869,6 +869,8 @@ mod query_edge_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod query_join_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod query_limit_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod query_pattern_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod query_predicate_exhaustive_tests;

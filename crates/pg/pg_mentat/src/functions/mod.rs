@@ -7,6 +7,7 @@ pub mod entity;
 pub mod excision;
 pub(crate) mod find;
 pub mod helpers;
+pub(crate) mod limits;
 pub mod materialized_views;
 pub mod pull;
 pub mod query;

@@ -1,6 +1,7 @@
 use crate::error::MentatError;
 use crate::functions::compile::{var_names, Compiler, Inputs, Rows};
 use crate::functions::find::{self, element_name, has_aggregates, Cell, Column, Window};
+use crate::functions::limits;
 use crate::functions::store_management::{get_schema_for_store, quote_ident};
 use crate::functions::value::{Lit, Scalar, Style, Ty};
 use edn::query::{
@@ -260,7 +261,7 @@ fn store_name_from_prefix(schema_prefix: &str) -> &str {
 // ============================================================================
 
 /// Describes the complexity of a generated SQL query, used to decide
-/// which optimizer hints (SET LOCAL) to apply before execution.
+/// which planner settings to run it with.
 #[derive(Default)]
 struct QueryComplexity {
     /// Number of datom table joins (pattern clauses).
@@ -330,109 +331,6 @@ struct ComplexityInfo {
     cte: bool,
     /// Whether the query uses UNION (OR clauses).
     union_all: bool,
-}
-
-/// Apply optimizer hints and resource limits before executing a Mentat query.
-///
-/// Sets transaction-local GUCs (`SET LOCAL` semantics) via
-/// `pg_sys::set_config_option` with `GUC_ACTION_LOCAL`, NOT via a SQL
-/// `SET LOCAL` statement. The reason: a SQL `SET` executed through SPI is
-/// rejected with "SET is not allowed in a non-volatile function" once the
-/// query path runs under read-only SPI (which it now does so Datalog reads
-/// work on a hot-standby, where `Spi::update`/`mark_mutable` would assign an
-/// XID and fail with "cannot assign TransactionIds during recovery").
-/// `set_config_option` changes the GUC directly in C, which is permitted in
-/// a read-only/recovery transaction and reverts automatically at
-/// transaction end. This keeps the whole Datalog query path standby-safe
-/// without breaking the resource limits.
-///
-/// Resource limits applied:
-/// - `statement_timeout`: prevents runaway queries (mentat.query_timeout_ms)
-/// - `temp_file_limit`: prevents disk exhaustion (mentat.temp_file_limit)
-/// - `enable_seqscan = off`: encourage index usage on datoms table
-/// - `work_mem`: increased for complex queries (mentat.default_work_mem)
-///
-/// Note: Recursive CTE depth is controlled via the LIMIT clause in the CTE
-/// output (see recursive_queries.rs), governed by `mentat.max_recursion_depth`.
-fn set_local_guc(name: &str, value: &str) {
-    let Ok(c_name) = std::ffi::CString::new(name) else {
-        return;
-    };
-    let Ok(c_value) = std::ffi::CString::new(value) else {
-        return;
-    };
-    // Set with the caller's own privilege: PGC_SUSET for superusers, else
-    // PGC_USERSET, exactly as a SQL `SET LOCAL` would. A parameter the caller
-    // may not set (temp_file_limit is PGC_SUSET) is then refused, and the
-    // refusal must not abort the query: these are best-effort limits and
-    // hints, not correctness requirements. elevel 0 with a session source
-    // would be promoted to ERROR inside set_config_option, so pass DEBUG1
-    // explicitly; set_config_option returns 0 on refusal.
-    //
-    // Before 1.6.2 this passed PGC_USERSET with elevel 0, so every
-    // edn_q by a non-superuser failed with `permission denied to set
-    // parameter "temp_file_limit"` (on PG15+ superusers passed the ACL check;
-    // on PG13/14 even superusers failed).
-    //
-    // SAFETY: name/value are valid NUL-terminated C strings for the duration
-    // of the call. set_config_option with GUC_ACTION_LOCAL is the C-level
-    // equivalent of `SET LOCAL` and is safe in a read-only / recovery
-    // transaction.
-    unsafe {
-        let context = if pgrx::pg_sys::superuser() {
-            pgrx::pg_sys::GucContext::PGC_SUSET
-        } else {
-            pgrx::pg_sys::GucContext::PGC_USERSET
-        };
-        pgrx::pg_sys::set_config_option(
-            c_name.as_ptr(),
-            c_value.as_ptr(),
-            context,
-            pgrx::pg_sys::GucSource::PGC_S_SESSION,
-            pgrx::pg_sys::GucAction::GUC_ACTION_LOCAL,
-            true,
-            pgrx::pg_sys::DEBUG1 as i32,
-            false,
-        );
-    }
-}
-
-fn apply_optimizer_hints(_client: &pgrx::spi::SpiClient<'_>, complexity: &QueryComplexity) {
-    // --- Resource limits (always applied, regardless of optimizer hints setting) ---
-
-    // Statement timeout: prevents runaway queries
-    let timeout_ms = crate::planner::query_timeout_ms();
-    if timeout_ms > 0 {
-        set_local_guc("statement_timeout", &timeout_ms.to_string());
-    }
-
-    // Temp file limit: prevents disk exhaustion from large sorts/hash joins
-    let temp_limit = crate::planner::temp_file_limit();
-    if temp_limit.chars().all(|c| c.is_ascii_alphanumeric()) {
-        set_local_guc("temp_file_limit", &temp_limit);
-    }
-
-    // --- Optimizer hints (only when enabled) ---
-
-    if !crate::planner::optimizer_hints_enabled() {
-        return;
-    }
-
-    // For any Mentat query that touches the datoms table, discourage
-    // sequential scans so the planner prefers the covering indexes
-    // (EAVT, AEVT, AVET, VAET).
-    set_local_guc("enable_seqscan", "off");
-
-    // For complex queries, bump work_mem to allow larger in-memory
-    // sorts and hash tables.
-    if complexity.is_complex() {
-        let work_mem = crate::planner::default_work_mem();
-        // Defensive: only pass values that look like a memory size
-        // (digits optionally followed by a unit suffix).
-        if work_mem.chars().all(|c| c.is_ascii_alphanumeric()) {
-            set_local_guc("work_mem", &work_mem);
-        }
-    }
 }
 
 /// Temporal query options parsed from the inputs JSON parameter.
@@ -843,56 +741,6 @@ fn spi_exec_error(e: pgrx::spi::SpiError) -> Error {
     })
 }
 
-/// Run `f` (which executes generated SQL) and, if PostgreSQL aborts it for
-/// exceeding temp_file_limit -- which edn_q sets from mentat.temp_file_limit
-/// -- re-raise the error naming the mentat GUC and a value to try. Any other
-/// error propagates unchanged.
-fn with_limit_hints<R>(f: impl FnOnce() -> R + std::panic::UnwindSafe) -> R {
-    use pgrx::pg_sys::panic::{CaughtError, ErrorReport};
-    use pgrx::PgSqlErrorCode;
-    let mut f = Some(f);
-    PgTryBuilder::new(std::panic::AssertUnwindSafe(|| (f.take().expect("once"))()))
-        .catch_when(PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, |e| {
-            let current = crate::planner::temp_file_limit();
-            let msg = match &e {
-                CaughtError::PostgresError(r) | CaughtError::ErrorReport(r) => {
-                    r.message().to_string()
-                }
-                CaughtError::RustPanic { ereport, .. } => ereport.message().to_string(),
-            };
-            if !msg.contains("temp_file_limit") {
-                e.rethrow();
-            }
-            ErrorReport::new(
-                PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED,
-                format!(
-                    ":db.error/temp-file-limit-exceeded {msg} (edn_q applies \
-                     temp_file_limit from mentat.temp_file_limit = {current})"
-                ),
-                "mentat",
-            )
-            .set_hint(format!(
-                "As a superuser: SET LOCAL mentat.temp_file_limit = '{}' (or '-1' for no \
-                 limit), or narrow the query (more specific :where clauses, :limit) so it \
-                 sorts/hashes less. Large results: stream them with edn_q_rows.",
-                suggest_size(&current)
-            ))
-            .report(pgrx::PgLogLevel::ERROR);
-            unreachable!("ERROR does not return")
-        })
-        .execute()
-}
-
-/// Four times a memory-size GUC value like "1GB" / "512MB" (or "4GB").
-fn suggest_size(current: &str) -> String {
-    let digits: String = current.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let unit = &current[digits.len()..];
-    match digits.parse::<i64>() {
-        Ok(n) if n > 0 => format!("{}{}", n * 4, unit.trim()),
-        _ => "4GB".to_string(),
-    }
-}
-
 /// Internal implementation of the Datalog query executor, parameterized by schema prefix.
 ///
 /// All public query entry points delegate to this function.
@@ -905,7 +753,7 @@ pub(crate) fn mentat_query_internal(
     let pq = prepare_query(query, &inputs.0, schema_prefix)?;
     // Record the generated SQL for monitoring (slow query logging)
     timer.set_sql(&pq.sql);
-    let results = with_limit_hints(|| pq.render(fetch_all(&pq)?))?;
+    let results = limits::run(pq.complexity.is_complex(), || pq.render(fetch_all(&pq)?))?;
     let response = format_find_response(&pq.parsed.find_spec, &pq.find_vars, results);
     let _elapsed_ms = timer.finish();
     Ok(JsonB(response))
@@ -913,13 +761,11 @@ pub(crate) fn mentat_query_internal(
 
 /// Run the query and read its rows, up to mentat.max_result_rows.
 ///
-/// Read-only SPI connection: the Datalog query path only reads and issues SET
-/// LOCAL hints. Using `Spi::connect` (not `connect_mut`) keeps the
+/// Read-only SPI connection: the Datalog query path only reads. Using `Spi::connect` (not `connect_mut`) keeps the
 /// transaction immutable so no XID is assigned -- required to run on a
 /// hot-standby in recovery.
 fn fetch_all(pq: &PreparedQuery) -> Result<Vec<Vec<Cell>>, Error> {
     Spi::connect(|client| {
-        apply_optimizer_hints(client, &pq.complexity);
         let mut rows = Vec::new();
         let row_limit = pq.max_rows.map_or(usize::MAX, |m| m as usize);
         for row in execute_cached_query(client, &pq.sql, &pq.params, &pq.complexity)
@@ -998,9 +844,8 @@ fn mentat_query_rows(
         })
     };
 
-    with_limit_hints(|| {
+    limits::run(pq.complexity.is_complex(), || {
         Spi::connect(|client| {
-            apply_optimizer_hints(client, &pq.complexity);
             let mut cursor = client
                 .try_open_cursor(pq.sql.as_str(), &pq.params)
                 .map_err(spi_exec_error)?;
@@ -1476,7 +1321,9 @@ fn mentat_query_view_internal(
             suggestion: Some("Use edn_q() for queries with more than 8 columns".to_string()),
         }));
     }
-    let rows = with_limit_hints(|| pq.render_text(fetch_all(&pq)?))?;
+    let rows = limits::run(pq.complexity.is_complex(), || {
+        pq.render_text(fetch_all(&pq)?)
+    })?;
     Ok((1i64..)
         .zip(rows)
         .map(|(n, row)| {

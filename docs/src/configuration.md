@@ -33,7 +33,18 @@ COMMIT;
 | Range | 0 - 2147483647 |
 | Context | userset |
 
-Maximum execution time for a single Datalog query in milliseconds. Queries exceeding this limit are cancelled. Set to 0 to disable (not recommended in production).
+Maximum execution time for a single Datalog query in milliseconds: `edn_q`, `edn_q_rows`, `mentat_query_view` and the functions built on them.  Each query has its own time, also when one SQL statement or PL/pgSQL function runs several.  Set to 0 to disable (not recommended in production).
+
+A query that runs out of time fails with SQLSTATE `57014` (`query_canceled`) and an error that names this setting:
+
+```
+ERROR:  :db.error/query-timeout Query exceeded the timeout of 30000ms. Adjust mentat.query_timeout_ms or optimize the query.
+HINT:   SET LOCAL mentat.query_timeout_ms = 300000 (0 = no limit) allows this transaction's queries more time.
+```
+
+It works beside PostgreSQL's `statement_timeout` and never changes it: whichever is shorter ends the query.  PL/pgSQL's `WHEN OTHERS` does not catch this error; name `query_canceled` to handle it.
+
+Before 1.23.0 this setting did not stop a running query.  Instead, it replaced the caller's `statement_timeout` for the rest of the transaction.
 
 ```sql
 SET mentat.query_timeout_ms = 60000;  -- 60 seconds
@@ -74,7 +85,11 @@ SET mentat.max_result_rows = 50000;
 | Range | 1 - 10000 |
 | Context | userset |
 
-Maximum depth for recursive rule evaluation (`WITH RECURSIVE` CTEs). Limits traversal depth to prevent infinite loops from cyclic data. Applied as the iteration limit on generated recursive CTEs.
+How many levels an unbounded recursion in a pull pattern, `{:attr ...}`, may go down.  A pull that would go deeper fails and names this setting; it is not cut off.  A recursion with a depth of its own, `{:attr 5}`, is not limited by it.
+
+It does not apply to rules.  A recursive rule stops by itself when a round finds no new rows, so a cycle in the data does not make it endless.  Only a rule that computes new values, such as `[(n ?y) (n ?x) [(+ ?x 1) ?y]]`, can run on, and `mentat.query_timeout_ms` stops that one.
+
+Before 1.23.0 this setting had no effect, and an unbounded pull was cut off after 100 levels without notice.
 
 ```sql
 SET mentat.max_recursion_depth = 50;
@@ -88,7 +103,7 @@ SET mentat.max_recursion_depth = 50;
 | Default | `"1GB"` |
 | Context | userset |
 
-Maximum disk space for intermediate results during query execution (sorts, hash joins, materialization). Applied via `SET LOCAL temp_file_limit`. Prevents disk exhaustion from large queries.
+Maximum disk space for intermediate results during query execution (sorts, hash joins, materialization).  It is PostgreSQL's `temp_file_limit` while the query runs, and the caller's own value returns afterwards.  `'-1'` means no limit.
 
 `temp_file_limit` is a superuser parameter, so it is applied only when the
 caller may set it (a non-superuser's queries run under the server's own
