@@ -530,11 +530,19 @@ says in a WARNING which ones it can't restore. Since 1.23.0. Run it
 It runs the query of each, and refreshes the views. One whose query fails it names in
 a WARNING, with the call that removes it, and goes on. (Before 1.23.0 `subscribe` took
 any query.) That one gets no trigger if it has none, but one that is there stays, and
-writes keep failing until you remove the subscription or view.
+writes keep failing until you remove the subscription or view. An error that isn't the
+query's own (a cancel, a timeout, a missing privilege) ends the call, and nothing has
+changed.
 
 ```sql
 SELECT mentat.restore_triggers();
 ```
+
+It waits for the open writers of every store that has a subscription or an `on_write`
+view, one store after the other by `store_id`, and holds off new ones until its
+transaction ends. So call it on its own, not in a longer transaction. Queries go on,
+except those of an `on_write` view itself. A transaction that writes to several such
+stores in another order can deadlock with it (SQLSTATE 40P01): retry the one that failed.
 
 The caller must own the functions (whoever called `subscribe` and
 `materialize`), or be a superuser.

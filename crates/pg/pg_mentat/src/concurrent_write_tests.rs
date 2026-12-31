@@ -42,6 +42,38 @@ mod tests {
         ))
     }
 
+    /// Start `sql` in session `c`.
+    fn send(c: &str, sql: &str) {
+        Spi::run(&format!("SELECT dblink_send_query('{c}', $q${sql}$q$)")).expect("send");
+    }
+
+    /// Wait until what session `c` was sent waits for a lock, or is done: did it wait?
+    fn waits(c: &str) -> bool {
+        for _ in 0..100 {
+            let waits = text(&format!(
+                "SELECT wait_event_type FROM pg_stat_activity \
+                  WHERE application_name = '{c}' || pg_backend_pid()"
+            ));
+            let busy = Spi::get_one::<i32>(&format!("SELECT dblink_is_busy('{c}')"));
+            if waits == "Lock" || busy == Ok(Some(0)) {
+                return waits == "Lock";
+            }
+            Spi::run("SELECT pg_sleep(0.05)").unwrap();
+        }
+        false
+    }
+
+    /// Wait for what session `c` was sent. Its error, or "".
+    fn error_of(c: &str) -> String {
+        let result = format!(
+            "SELECT pg_temp.capture($q$SELECT * FROM dblink_get_result('{c}') AS t(r text)$q$)"
+        );
+        let err = text(&result);
+        // Drain the end-of-results marker so the connection can run more.
+        let _ = text(&result);
+        err
+    }
+
     impl Race {
         /// Connect two sessions, with a fresh store `name`. None without dblink.
         fn new(name: &str) -> Option<Race> {
@@ -57,7 +89,7 @@ mod tests {
                 "CREATE EXTENSION IF NOT EXISTS dblink; \
                  CREATE OR REPLACE FUNCTION pg_temp.capture(stmt TEXT) RETURNS TEXT \
                  LANGUAGE plpgsql AS $$ BEGIN EXECUTE stmt; RETURN ''; \
-                 EXCEPTION WHEN OTHERS THEN RETURN SQLERRM; END $$",
+                 EXCEPTION WHEN query_canceled OR OTHERS THEN RETURN SQLERRM; END $$",
             )
             .expect("dblink");
             let conn = text(
@@ -66,7 +98,7 @@ mod tests {
                    split_part(current_setting('unix_socket_directories'), ',', 1))",
             );
             Spi::run(&format!(
-                "SELECT dblink_connect('cw_a', '{conn}'), dblink_connect('cw_b', '{conn}')"
+                "SELECT dblink_connect(c, '{conn} application_name=' || c || pg_backend_pid()) FROM unnest(ARRAY['cw_a', 'cw_b']) c"
             ))
             .expect("connect");
             for c in ["cw_a", "cw_b"] {
@@ -115,32 +147,10 @@ mod tests {
         fn race_sql(&self, a: &str, b: &str) -> (bool, String) {
             on("cw_a", "BEGIN");
             on("cw_a", &format!("DO $d$ BEGIN PERFORM {a}; END $d$"));
-            let pid_b = get("cw_b", "pg_backend_pid()");
-            Spi::run(&format!(
-                "SELECT dblink_send_query('cw_b', $q$SELECT ({b})::text$q$)"
-            ))
-            .expect("send");
-            let mut waited = false;
-            for _ in 0..100 {
-                waited = text(&format!(
-                    "SELECT wait_event_type FROM pg_stat_activity WHERE pid = {pid_b}"
-                )) == "Lock";
-                let busy: i32 = Spi::get_one("SELECT dblink_is_busy('cw_b')")
-                    .unwrap()
-                    .unwrap();
-                if waited || busy == 0 {
-                    break;
-                }
-                Spi::run("SELECT pg_sleep(0.05)").unwrap();
-            }
+            send("cw_b", &format!("SELECT ({b})::text"));
+            let waited = waits("cw_b");
             on("cw_a", "COMMIT");
-            let err = text(
-                "SELECT pg_temp.capture($q$SELECT * FROM dblink_get_result('cw_b') AS t(r text)$q$)",
-            );
-            // Drain the end-of-results marker so the connection can run more.
-            let _ = text(
-                "SELECT pg_temp.capture($q$SELECT * FROM dblink_get_result('cw_b') AS t(r text)$q$)",
-            );
+            let err = error_of("cw_b");
             (waited, err)
         }
 
@@ -1253,6 +1263,137 @@ mod tests {
         // Both attributes whole, exclusive; no per-value keys.
         assert_eq!(gained(&before), vec!["4d6e7431 ExclusiveLock +2"]);
     }
+
+    /// A write refreshes the on_write views in the order of their triggers' names.
+    /// restore_triggers() refreshed them in the order they were made: the two then
+    /// waited for each other's view.
+    #[pg_test]
+    fn restore_triggers_does_not_deadlock_with_a_writer() {
+        let Some(r) = Race::new("cw_views") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        for view in ["b", "a"] {
+            get(
+                "cw_a",
+                &format!("materialize('cw_views', '{view}', '[:find ?v :where [_ :o/n ?v]]', 'on_write')"),
+            );
+        }
+        // The writer stops here, between the refresh of a and that of b.
+        on(
+            "cw_a",
+            "CREATE FUNCTION mentat_cw_views.pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               PERFORM pg_advisory_xact_lock_shared(4711); RETURN NULL; END $$",
+        );
+        on(
+            "cw_a",
+            "CREATE TRIGGER mentat_matview_trg_aa AFTER INSERT OR DELETE ON mentat_cw_views.datoms \
+             FOR EACH STATEMENT EXECUTE FUNCTION mentat_cw_views.pause()",
+        );
+        Spi::run("SELECT pg_advisory_lock(4711)").expect("pause");
+        // If there is a deadlock, it is the writer that fails.
+        on("cw_a", "SET deadlock_timeout = '1min'");
+        on("cw_b", "SET deadlock_timeout = '10ms'");
+        send("cw_b", "SELECT t('cw_views', '[{:o/n 1}]')");
+        assert!(waits("cw_b"), "the writer is paused");
+        send("cw_a", "SELECT mentat.restore_triggers()::text");
+        assert!(waits("cw_a"), "restore_triggers() waits for the writer");
+        Spi::run("SELECT pg_advisory_unlock(4711)").expect("go on");
+        let writer = error_of("cw_b");
+        let restore = error_of("cw_a");
+        r.finish();
+        assert_eq!((writer.as_str(), restore.as_str()), ("", ""));
+    }
+
+    /// restore_triggers() makes nothing again that another session is removing. (It failed
+    /// with "tuple concurrently updated".)
+    #[pg_test]
+    fn restore_triggers_waits_for_a_removal() {
+        let Some(r) = Race::new("cw_gone") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let query = "[:find ?v :where [_ :o/n ?v]]";
+        get(
+            "cw_a",
+            &format!("subscribe('cw_gone', 'cw_gone', '{query}')"),
+        );
+        get(
+            "cw_a",
+            &format!("materialize('cw_gone', 'v', '{query}', 'on_write')"),
+        );
+        let raced: Vec<(bool, String)> = [
+            "unsubscribe('cw_gone', 'cw_gone')",
+            "drop_matview('cw_gone', 'v')",
+        ]
+        .iter()
+        .map(|remove| r.race_sql(remove, "mentat.restore_triggers()"))
+        .collect();
+        let left = get(
+            "cw_a",
+            "SELECT count(*) FROM pg_trigger WHERE tgrelid = 'mentat_cw_gone.datoms'::regclass \
+              AND tgname ~ '^mentat_(sub|matview)_trg_'",
+        );
+        r.finish();
+        assert_eq!(raced, vec![(true, String::new()), (true, String::new())]);
+        assert_eq!(left, "0");
+    }
+
+    /// Only an error that the query itself makes says that the query is broken, and that
+    /// removing it helps. A timeout or a cancel is reported as it is.
+    #[pg_test]
+    fn a_query_that_is_cancelled_is_not_called_broken() {
+        let Some(r) = Race::new("cw_trial") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let query = "[:find ?v :where [_ :o/n ?v]]";
+        let mut errors = Vec::new();
+        for (make, remove) in [
+            (
+                format!("subscribe('cw_trial', 'cw_old', '{query}')"),
+                "unsubscribe('cw_trial', 'cw_old')",
+            ),
+            (
+                format!("materialize('cw_trial', 'v', '{query}', 'on_write')"),
+                "drop_matview('cw_trial', 'v')",
+            ),
+        ] {
+            get("cw_a", &make);
+            // The queries read this table, and nothing before them does.
+            on("cw_a", "BEGIN");
+            on("cw_a", "LOCK TABLE mentat_cw_trial.current_long");
+            for setting in ["statement_timeout", "lock_timeout"] {
+                on("cw_b", &format!("SET {setting} = '300ms'"));
+                for sql in [
+                    &format!("SELECT subscribe('cw_trial', 'cw_new', '{query}')"),
+                    "SELECT mentat.restore_triggers()::text",
+                    "DELETE FROM mentat_cw_trial.datoms WHERE false",
+                ] {
+                    send("cw_b", sql);
+                    errors.push((setting, sql.to_string(), error_of("cw_b")));
+                }
+                on("cw_b", &format!("RESET {setting}"));
+            }
+            on("cw_a", "ROLLBACK");
+            get("cw_a", remove);
+        }
+        let left = get(
+            "cw_a",
+            "SELECT count(*) FROM mentat.subscriptions WHERE name = 'cw_new'",
+        );
+        r.finish();
+        for (setting, sql, error) in errors {
+            let cause = setting.replace('_', " ");
+            assert_eq!(
+                error,
+                format!("canceling statement due to {cause}"),
+                "{sql}"
+            );
+        }
+        assert_eq!(left, "0");
+    }
+
     /// A listener ends on the current result, whichever session wrote it. Each
     /// session used to skip a result equal to the last one it sent itself, so
     /// after 1 (A), 2 (B), 1 (A) the listener was left with 2.

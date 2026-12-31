@@ -1,10 +1,11 @@
 use crate::error::MentatError;
 use crate::functions::materialized_views::{
     create_datoms_trigger, create_refresh_function, create_refresh_trigger, validate_view_name,
-    validate_view_store,
+    validate_view_store, IS_QUERY_ERROR,
 };
-use crate::functions::store_management::{get_schema_for_store, quote_ident};
+use crate::functions::store_management::{get_schema_for_store, lock_store_by_name, quote_ident};
 use crate::functions::transact::with_settings;
+use crate::functions::write_locks::{lock_store, StoreUse};
 use edn::query::{Element, FindSpec, FnArg, OrWhereClause, PatternNonValuePlace, WhereClause};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
@@ -358,6 +359,9 @@ BEGIN{unrelated_test}
     BEGIN
         SELECT {q_fn}(sub_store, {query_literal}, '{{}}'::jsonb) INTO result_json;
     EXCEPTION WHEN query_canceled OR OTHERS THEN
+        IF NOT {IS_QUERY_ERROR} THEN
+            RAISE;
+        END IF;
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, hint = PG_EXCEPTION_HINT;
         RAISE EXCEPTION USING ERRCODE = SQLSTATE,
             MESSAGE = pg_catalog.format('%s (in the query of subscription ''{subscription_name}'', which '
@@ -417,8 +421,8 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS {tag}{body}{tag};
     )
 }
 
-/// The error of `statement`, or None if it runs: a PL/pgSQL statement that a trigger
-/// runs after each write.
+/// The error of the query in `statement`, or None if it runs: a PL/pgSQL statement that a
+/// trigger runs after each write. Any other error ends the call.
 fn error_of(statement: &str) -> Result<Option<String>, pgrx::spi::SpiError> {
     // In PL/pgSQL, for the subtransaction: the caller goes on after an error.
     let body = format!(
@@ -427,8 +431,7 @@ BEGIN
     PERFORM pg_catalog.set_config('mentat.trigger_error', '', true);
     {statement};
 EXCEPTION WHEN query_canceled OR OTHERS THEN
-    -- A request to cancel this call, and not the query's own time limit.
-    IF SQLSTATE = '57014' AND NOT pg_catalog.starts_with(SQLERRM, ':db.error/') THEN
+    IF NOT {IS_QUERY_ERROR} THEN
         RAISE;
     END IF;
     PERFORM pg_catalog.set_config('mentat.trigger_error', SQLERRM, true);
@@ -570,6 +573,9 @@ fn subscribe_impl(
         }));
     }
 
+    // CREATE TRIGGER waits for the store's writers. Wait for them here, holding nothing.
+    lock_store_by_name(store_name)?;
+
     // The channel (mentat_<name>) and the hash setting carry no store, and
     // the trigger and function names fold to lower case, so a name is one per
     // database, ignoring case: a second store reusing it would NOTIFY the
@@ -650,6 +656,9 @@ pub fn unsubscribe(
     validate_view_store(store_name)?;
     validate_subscription_name_chars(subscription_name)?;
 
+    // Not beside restore_triggers(), which would make the trigger again.
+    lock_store_by_name(store_name)?;
+
     // Verify subscription exists
     if !subscription_exists(store_name, subscription_name)? {
         return Err(Box::new(MentatError::InvalidQuery {
@@ -690,32 +699,59 @@ pub fn unsubscribe(
 /// `mentat.datoms`, which belongs to the extension, so pg_dump leaves them out.
 /// Run it once after an upgrade too, for the functions of this version. It leaves
 /// out, with a WARNING, what it can't restore.
+///
+/// It holds off every writer of a store with one of them until its transaction ends.
 #[pg_extern(schema = "mentat")]
 fn restore_triggers() -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
-    // With its function's body, the only record of token_only. NULL: it has none.
+    // Refreshing the views and making triggers takes locks that a write takes as well,
+    // in another order, so there can be no writer. All stores first, by their id: while
+    // this waits for the writers of one, it holds nothing that a query needs.
+    let stores: Vec<i64> = Spi::connect(|client| {
+        client
+            .select(
+                "SELECT store_id FROM mentat.stores \
+                  WHERE store_name IN (SELECT store_name FROM mentat.subscriptions) \
+                     OR store_name IN (SELECT store_name FROM mentat.materialized_views \
+                                        WHERE refresh_policy = 'on_write') \
+                  ORDER BY store_id",
+                None,
+                &[],
+            )?
+            .map(|r| Ok(r.get(1)?.unwrap_or_default()))
+            .collect::<Result<_, pgrx::spi::SpiError>>()
+    })?;
+    for &store_id in &stores {
+        lock_store(store_id, StoreUse::Whole);
+    }
+
+    // Not one of a store that got its first since then. With its function's body, the only
+    // record of token_only. NULL: it has none.
     let subscriptions = rows_of(
         "SELECT s.store_name, s.name, s.query, \
                 (SELECT p.prosrc FROM pg_catalog.pg_proc p \
                    JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                   JOIN mentat.stores st ON st.schema_name = n.nspname \
-                  WHERE st.store_name = s.store_name AND p.pronargs = 0 \
+                  WHERE n.nspname = st.schema_name AND p.pronargs = 0 \
                     AND p.proname = pg_catalog.lower('mentat_sub_' || s.name)::pg_catalog.name) \
-           FROM mentat.subscriptions s ORDER BY s.id",
+           FROM mentat.subscriptions s LEFT JOIN mentat.stores st ON st.store_name = s.store_name \
+          WHERE st.store_id IS NULL OR st.store_id = ANY ($1) ORDER BY s.id",
+        &stores,
     )?;
     // With the view, NULL if it is gone, and an older view that has the same trigger.
     let views = rows_of(
         "SELECT v.store_name, v.view_name, \
                 (SELECT c.relname::text FROM pg_catalog.pg_class c \
                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                   JOIN mentat.stores st ON st.schema_name = n.nspname \
-                  WHERE st.store_name = v.store_name AND c.relname = v.view_name \
+                  WHERE n.nspname = st.schema_name AND c.relname = v.view_name \
                     AND c.relkind = 'm'), \
                 (SELECT pg_catalog.min(o.view_name) FROM mentat.materialized_views o \
                   WHERE o.store_name = v.store_name AND o.refresh_policy = 'on_write' \
                     AND o.id < v.id \
                     AND pg_catalog.lower('mentat_matview_refresh_' || o.view_name)::pg_catalog.name \
                       = pg_catalog.lower('mentat_matview_refresh_' || v.view_name)::pg_catalog.name) \
-           FROM mentat.materialized_views v WHERE v.refresh_policy = 'on_write' ORDER BY v.id",
+           FROM mentat.materialized_views v LEFT JOIN mentat.stores st ON st.store_name = v.store_name \
+          WHERE v.refresh_policy = 'on_write' AND (st.store_id IS NULL OR st.store_id = ANY ($1)) \
+          ORDER BY v.id",
+        &stores,
     )?;
 
     let mut restored = 0;
@@ -803,10 +839,12 @@ fn warn_broken(what: &str, remove: &str, store: &str, name: &str, error: &str) {
 }
 
 /// The rows of a query with four text columns.
-fn rows_of(sql: &str) -> Result<Vec<[Option<String>; 4]>, pgrx::spi::SpiError> {
-    Spi::connect(|client| {
+fn rows_of(sql: &str, stores: &[i64]) -> Result<Vec<[Option<String>; 4]>, pgrx::spi::SpiError> {
+    // Not select(), which can use the snapshot of the calling statement: that is older
+    // than the wait for the stores' writers.
+    Spi::connect_mut(|client| {
         client
-            .select(sql, None, &[])?
+            .update(sql, None, &[stores.to_vec().into()])?
             .map(|r| Ok([r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?]))
             .collect()
     })

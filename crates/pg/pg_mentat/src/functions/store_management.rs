@@ -125,10 +125,10 @@ fn get_store_schema(store_name: &str) -> Result<Option<String>, pgrx::spi::SpiEr
     })
 }
 
-/// Wait for the store's open writers and hold off new ones, before its tables
-/// go or move: a writer that comes second then finds no such store, instead of
-/// deadlocking on them. A store that isn't registered has no writers.
-fn lock_store_by_name(store_name: &str) -> Result<(), pgrx::spi::SpiError> {
+/// Wait for the store's open writers and hold off new ones, before its tables or
+/// triggers go or move: a writer that comes second then finds no such store, instead
+/// of deadlocking on them. A store that isn't registered has no writers.
+pub(crate) fn lock_store_by_name(store_name: &str) -> Result<(), pgrx::spi::SpiError> {
     // An aggregate always returns a row (NULL when the store isn't there).
     if let Some(id) = Spi::get_one_with_args::<i64>(
         "SELECT pg_catalog.min(store_id) FROM mentat.stores WHERE store_name = $1",

@@ -8,7 +8,9 @@
 /// `mentat.materialized_views` table for tracking and management.
 use crate::error::MentatError;
 use crate::functions::query::ext_qualified;
-use crate::functions::store_management::{get_schema_for_store, quote_ident, validate_store_name};
+use crate::functions::store_management::{
+    get_schema_for_store, lock_store_by_name, quote_ident, validate_store_name,
+};
 use pgrx::datum::DatumWithOid;
 use pgrx::prelude::*;
 use pgrx::JsonB;
@@ -164,6 +166,13 @@ fn matview_exists(store_name: &str, view_name: &str) -> Result<bool, pgrx::spi::
 // Helpers: create refresh triggers
 // ---------------------------------------------------------------------------
 
+/// In a PL/pgSQL exception handler: does the error come from the query that ran, or from
+/// its result, so that it helps to change or remove the query? Others, such as a
+/// deadlock, a cancel, a full disk or a missing privilege, say nothing about it.
+pub(crate) const IS_QUERY_ERROR: &str = "(pg_catalog.starts_with(SQLERRM, ':db.error/') \
+     OR pg_catalog.left(SQLSTATE, 2) IN ('0A', '21', '22', '23', '42', '54', 'P0') \
+        AND SQLSTATE <> '42501')";
+
 /// Generate the SQL for the trigger function that refreshes a materialized view
 /// when datoms change.
 ///
@@ -184,8 +193,11 @@ DECLARE
 BEGIN
     EXECUTE pg_catalog.format('REFRESH MATERIALIZED VIEW %I.%I', TG_TABLE_SCHEMA, '{view_name}');
     RETURN NULL;
--- The write fails with it: say whose refresh it is.
 EXCEPTION WHEN query_canceled OR OTHERS THEN
+    IF NOT {IS_QUERY_ERROR} THEN
+        RAISE;
+    END IF;
+    -- The write fails with it: say whose refresh it is.
     GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, hint = PG_EXCEPTION_HINT;
     RAISE EXCEPTION USING ERRCODE = SQLSTATE,
         MESSAGE = pg_catalog.format('%s (in the refresh of the on_write view ''{view_name}'' after each write; '
@@ -317,6 +329,8 @@ pub fn materialize(
     }
 
     if refresh_policy == "on_write" {
+        // No write may commit between the view's first rows and its trigger.
+        lock_store_by_name(store_name)?;
         check_on_write_name(store_name, view_name)?;
     }
 
@@ -541,6 +555,8 @@ pub fn drop_matview(
         &[store_name.into(), view_name.into()],
     )?;
     if on_write == Some(true) {
+        // Not beside restore_triggers(), which would make the trigger again.
+        lock_store_by_name(store_name)?;
         drop_refresh_trigger(&quoted_schema, view_name)?;
     }
 
