@@ -626,15 +626,49 @@ that name, and in it the same ids are other entities.
   current again**. The `WARNING` names every entity that `mentat_excise` removed from any
   named store since this store was created, with the names those stores had.
 
-If the facts are left from before the excision, excise the entities again:
+**If you ever excised data that has to be gone**, for example personal data, those
+messages are not enough. The most common race left the value current, so the log and the
+current state agree, and nothing names it. List every excised entity that has data in the
+store now:
 
 ```sql
-SELECT mentat_excise(ARRAY[1000004], 'acme');
+SELECT x.e AS entity, array_agg(DISTINCT l.store_name) AS excised_from, max(l.excised_at)
+  FROM mentat.excision_log l CROSS JOIN LATERAL unnest(l.entity_ids) AS x (e)
+ WHERE l.store_name = 'default'
+   AND (EXISTS (SELECT 1 FROM mentat.datoms d WHERE d.e = x.e)
+        OR EXISTS (SELECT 1 FROM mentat.current_datoms c WHERE c.e = x.e))
+ GROUP BY x.e ORDER BY x.e;
 ```
 
-This deletes all that the store has on these entities. If the facts were written later, or
-the excision was another store's, there is nothing to excise. To make a fact of the
-default store current that stays out, assert it again.
+For a named store, read `mentat_acme.datoms` and `mentat_acme.current_datoms` instead, and
+let `l.store_name` be any name that the store has had. **Look at each entity before you
+excise it again**, for example with `SELECT * FROM mentat.datoms WHERE e = 1000004`. It can
+have data that somebody wrote on it after the excision, on purpose, and in a named store it
+can be another entity than the one that was excised. If the data is left from before the
+excision:
+
+```sql
+SELECT mentat_excise(ARRAY[1000004], 'default');
+```
+
+This deletes all that the store has on the entity. To make a fact of the default store
+current that a rebuild keeps out, assert it again.
+
+#### Excised texts
+
+After such a race a text of the excised entity can also stay in the store's `fulltext`
+table. No query, `pull`, or `(fulltext ...)` reads that table, but a role that has `SELECT`
+on it can. `mentat_excise` can't find the text if the log has no row of it, so delete the
+texts that no fact of the store has:
+
+```sql
+DELETE FROM mentat.fulltext f
+ WHERE NOT EXISTS (SELECT 1 FROM mentat.datoms_text_new d WHERE d.v = f.text_value)
+   AND NOT EXISTS (SELECT 1 FROM mentat.current_text c WHERE c.v = f.text_value);
+```
+
+This also deletes the replaced values of `:db/noHistory` attributes, whose texts stay there.
+For a named store, write `mentat_acme` for `mentat`.
 
 #### What a rebuild does
 
