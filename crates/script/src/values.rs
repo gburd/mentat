@@ -246,9 +246,11 @@ fn to_edn_at(it: &mut Interp, v: &Value, depth: usize) -> Result<edn::Value, Thr
             literal_to_edn(&mino_rs::printer::print_str(v))?
         }
         Value::Map(m) => {
-            let keys = all(&mut m.keys())?;
-            let vals = all(&mut m.vals())?;
-            E::Map(keys.into_iter().zip(vals).collect())
+            // In one pass: NaN isn't equal to itself, so a NaN key has no value
+            // to be looked up, and the other values would move to other keys.
+            let mut entries = all(&mut m.entries().flat_map(|(k, v)| [k, v]))?.into_iter();
+            let entries = std::iter::from_fn(|| Some((entries.next()?, entries.next()?)));
+            E::Map(entries.collect())
         }
         other => {
             return Err(throw_str(&format!(
@@ -384,6 +386,17 @@ mod tests {
         let back = it.run(|it| to_edn(it, &from_edn(&v).unwrap())).unwrap();
         assert_eq!(back, v);
         assert!(from_edn(&edn("#bytes 01")).is_err());
+    }
+
+    /// A map with a key that can't be looked up keeps its other entries.
+    #[test]
+    fn a_nan_key_does_not_move_the_values() {
+        let mut it = mino_rs::Interpreter::sandboxed();
+        let v = it.run(|it| {
+            let v = it.eval_str("(hash-map :a 1 ##NaN 2 :b 3)")?;
+            to_edn(it, &v)
+        });
+        assert_eq!(v.unwrap(), edn("{:a 1 :b 3}"));
     }
 
     #[test]
