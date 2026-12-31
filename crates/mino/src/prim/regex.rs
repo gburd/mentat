@@ -911,8 +911,14 @@ pub fn re_find_from(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     if byte_start < 0 || byte_start as usize > text.len() {
         return Ok(Value::Nil);
     }
+    let mut start = byte_start as usize;
+    // `re-seq` goes on one byte after a match of nothing, and that can be in the
+    // middle of a character.
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
     let re = compile(it, pat, "re-find-from")?;
-    match find(it, &re, text, byte_start as usize, true, "re-find-from")? {
+    match find(it, &re, text, start, true, "re-find-from")? {
         None => Ok(Value::Nil),
         Some(caps) => {
             let (start, end) = caps.bounds();
@@ -1080,6 +1086,12 @@ mod tests {
     fn re_seq_multiple_matches() {
         // Verified: mino `(count (re-seq #"\d+" "1 2 33 444"))` => 4.
         assert_eq!(ev(r#"(count (re-seq #"\d+" "1 2 33 444"))"#), "4");
+    }
+
+    #[test]
+    fn re_seq_steps_over_whole_characters() {
+        assert_eq!(ev(r#"(vec (re-seq #"(?! )" "aé漢"))"#), r#"["" "" "" ""]"#);
+        assert_eq!(ev(r#"(vec (re-seq #"b*" "éb"))"#), r#"["" "b" ""]"#);
     }
 
     #[test]
