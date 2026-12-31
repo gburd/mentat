@@ -8,6 +8,11 @@
 //! or rows are missing or doubled. The repair looks for an order in which every
 //! change starts from the state the one before it left, and which ends at the
 //! current value, and hands the changes the same ids in that order.
+//!
+//! If the log makes sense as it is but ends at another state than the current one,
+//! that proves nothing: either an id is out of order and a change was logged twice,
+//! or the current state lost a row. Both look the same, so such a fact is only
+//! listed, unless the caller says which of the two to trust.
 
 use super::bootstrap_entids::{DB_CARDINALITY, DB_CARDINALITY_MANY as MANY};
 use super::rows::{by_index, read_value, run, Datom, Pair, Rows, TYPES};
@@ -42,16 +47,28 @@ struct History {
     pair: Pair,
     /// The value, for a cardinality-many attribute.
     value: State,
-    /// The attribute is :db/noHistory: the log keeps only what is live.
-    no_history: bool,
     /// (tx, value, added), in tx order.
     rows: Vec<(i64, TypedValue, bool)>,
+}
+
+/// Which side is right about a fact that the log and the current state contradict
+/// each other on.
+#[derive(Clone, Copy, PartialEq)]
+enum Trust {
+    None,
+    Current,
+    Log,
 }
 
 /// Repair history whose transaction ids are out of order, by moving changes
 /// between the transactions that changed the same fact. A dry run (the default)
 /// changes nothing and lists what it would do. A real run holds off every write
 /// to the store until its transaction ends.
+///
+/// A fact whose log and current state contradict each other with no sign of an id
+/// out of order is listed as `ambiguous`, and stays as it is. `trust` settles those:
+/// 'current' deletes the log rows that contradict the current state, 'log' sets the
+/// current state to what the log says.
 ///
 /// Returns one row per (entity, attribute), or per value of a cardinality-many
 /// attribute. See "Transaction ids out of order" in docs/src/operations.md.
@@ -60,12 +77,14 @@ struct History {
 /// ```sql
 /// SELECT * FROM mentat.repair_tx_order('default');         -- dry run
 /// SELECT * FROM mentat.repair_tx_order('default', false);
+/// SELECT * FROM mentat.repair_tx_order('default', false, trust => 'log');
 /// ```
 #[pg_extern(schema = "mentat")]
 #[allow(clippy::type_complexity)] // pgrx reads the columns off the type
 fn repair_tx_order(
     store: default!(&str, "'default'"),
     dry_run: default!(bool, true),
+    trust: default!(&str, "'none'"),
 ) -> Result<
     TableIterator<
         'static,
@@ -78,6 +97,17 @@ fn repair_tx_order(
     >,
     BoxErr,
 > {
+    let trust = match trust {
+        "none" => Trust::None,
+        "current" => Trust::Current,
+        "log" => Trust::Log,
+        other => {
+            return Err(MentatError::InvalidTransaction {
+                message: format!("trust must be 'none', 'current', or 'log', not '{other}'"),
+            }
+            .into())
+        }
+    };
     let qs = quote_ident(&get_schema_for_store(store));
     let store_id = super::get_store_id_from_schema(&qs)?;
     if !dry_run {
@@ -98,28 +128,35 @@ fn repair_tx_order(
     for ty in TYPES {
         for h in out_of_order(ty, &rows)? {
             let current = current_state(&h, ty, &rows)?;
-            let steps = match &h.value {
-                Some(v) => alternate(&h, v, &current),
-                None => steps(&h).and_then(|s| in_order(s, &current)),
+            let steps = match fit(&h, &current) {
+                Some(f) if !f.guess || trust == Trust::Current => Ok(f.steps),
+                // Rows are missing (a log written before 1.5.0 flipped rows instead
+                // of adding them), which is harmless while the ids give the current
+                // state.
+                _ if current == Current::State(latest(&h)) => continue,
+                _ => match (fit(&h, &log_end(&h)), trust) {
+                    (Some(f), Trust::Log) => Ok(f.steps),
+                    (Some(f), Trust::None) => Err(contradiction(&h, &f.steps, &current)),
+                    _ => Err(
+                        "skipped: the log has no history that ends at the current value"
+                            .to_string(),
+                    ),
+                },
             };
-            let action = match &steps {
-                Some(_) if dry_run => "would repair",
-                Some(steps) => {
-                    by_index(|| rewrite(&h, steps, &rows))?;
-                    "repaired"
+            let action = match steps {
+                Ok(_) if dry_run => "would repair".to_string(),
+                Ok(steps) => {
+                    by_index(|| rewrite(&h, &steps, &rows))?;
+                    "repaired".to_string()
                 }
-                // No order explains the current value, so rows are missing (a
-                // log written before 1.5.0 flipped rows instead of adding
-                // them). That is harmless while the ids give the current value.
-                None if current == Current::State(latest(&h)) => continue,
-                None => "skipped: the log has no history that ends at the current value",
+                Err(why) => why,
             };
             let (e, a) = h.pair;
             out.push((
                 e,
                 cache.get_ident(a).unwrap_or_else(|| a.to_string()),
                 h.value.as_ref().map(format_typed_value),
-                action.to_string(),
+                action,
             ));
         }
     }
@@ -139,9 +176,9 @@ fn out_of_order(ty: &str, rows: &Rows<'_>) -> Result<Vec<History>, BoxErr> {
         _ => "v".to_string(),
     };
     let sql = format!(
-        "SELECT e, a, many, tx, added, {v}, no_history FROM ( \
+        "SELECT e, a, many, tx, added, {v} FROM ( \
            SELECT l.*, pg_catalog.bool_or(bad) OVER (PARTITION BY e, a, CASE WHEN many THEN v END) AS any_bad \
-             FROM (SELECT d.*, s.many, s.no_history, \
+             FROM (SELECT d.*, s.many, \
                           d.added = coalesce(pg_catalog.lag(d.added) OVER (PARTITION BY d.e, d.a, d.v \
                                                                 ORDER BY d.tx), false) \
                        OR (pg_catalog.lead(d.added) OVER (PARTITION BY d.e, d.a, d.v ORDER BY d.tx) IS NULL \
@@ -150,7 +187,7 @@ fn out_of_order(ty: &str, rows: &Rows<'_>) -> Result<Vec<History>, BoxErr> {
                            AND pg_catalog.sum(CASE WHEN d.added THEN 1 ELSE -1 END) \
                                  OVER (PARTITION BY d.e, d.a ORDER BY d.tx) > 1) AS bad \
                      FROM {qs}.datoms_{ty}_new d \
-                     JOIN (SELECT entid, no_history, cardinality::text = 'many' OR EXISTS ( \
+                     JOIN (SELECT entid, cardinality::text = 'many' OR EXISTS ( \
                                     SELECT 1 FROM {qs}.datoms_ref_new c \
                                      WHERE c.store_id = $1 AND c.e = entid \
                                        AND c.a = {DB_CARDINALITY} AND c.v = {MANY}) AS many \
@@ -182,7 +219,6 @@ fn out_of_order(ty: &str, rows: &Rows<'_>) -> Result<Vec<History>, BoxErr> {
             out.push(History {
                 pair: (e, a),
                 value,
-                no_history: row.get::<bool>(7)? == Some(true),
                 rows: Vec::new(),
             });
         }
@@ -249,35 +285,78 @@ fn steps(h: &History) -> Option<Vec<Step>> {
     Some(out)
 }
 
+/// A history that can have happened.
+struct Fit {
+    steps: Vec<Step>,
+    /// It leaves out a row that did change something, by the ids.
+    guess: bool,
+}
+
+/// What the log says is live, whatever the current state.
+fn log_end(h: &History) -> Current {
+    match h.value {
+        Some(_) => Current::State(latest(h)),
+        // The changes of a cardinality-one attribute have only one possible end.
+        None => Current::Several,
+    }
+}
+
+/// The history that ends at `end`, if the log's rows allow one.
+fn fit(h: &History, end: &Current) -> Option<Fit> {
+    match &h.value {
+        Some(v) => alternate(h, v, end),
+        None => Some(Fit {
+            steps: in_order(steps(h)?, end)?,
+            guess: false,
+        }),
+    }
+}
+
+/// The two readings of a fact, for the caller to choose one.
+fn contradiction(h: &History, by_log: &[Step], current: &Current) -> String {
+    let log = by_log.last().and_then(|s| s.to.as_ref());
+    let now = match current {
+        Current::State(now) => now.as_ref(),
+        Current::Several => None,
+    };
+    let text = |state: Option<&TypedValue>| match (state, &h.value) {
+        (Some(_), Some(_)) => "it is live".to_string(),
+        (None, Some(_)) => "it is not live".to_string(),
+        (Some(v), None) => format!("the value is {}", format_typed_value(v)),
+        (None, None) => "there is no value".to_string(),
+    };
+    format!(
+        "ambiguous: by the log {}, by the current state {}",
+        text(log),
+        text(now)
+    )
+}
+
 /// The history of one value `v` of a cardinality-many attribute, whose changes
 /// can only alternate. Before 1.23.0, two sessions could log one change twice
-/// (both saw the value live, and both retracted it): the spare rows go, those
-/// that follow a row like themselves first, and the last of those before others.
-fn alternate(h: &History, v: &TypedValue, current: &Current) -> Option<Vec<Step>> {
+/// (both saw the value live, and both retracted it): the spare rows go. First those
+/// that change nothing when the rows are read in tx order (an assertion of a live
+/// value, a retraction of one that isn't), and the last of those before others.
+fn alternate(h: &History, v: &TypedValue, current: &Current) -> Option<Fit> {
     let live = *current != Current::State(None);
     let count = |added: bool| h.rows.iter().filter(|r| r.2 == added).count();
     let (asserted, retracted) = (count(true), count(false));
-    // Asserted before its only retraction, and yet live: more likely the current
-    // state is wrong than the log. Changing the log would lose what happened.
-    let last = h.rows.last().is_some_and(|r| r.2);
-    let doubtful = live && asserted == 1 && !last && !h.no_history;
-    if asserted == 0 || (!live && retracted == 0) || doubtful {
+    if asserted == 0 || (!live && retracted == 0) {
         return None;
     }
-    let pairs = if live && h.no_history {
-        0
-    } else {
-        retracted.min(asserted - usize::from(live))
-    };
+    let pairs = retracted.min(asserted - usize::from(live));
     let mut spare = [retracted - pairs, asserted - pairs - usize::from(live)];
     let mut dropped = vec![false; h.rows.len()];
-    for repeats_only in [true, false] {
+    let mut guess = false;
+    for no_change_only in [true, false] {
         for i in (0..h.rows.len()).rev() {
             let added = h.rows[i].2;
-            let repeats = i > 0 && h.rows[i - 1].2 == added;
-            if !dropped[i] && spare[usize::from(added)] > 0 && (repeats || !repeats_only) {
+            let before = i > 0 && h.rows[i - 1].2;
+            if !dropped[i] && spare[usize::from(added)] > 0 && (added == before || !no_change_only)
+            {
                 spare[usize::from(added)] -= 1;
                 dropped[i] = true;
+                guess |= added != before;
             }
         }
     }
@@ -290,7 +369,10 @@ fn alternate(h: &History, v: &TypedValue, current: &Current) -> Option<Vec<Step>
         };
         Step { tx: *tx, from, to }
     });
-    Some(steps.collect())
+    Some(Fit {
+        steps: steps.collect(),
+        guess,
+    })
 }
 
 /// The steps in an order that starts at no value, starts each step where the
@@ -421,7 +503,8 @@ mod unit_tests {
     #[test]
     fn alternates_the_changes_of_one_value() {
         let v = TypedValue::Long(7);
-        let repair = |log: &str, live: bool, no_history: bool| -> Option<Vec<(i64, bool)>> {
+        // The rows that stay, and whether that is a guess.
+        let repair = |log: &str, live: bool| -> Option<(String, bool)> {
             let rows = log
                 .bytes()
                 .zip(1..)
@@ -429,40 +512,30 @@ mod unit_tests {
             let h = History {
                 pair: (1, 2),
                 value: Some(v.clone()),
-                no_history,
                 rows: rows.collect(),
             };
-            let current = Current::State(live.then(|| v.clone()));
-            let steps = alternate(&h, &v, &current)?;
-            Some(steps.iter().map(|s| (s.tx, s.to.is_some())).collect())
+            let fit = fit(&h, &Current::State(live.then(|| v.clone())))?;
+            let row = |s: &Step| format!("{}{}", if s.to.is_some() { '+' } else { '-' }, s.tx);
+            let rows: Vec<String> = fit.steps.iter().map(row).collect();
+            Some((rows.join(" "), fit.guess))
         };
-        let fixed = |log: &str, live: bool| repair(log, live, false);
+        let sure = |rows: &str| Some((rows.to_string(), false));
+        let guess = |rows: &str| Some((rows.to_string(), true));
         // Only out of order.
-        assert_eq!(
-            fixed("++-", true),
-            Some(vec![(1, true), (2, false), (3, true)])
-        );
-        assert_eq!(fixed("-+", false), Some(vec![(1, true), (2, false)]));
-        // Changes logged twice: the repeats go.
-        assert_eq!(fixed("++-", false), Some(vec![(1, true), (3, false)]));
-        assert_eq!(
-            fixed("+--+", false),
-            Some(
-                vec![(1, true), (2, false)]
-                    .into_iter()
-                    .chain([(3, true), (4, false)])
-                    .collect()
-            )
-        );
-        assert_eq!(
-            fixed("+--+-", true),
-            Some(vec![(1, true), (2, false), (4, true)])
-        );
-        // :db/noHistory keeps no trail behind a live value.
-        assert_eq!(repair("+-", true, true), Some(vec![(1, true)]));
-        // The log is right, and the current state isn't.
-        assert_eq!(fixed("--", true), None);
-        assert_eq!(fixed("+", false), None);
-        assert_eq!(fixed("+-", true), None);
+        assert_eq!(repair("++-", true), sure("+1 -2 +3"));
+        assert_eq!(repair("-+", false), sure("+1 -2"));
+        assert_eq!(repair("+--+", false), sure("+1 -2 +3 -4"));
+        // Changes logged twice: the rows that changed nothing go.
+        assert_eq!(repair("++-", false), sure("+1 -3"));
+        assert_eq!(repair("-+-", false), sure("+2 -3"));
+        assert_eq!(repair("-++", false), sure("+1 -2"));
+        assert_eq!(repair("+--+", true), sure("+1 -2 +4"));
+        // In order by the ids, but not what is live: that takes a change away.
+        assert_eq!(repair("+-+", false), guess("+1 -2"));
+        assert_eq!(repair("+-", true), guess("+1"));
+        assert_eq!(repair("+--+-", true), guess("+1 -2 +4"));
+        // A row is missing.
+        assert_eq!(repair("--", true), None);
+        assert_eq!(repair("+", false), None);
     }
 }

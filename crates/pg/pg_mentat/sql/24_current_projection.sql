@@ -200,8 +200,8 @@ END $$;
 -- transaction ids are in order, no change is logged twice, and no row is gone
 -- (:db/noHistory).  Before 1.23.0 none of that was certain when several sessions
 -- wrote one datom (#412), and going by the latest row deleted correct values and
--- brought back replaced ones.  So such a datom keeps its current state, and a
--- WARNING names it if its latest row says otherwise.
+-- brought back replaced ones.  So such a datom keeps its current state, and if its
+-- latest row says otherwise, a WARNING says what each of the two reads.
 --
 -- Every write to the store waits until the calling transaction ends.  Returns
 -- the number of live datoms.
@@ -252,7 +252,9 @@ BEGIN
             ON CONFLICT (store_id, e, a, v) DO UPDATE SET tx = EXCLUDED.tx
              WHERE c.tx <> EXCLUDED.tx$q$, s, ty) USING store;
         EXECUTE format($q$
-            SELECT array_agg(format('[%%s %%s %%s]', l.e, coalesce(i.ident, l.a::text), left(l.v::text, 60))
+            SELECT array_agg(format('[%%s %%s %%s] %%s', l.e, coalesce(i.ident, l.a::text), left(l.v::text, 60),
+                                    CASE WHEN l.latest THEN '(live by the log, not by the current state)'
+                                         ELSE '(live by the current state, not by the log)' END)
                              ORDER BY l.e, l.a)
               FROM ($q$ || log || $q$) l
               LEFT JOIN %1$I.current_%2$s c ON (c.store_id, c.e, c.a, c.v) = ($1, l.e, l.a, l.v)
@@ -264,10 +266,11 @@ BEGIN
         total := total + n;
     END LOOP;
     IF cardinality(kept) > 0 THEN
-        RAISE WARNING 'pg_mentat: kept the current state of % datoms whose latest log row disagrees with it: %',
+        RAISE WARNING 'pg_mentat: the log and the current state contradict each other on % facts, which stay as they are: %',
             cardinality(kept),
             array_to_string(kept[1:20], ', ') || CASE WHEN cardinality(kept) > 20 THEN ', ...' ELSE '' END
-            USING HINT = 'Their history has transaction ids out of order, or their current state is damaged. See mentat.repair_tx_order.';
+            USING HINT = 'Either their transaction ids are out of order (written before 1.23.0), or the current state was damaged. '
+                         'SELECT * FROM mentat.repair_tx_order(<store>) says which it can settle; its option trust settles the others.';
     END IF;
     RETURN total;
 END;

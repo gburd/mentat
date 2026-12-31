@@ -572,13 +572,46 @@ its current value and its history stay as they are.
 The values of an attribute that was ever `:db.cardinality/many` are repaired one by
 one, also if it is `:db.cardinality/one` now: it could rightly hold several of them.
 
+#### Ambiguous facts
+
+If a fact's log makes sense in the order of its ids, but ends at another state than
+the current one, the ids can't tell which side is right. The repair changes nothing
+then. A dry run and a real run both list the fact with the two readings, and
+`rebuild_current_projection` names it in its `WARNING`:
+
+```text
+ entity  | attribute | value | action
+---------+-----------+-------+--------------------------------------------------------------
+ 1000004 | :p/tag    | "x"   | ambiguous: by the log it is live, by the current state it is not live
+```
+
+Once you know which side to believe, for the whole store, say so:
+
+```sql
+SELECT * FROM mentat.repair_tx_order('default', true, trust => 'current');  -- a dry run
+```
+
+- `trust => 'current'`: the current state is right. This is likely for a store that
+  several sessions wrote to before 1.23.0, where nobody changed the `current_<type>`
+  tables by hand. The repair **deletes** the log rows that contradict it.
+- `trust => 'log'`: the log is right. This is likely if rows of the `current_<type>`
+  tables were lost, for example by a partial restore. The repair changes the current
+  state, and no log row.
+
+To settle one fact only, write it in two transactions: first the opposite of what
+you want (retract the value that should be live, or assert the one that should not),
+then what you want. A write that changes nothing by the current state isn't logged,
+so the second one alone can leave the log as it was.
+
 `mentat.rebuild_current_projection(store_id)` repairs the current-state tables
 from the log, and is safe on such a store. It changes only what the log proves: a
 fact that was asserted and never retracted is live, and one that was never
 asserted is not. Where a fact was asserted and retracted, and its newest log row
 disagrees with the current state, it keeps the current state and names the fact
-in a `WARNING`. `repair_tx_order` settles most of those. For one it skips, look
-at the fact: if its current value is wrong, change it with a transaction.
+in a `WARNING`, with what each side says. `repair_tx_order` settles most of those,
+and lists the rest (see above). Up to 1.22.0 the newest row won, so rows lost from
+the current-state tables came back, but so did replaced values. To get lost rows
+back now, run `repair_tx_order` with `trust => 'log'` after it.
 
 Up to 1.22.0 `rebuild_current_projection` went by the newest row, so on a store
 that several sessions wrote to it could make replaced values current: don't run

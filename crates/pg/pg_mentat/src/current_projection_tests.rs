@@ -962,8 +962,8 @@ mod tests {
 
     /// The log of a :db/noHistory attribute can hold a retraction after the
     /// assertion of a value that is live: two sessions of 1.22.0 raced, and the
-    /// assertion the retraction belongs to is gone. rebuild keeps the value and
-    /// repair_tx_order drops the retraction.
+    /// assertion the retraction belongs to is gone. rebuild keeps the value, and
+    /// repair_tx_order drops the retraction if told that the current state is right.
     #[pg_test]
     fn rebuild_keeps_a_live_value_of_a_pruned_log() {
         setup();
@@ -982,6 +982,7 @@ mod tests {
         for repair in [
             "SELECT mentat.rebuild_current_projection(0)",
             "SELECT mentat.repair_tx_order('default', false)",
+            "SELECT mentat.repair_tx_order('default', false, 'current')",
         ] {
             Spi::run(repair).expect(repair);
             let live = Spi::get_one::<i64>(&format!(
@@ -994,7 +995,8 @@ mod tests {
 
     /// 1.22.0 could log one change of a cardinality-many value twice, so a value
     /// asserted twice and retracted can be live or not. rebuild keeps what is
-    /// current, and repair_tx_order makes the log say the same.
+    /// current, and repair_tx_order makes the log say the same, by leaving out rows
+    /// that changed nothing.
     #[pg_test]
     fn doubled_changes_keep_the_current_state() {
         setup();
@@ -1007,7 +1009,7 @@ mod tests {
         ))
         .expect("tag");
         for (flags, live) in [
-            ("true, false, true", false),
+            ("false, true, false", false),
             ("false, true, true", false),
             ("true, true, false", true),
         ] {
@@ -1032,6 +1034,81 @@ mod tests {
             assert_eq!(is_live(), Some(live), "{flags}: repaired");
             verify_clean();
         }
+    }
+
+    /// The current rows of values that were retracted and asserted again are lost. Nothing tells that from a log
+    /// that is wrong, so rebuild and repair_tx_order leave the facts alone and say
+    /// what each side reads. No log row goes unless the caller says so.
+    #[pg_test]
+    fn facts_that_log_and_current_state_contradict_are_only_listed() {
+        setup();
+        schema();
+        Spi::run("SELECT edn_t('[{:db/id \"p\" :p/email \"a@x.io\" :p/tag \"x\" :p/age 2}]')")
+            .expect("tx");
+        let e = email_eid("a@x.io");
+        for edn in [
+            format!("[[:db/retract {e} :p/tag \"x\"] [:db/add {e} :p/age 1]]"),
+            format!("[[:db/add {e} :p/tag \"x\"] [:db/add {e} :p/age 2]]"),
+        ] {
+            Spi::run_with_args("SELECT edn_t($1)", &[edn.into()]).expect("tx");
+        }
+        Spi::run(
+            "CREATE FUNCTION pg_temp.lose() RETURNS void LANGUAGE sql AS $$ \
+                DELETE FROM mentat.current_text WHERE v = 'x'; \
+                DELETE FROM mentat.current_long WHERE v = 2 $$; \
+             CREATE TEMP TABLE log AS SELECT e, a, v::text, tx, added FROM mentat.datoms_long_new \
+                UNION ALL SELECT e, a, v, tx, added FROM mentat.datoms_text_new",
+        )
+        .expect("helpers");
+        let one = |sql: &str| Spi::get_one::<String>(sql).expect(sql).unwrap_or_default();
+        let live = || {
+            one(
+                "SELECT concat_ws(',', (SELECT v FROM mentat.current_text WHERE v = 'x'), \
+                                       (SELECT v FROM mentat.current_long WHERE v = 2))",
+            )
+        };
+        let log_changes = || {
+            one("SELECT count(*)::text FROM log l FULL JOIN \
+                   (SELECT e, a, v::text, tx, added FROM mentat.datoms_long_new \
+                     UNION ALL SELECT e, a, v, tx, added FROM mentat.datoms_text_new) d \
+                   USING (e, a, v, tx, added) WHERE l.e IS NULL OR d.e IS NULL")
+        };
+        let repair = |args: &str| {
+            one(&format!(
+                "SELECT string_agg(format('%s %s %s', attribute, value, action), '; ' ORDER BY attribute) \
+                   FROM mentat.repair_tx_order('default', {args})"
+            ))
+        };
+        let listed = ":p/age  ambiguous: by the log the value is 2, by the current state there is no value; \
+                      :p/tag \"x\" ambiguous: by the log it is live, by the current state it is not live";
+
+        Spi::run("SELECT pg_temp.lose()").expect("lose");
+        Spi::run("SELECT mentat.rebuild_current_projection(0)").expect("rebuild");
+        for dry_run in ["true", "false"] {
+            assert_eq!(repair(dry_run), listed, "dry_run {dry_run}");
+        }
+        assert_eq!((live().as_str(), log_changes().as_str()), ("", "0"));
+
+        assert_eq!(
+            repair("true, 'log'"),
+            ":p/age  would repair; :p/tag \"x\" would repair"
+        );
+        assert_eq!(
+            repair("false, 'log'"),
+            ":p/age  repaired; :p/tag \"x\" repaired"
+        );
+        assert_eq!((live().as_str(), log_changes().as_str()), ("x,2", "0"));
+        verify_clean();
+
+        // The other way: the assertion that isn't live goes. Without an order that
+        // ends at no value, :p/age stays.
+        Spi::run("SELECT pg_temp.lose()").expect("lose");
+        assert_eq!(
+            repair("false, 'current'"),
+            ":p/age  skipped: the log has no history that ends at the current value; \
+             :p/tag \"x\" repaired"
+        );
+        assert_eq!((live().as_str(), log_changes().as_str()), ("", "1"));
     }
 
     /// An attribute had several values at once, rightly, before it became
