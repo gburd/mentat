@@ -1038,6 +1038,117 @@ mod tests {
         assert_eq!(live, 6);
     }
 
+    /// A retractEntity that waits for a writer of the entity retracts what that one
+    /// wrote, not what it had read before it waited.
+    #[pg_test]
+    fn retract_entity_retracts_what_it_waited_for() {
+        let Some(r) = Race::new("cw_doomed") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/n 1}]"), "e");
+        let (waited, err) = r.race(
+            &format!("[[:db/add {e} :o/n 2]]"),
+            &format!("[[:db/retractEntity {e}]]"),
+        );
+        let live = r.live("current_long", e, "o/n");
+        r.finish();
+        assert_eq!((waited, err.as_str()), (true, ""));
+        assert_eq!(live, Vec::<String>::new());
+    }
+
+    /// A transaction that retracts an ident has the store to itself: another can be
+    /// about to write a ref to the entity by that name.
+    #[pg_test]
+    fn a_writer_waits_for_the_retraction_of_an_ident() {
+        let Some(r) = Race::new("cw_ident") else {
+            return;
+        };
+        r.t(
+            "cw_a",
+            "[{:db/ident :c/color :db/valueType :db.type/ref :db/cardinality :db.cardinality/one} \
+              {:db/ident :color/red}]",
+        );
+        let (waited, err) = r.race(
+            "[[:db/retract :color/red :db/ident :color/red]]",
+            "[{:c/color :color/red}]",
+        );
+        r.finish();
+        assert_eq!((waited, err.as_str()), (true, ""));
+    }
+
+    /// A transaction that makes an attribute cardinality-one keeps writers of the
+    /// attribute out until it ends, also if the rest of it needs so many keys that it
+    /// lets go of what it has and locks whole attributes.
+    #[pg_test]
+    fn an_alteration_beside_much_data_keeps_its_lock() {
+        let Some(r) = Race::new("cw_pin") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let e = tempid(&r.t("cw_a", "[{:db/id \"e\" :o/tag \"x\"}]"), "e");
+        let data: String = (0..100).map(|i| format!("{{:o/n {i}}} ")).collect();
+        let (waited, err) = r.race(
+            &format!("[{{:db/ident :o/tag :db/cardinality :db.cardinality/one}} {data}]"),
+            &format!("[[:db/add {e} :o/tag \"y\"]]"),
+        );
+        let live = r.live("current_text", e, "o/tag");
+        r.finish();
+        assert_eq!((waited, err.as_str()), (true, ""));
+        assert_eq!(live, vec!["y"], "one value, B's");
+    }
+
+    /// The repair functions of the log and the current state wait for the store's open
+    /// writers, and a real repair refuses a snapshot from before that wait.
+    #[pg_test]
+    fn repairs_wait_for_open_writers() {
+        let Some(r) = Race::new("cw_fix") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let id = get(
+            "cw_a",
+            "SELECT store_id FROM mentat.stores WHERE store_name = 'cw_fix'",
+        );
+        let real = "(SELECT count(*) FROM mentat.repair_tx_order('cw_fix', false))";
+        let mut waited = Vec::new();
+        for repair in [
+            real.to_string(),
+            format!("mentat.rebuild_current_projection({id})"),
+        ] {
+            // On a new entity: the repair would wait for a row that is being changed
+            // without the store's key too.
+            waited.push(r.race_sql("t('cw_fix', '[{:o/n 1}]')", &repair));
+        }
+        on("cw_a", "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        let snapshot = text(&format!(
+            "SELECT pg_temp.capture($q$SELECT * FROM dblink('cw_a', \
+               $s$SELECT {real}$s$) AS t(r bigint)$q$)"
+        ));
+        on("cw_a", "ROLLBACK");
+        r.finish();
+        assert_eq!(waited, vec![(true, String::new()), (true, String::new())]);
+        assert!(
+            snapshot.contains("must run under READ COMMITTED"),
+            "{snapshot}"
+        );
+    }
+
+    /// A writer that comes while its store is being dropped waits, and then hears that
+    /// there is no such store.
+    #[pg_test]
+    fn a_writer_of_a_store_being_dropped_finds_no_store() {
+        let Some(r) = Race::new("cw_drop") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        r.t("cw_b", "[{:o/n 1}]");
+        let (waited, err) = r.race_sql("drop_store('cw_drop')", "t('cw_drop', '[{:o/n 2}]')");
+        r.finish();
+        assert!(waited, "B waited for A");
+        assert!(err.contains(":db.error/store-not-found"), "{err}");
+    }
+
     /// The advisory locks a transaction holds, by namespace (classid) and mode.
     fn held_locks() -> Vec<(String, String, i64)> {
         Spi::connect(|c| {
