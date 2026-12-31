@@ -10,7 +10,8 @@
 
 //extern crate mentat;
 use mentat::{
-    self, kw, Binding, CacheDirection, Entid, HasSchema, Queryable, Schema, Store, TypedValue,
+    self, kw, Binding, CacheAction, CacheDirection, Entid, HasSchema, Queryable, Schema, Store,
+    TypedValue,
 };
 use mentat_core::{self, CachedAttributes};
 
@@ -449,6 +450,45 @@ fn test_cache_follows_schema_changes() {
     assert_eq!(found(&ip), 0);
     ip.commit().unwrap();
     assert_eq!(found(&store), 0);
+}
+
+/// An attribute that is cached again in the `InProgress` that stopped caching it is read again.  The
+/// values from before came back, although transactions had changed them meanwhile.
+#[test]
+fn test_cache_an_attribute_again() {
+    for (change, want) in [
+        ("[[:db/retract EID :c/n 1]]", 0),
+        ("[[:db/add EID :c/n 2]]", 0),
+        ("[[:db/add \"b\" :c/n 1]]", 2),
+    ] {
+        let mut store = Store::open("").expect("opened");
+        store
+            .transact("[{:db/ident :c/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]")
+            .expect("schema");
+        let a = store
+            .transact(r#"[{:db/id "a" :c/n 1}]"#)
+            .expect("a")
+            .tempids["a"];
+        fn found(q: &impl Queryable, query: &str) -> usize {
+            let rows = q.q_once(query, None).expect(query).into_rel();
+            rows.unwrap().row_count()
+        }
+        let by_entity = format!("[:find ?v :where [{a} :c/n ?v]]");
+        store.cache(&kw!(:c/n), CacheDirection::Both).unwrap();
+        let mut ip = store.begin_transaction().unwrap();
+        ip.cache(&kw!(:c/n), CacheDirection::Both, CacheAction::Deregister)
+            .unwrap();
+        ip.transact(change.replace("EID", &a.to_string())).unwrap();
+        let uncached = found(&ip, &by_entity);
+        ip.cache(&kw!(:c/n), CacheDirection::Both, CacheAction::Register)
+            .unwrap();
+        let by_value = "[:find ?e :where [?e :c/n 1]]";
+        assert_eq!(found(&ip, &by_entity), uncached, "{change}");
+        assert_eq!(found(&ip, by_value), want, "{change}");
+        ip.commit().unwrap();
+        assert_eq!(found(&store, &by_entity), uncached, "{change}, after it");
+        assert_eq!(found(&store, by_value), want, "{change}, after it");
+    }
 }
 
 /// A forward-cached attribute with several values: a pattern on it answers with all of them.
