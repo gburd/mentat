@@ -323,6 +323,30 @@ mod tests {
         assert!(err.starts_with(":db.error/unique-conflict"), "{err}");
     }
 
+    /// A value too large for an index row is an error that names the attribute.
+    /// One that compresses well is stored.
+    #[pg_test]
+    fn a_value_too_large_to_index_names_its_attribute() {
+        setup();
+        Spi::run(
+            "SELECT edn_t('[{:db/ident :big/text :db/valueType :db.type/string :db/cardinality :db.cardinality/one} \
+                {:db/ident :big/data :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}]')",
+        )
+        .expect("schema");
+        for (attr, value) in [("big/text", "\"%s\""), ("big/data", "#bytes %s")] {
+            let err = error_message(&format!(
+                "SELECT edn_t(format('[{{:{attr} {value}}}]', \
+                   (SELECT string_agg(md5(i::text), NULL) FROM generate_series(1, 200) i)))"
+            ));
+            assert!(
+                err.contains(&format!(":db.error/value-too-large The value of :{attr} (")),
+                "{attr}: {err}"
+            );
+        }
+        Spi::run("SELECT edn_t(format('[{:big/text \"%s\"}]', repeat('abc ', 50000)))")
+            .expect("a long value that compresses");
+    }
+
     // ========================================================================
     // :db.error/invalid-query
     // ========================================================================

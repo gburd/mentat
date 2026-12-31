@@ -1262,6 +1262,38 @@ fn report(written: &Written, schema_changed: bool) -> Result<String, serde_json:
     })
 }
 
+/// Run `write`. If a value is too large for an index, say which attribute's: every
+/// value is part of its table's primary key, and PostgreSQL limits an index row.
+fn explain_too_large(
+    changes: &[Change],
+    write: impl FnOnce() -> Result<(), BoxErr>,
+) -> Result<(), BoxErr> {
+    let size = |c: &Change| match &c.v {
+        TypedValue::Text(s) | TypedValue::Keyword(s) => s.len(),
+        TypedValue::Bytes(b) => b.len(),
+        _ => 0,
+    };
+    // The largest one is a guess: a shorter one that compresses less can be over
+    // the limit instead.
+    let largest = changes.iter().max_by_key(|c| size(c));
+    let largest = largest.map(|c| (c.a, size(c)));
+    PgTryBuilder::new(std::panic::AssertUnwindSafe(write))
+        .catch_when(PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED, move |e| {
+            let (pg_sys::panic::CaughtError::PostgresError(report), Some((a, bytes))) =
+                (&e, largest)
+            else {
+                e.rethrow()
+            };
+            Err(MentatError::ValueTooLarge {
+                attr: store_cache().get_ident(a).unwrap_or_else(|| a.to_string()),
+                bytes,
+                message: report.message().to_string(),
+            }
+            .into())
+        })
+        .execute()
+}
+
 /// What a transaction did.
 struct Written {
     /// The latest transaction before it.
@@ -1327,7 +1359,7 @@ fn write_plan(
         }
     }
 
-    by_index(|| {
+    let write = || {
         // A :db/noHistory attribute keeps only its current value in the log.
         let mut forget: BTreeMap<&str, Vec<(i64, i64)>> = BTreeMap::new();
         for (pair, value_type) in &forget_pairs {
@@ -1354,7 +1386,8 @@ fn write_plan(
         };
         rows.delete_current(&current(false))?;
         rows.add_current(&current(true), tx)
-    })?;
+    };
+    explain_too_large(&changes, || by_index(write))?;
 
     let fulltext: Vec<String> = changes
         .iter()
@@ -1977,6 +2010,12 @@ fn encode_value(
     match value {
         edn::Value::Boolean(b) => Ok(TypedValue::Boolean(*b)),
         edn::Value::Integer(i) => Ok(TypedValue::Long(*i)),
+        // PostgreSQL's text can't hold one.
+        edn::Value::Text(ref s) if s.contains('\0') => Err(MentatError::UnsupportedValueType {
+            got_type: "string with a NUL character".to_string(),
+            got_value: format!("{s:?}"),
+        }
+        .into()),
         edn::Value::Text(ref s) => Ok(TypedValue::Text(s.clone())),
         edn::Value::Float(f) => {
             let val: f64 = f.into_inner();

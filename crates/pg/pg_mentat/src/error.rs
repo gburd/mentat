@@ -148,6 +148,14 @@ pub enum MentatError {
     /// Attempted to drop the default store, which is not allowed.
     CannotDropDefaultStore,
 
+    /// A value doesn't fit in an index row. `bytes` is its size, `message`
+    /// PostgreSQL's own words.
+    ValueTooLarge {
+        attr: String,
+        bytes: usize,
+        message: String,
+    },
+
     /// Wraps an upstream error (SPI, EDN parse, etc.) with context.
     Internal {
         message: String,
@@ -476,6 +484,20 @@ impl fmt::Display for MentatError {
                 )
             }
 
+            Self::ValueTooLarge {
+                attr,
+                bytes,
+                message,
+            } => {
+                write!(
+                    f,
+                    ":db.error/value-too-large The value of {attr} ({bytes} bytes) is too large to \
+                     store. A string, keyword, or bytes value is part of an index, so it can have \
+                     about 2,600 bytes after compression. Keep larger content outside the store, \
+                     or in several values. PostgreSQL: {message}"
+                )
+            }
+
             Self::Internal { message, .. } => {
                 write!(f, ":db.error/internal {}", message)
             }
@@ -558,6 +580,7 @@ impl MentatError {
             Self::StoreNotFound { .. } => ":db.error/store-not-found",
             Self::InvalidStoreName { .. } => ":db.error/invalid-store-name",
             Self::CannotDropDefaultStore => ":db.error/cannot-drop-default-store",
+            Self::ValueTooLarge { .. } => ":db.error/value-too-large",
             Self::Internal { .. } => ":db.error/internal",
         }
     }

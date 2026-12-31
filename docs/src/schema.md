@@ -111,9 +111,19 @@ SELECT edn_t('[
   {:db/ident :session/id :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one}
 
   ;; Bytes
-  {:db/ident :file/content :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
+  {:db/ident :file/sha256 :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
 ]');
 ```
+
+### Size of a value
+
+A string, keyword, or bytes value is part of an index on PostgreSQL, whose index
+rows have about 2,700 bytes at most. So a value can have about 2,600 bytes after
+PostgreSQL's compression. Text that repeats itself can be much longer: 200 kB of
+one repeated word fits, and prose of 12,000 characters may not. A value over the
+limit fails with `:db.error/value-too-large`, which names the attribute. Keep
+documents and files in a table or an object store of your own, and store their
+key or hash here. The embedded engine has no such limit.
 
 ## Cardinality
 
