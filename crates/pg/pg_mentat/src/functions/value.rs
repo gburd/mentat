@@ -61,10 +61,10 @@ impl Ty {
             Ty::Ref | Ty::Long => "BIGINT",
             Ty::Bool => "BOOLEAN",
             Ty::Double => "DOUBLE PRECISION",
-            Ty::Instant => "TIMESTAMPTZ",
-            Ty::Str | Ty::Kw => "TEXT",
-            Ty::Uuid => "UUID",
-            Ty::Bytes => "BYTEA",
+            Ty::Instant => "pg_catalog.timestamptz",
+            Ty::Str | Ty::Kw => "pg_catalog.text",
+            Ty::Uuid => "pg_catalog.uuid",
+            Ty::Bytes => "pg_catalog.bytea",
         }
     }
 

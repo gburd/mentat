@@ -727,7 +727,7 @@ impl<'p> Puller<'p> {
         keys: pgrx::datum::DatumWithOid<'static>,
     ) -> Result<(), PullError> {
         let sql = format!(
-            "SELECT entid, ident, value_type::TEXT, cardinality::TEXT, component \
+            "SELECT entid, ident, value_type::pg_catalog.text, cardinality::pg_catalog.text, component \
              FROM {}schema WHERE {column} = ANY($1)",
             self.compiler.prefix
         );
@@ -836,7 +836,7 @@ impl<'p> Puller<'p> {
         let attrs = self.compiler.params.bind(attrs);
         let limit = self.compiler.params.bind(i64::try_from(limit).ok());
         let sql = format!(
-            "SELECT i.id, x.a, r.e FROM unnest({ids}) AS i(id), unnest({attrs}) AS x(a), \
+            "SELECT i.id, x.a, r.e FROM pg_catalog.unnest({ids}) AS i(id), pg_catalog.unnest({attrs}) AS x(a), \
              LATERAL (SELECT t.e FROM ({}) AS t WHERE t.v = i.id AND t.a = x.a \
              ORDER BY t.e LIMIT {limit}) AS r",
             self.compiler.datoms(Ty::Ref, None, false)

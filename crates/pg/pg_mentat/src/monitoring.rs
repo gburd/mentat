@@ -285,25 +285,26 @@ pub fn mentat_index_health() -> Result<
     let rows = Spi::connect(|client| {
         let query = r"
             SELECT
-                i.schemaname || '.' || i.relname AS table_name,
-                i.indexrelname::TEXT AS index_name,
-                pg_size_pretty(pg_relation_size(i.indexrelid)) AS index_size,
-                pg_size_pretty(pg_relation_size(i.relid)) AS table_size,
+                i.schemaname::pg_catalog.text || '.' || i.relname::pg_catalog.text AS table_name,
+                i.indexrelname::pg_catalog.text AS index_name,
+                pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.indexrelid)) AS index_size,
+                pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.relid)) AS table_size,
                 i.idx_scan AS index_scans,
                 i.idx_tup_fetch AS rows_fetched,
                 t.n_dead_tup AS dead_tuples,
                 CASE
-                    WHEN pg_relation_size(i.relid) > 8192 AND t.n_live_tup > 0 THEN
-                        ROUND(
-                            (t.n_dead_tup::NUMERIC / GREATEST(t.n_live_tup + t.n_dead_tup, 1)) * 100,
+                    WHEN pg_catalog.pg_relation_size(i.relid) > 8192 AND t.n_live_tup > 0 THEN
+                        pg_catalog.round(
+                            (t.n_dead_tup::NUMERIC / GREATEST(t.n_live_tup + t.n_dead_tup, 1)::NUMERIC)
+                                * 100::NUMERIC,
                             1
                         )
                     ELSE 0
                 END::DOUBLE PRECISION AS bloat_estimate_pct
-            FROM pg_stat_user_indexes i
-            JOIN pg_stat_user_tables t ON t.relid = i.relid
+            FROM pg_catalog.pg_stat_user_indexes i
+            JOIN pg_catalog.pg_stat_user_tables t ON t.relid = i.relid
             WHERE i.schemaname = 'mentat'
-            ORDER BY pg_relation_size(i.indexrelid) DESC
+            ORDER BY pg_catalog.pg_relation_size(i.indexrelid) DESC
         ";
 
         let result = client.select(query, None, &[])?;
@@ -353,20 +354,28 @@ pub fn mentat_health_check() -> Result<pgrx::JsonB, Box<dyn std::error::Error + 
     let result = Spi::connect(|client| {
         // Check core tables
         let schema_count: i64 = client
-            .select("SELECT COUNT(*)::BIGINT FROM mentat.schema", None, &[])
+            .select(
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.schema",
+                None,
+                &[],
+            )
             .ok()
             .and_then(|mut rows| rows.next().and_then(|r| r.get::<i64>(1).ok().flatten()))
             .unwrap_or(0);
 
         let store_count: i64 = client
-            .select("SELECT COUNT(*)::BIGINT FROM mentat.stores", None, &[])
+            .select(
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.stores",
+                None,
+                &[],
+            )
             .ok()
             .and_then(|mut rows| rows.next().and_then(|r| r.get::<i64>(1).ok().flatten()))
             .unwrap_or(0);
 
         let tx_count: i64 = client
             .select(
-                "SELECT COUNT(*)::BIGINT FROM mentat.transactions",
+                "SELECT pg_catalog.count(*)::BIGINT FROM mentat.transactions",
                 None,
                 &[],
             )
@@ -388,7 +397,7 @@ pub fn mentat_health_check() -> Result<pgrx::JsonB, Box<dyn std::error::Error + 
         for table in &type_tables {
             let count: i64 = client
                 .select(
-                    &format!("SELECT COUNT(*)::BIGINT FROM {} LIMIT 1", table),
+                    &format!("SELECT pg_catalog.count(*)::BIGINT FROM {} LIMIT 1", table),
                     None,
                     &[],
                 )

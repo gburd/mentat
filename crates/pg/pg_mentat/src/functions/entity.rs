@@ -86,27 +86,27 @@ pub fn entity(
         // ever asserted, so a replaced or retracted value would show (#374).
         let query = format!(
             r"
-            SELECT s.ident, 0::SMALLINT AS type_tag, d.v::TEXT AS value
+            SELECT s.ident, 0::SMALLINT AS type_tag, d.v::pg_catalog.text AS value
             FROM {sch}.current_ref d
             JOIN {sch}.schema s ON d.a = s.entid
             WHERE d.store_id = $1 AND d.e = $2
             UNION ALL
-            SELECT s.ident, 1::SMALLINT, d.v::TEXT
+            SELECT s.ident, 1::SMALLINT, d.v::pg_catalog.text
             FROM {sch}.current_boolean d
             JOIN {sch}.schema s ON d.a = s.entid
             WHERE d.store_id = $1 AND d.e = $2
             UNION ALL
-            SELECT s.ident, 2::SMALLINT, d.v::TEXT
+            SELECT s.ident, 2::SMALLINT, d.v::pg_catalog.text
             FROM {sch}.current_long d
             JOIN {sch}.schema s ON d.a = s.entid
             WHERE d.store_id = $1 AND d.e = $2
             UNION ALL
-            SELECT s.ident, 3::SMALLINT, d.v::TEXT
+            SELECT s.ident, 3::SMALLINT, d.v::pg_catalog.text
             FROM {sch}.current_double d
             JOIN {sch}.schema s ON d.a = s.entid
             WHERE d.store_id = $1 AND d.e = $2
             UNION ALL
-            SELECT s.ident, 4::SMALLINT, {micros}::TEXT
+            SELECT s.ident, 4::SMALLINT, {micros}::pg_catalog.text
             FROM {sch}.current_instant d
             JOIN {sch}.schema s ON d.a = s.entid
             WHERE d.store_id = $1 AND d.e = $2
@@ -121,12 +121,12 @@ pub fn entity(
             JOIN {sch}.schema s ON d.a = s.entid
             WHERE d.store_id = $1 AND d.e = $2
             UNION ALL
-            SELECT s.ident, 10::SMALLINT, d.v::TEXT
+            SELECT s.ident, 10::SMALLINT, d.v::pg_catalog.text
             FROM {sch}.current_uuid d
             JOIN {sch}.schema s ON d.a = s.entid
             WHERE d.store_id = $1 AND d.e = $2
             UNION ALL
-            SELECT s.ident, 11::SMALLINT, encode(d.v, 'hex')
+            SELECT s.ident, 11::SMALLINT, pg_catalog.encode(d.v, 'hex')
             FROM {sch}.current_bytes d
             JOIN {sch}.schema s ON d.a = s.entid
             WHERE d.store_id = $1 AND d.e = $2

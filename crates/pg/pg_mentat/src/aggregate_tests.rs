@@ -464,7 +464,10 @@ mod tests {
         assert_eq!(json!(rows(none)), json!([]));
         // Either would make PostgreSQL read all of them.
         let sql = sql_of("[:find (min ?h) (max ?h) :where [_ :monster/heads ?h]]");
-        assert!(!sql.contains("DISTINCT") && !sql.contains("COUNT"), "{sql}");
+        assert!(
+            !sql.contains("DISTINCT") && !sql.contains("count("),
+            "{sql}"
+        );
     }
 
     #[pg_test]
@@ -529,7 +532,7 @@ mod tests {
         // (?h, ?m) with ?m the entity of a cardinality-one pattern is a key of
         // the join: plain COUNT(*), no DISTINCT, no sort.
         let keyed = sql_of("[:find ?h (count ?m) :where [?m :monster/heads ?h]]");
-        assert!(keyed.contains("COUNT(*)"), "{keyed}");
+        assert!(keyed.contains("pg_catalog.count(*)"), "{keyed}");
         assert!(!keyed.contains("DISTINCT"), "{keyed}");
         // Chains through cardinality-one refs and :db/unique stay keyed.
         let keyed =

@@ -339,7 +339,7 @@ pub(crate) fn find(
                 // With a COUNT, PostgreSQL would not read a min from an index.
                 format!(" HAVING {} IS NOT NULL", outputs[0])
             } else {
-                " HAVING COUNT(*) > 0".to_string()
+                " HAVING pg_catalog.count(*) > 0".to_string()
             });
         }
     }
@@ -424,32 +424,36 @@ fn aggregate(a: &Aggregate, n: Option<i64>, x: &Term) -> Result<(String, Column)
             .into_iter()
             .map(|k| format!("{k} {direction}"))
             .collect();
-        format!("array_agg({} ORDER BY {})", x.encoded(), keys.join(", "))
+        format!(
+            "pg_catalog.array_agg({} ORDER BY {})",
+            x.encoded(),
+            keys.join(", ")
+        )
     };
     Ok(match (name, n, x) {
-        ("count", None, _) => ("COUNT(*)".to_string(), Column::Native(Ty::Long)),
+        ("count", None, _) => ("pg_catalog.count(*)".to_string(), Column::Native(Ty::Long)),
         ("count-distinct", None, Term::One(x, _)) => {
-            (format!("COUNT(DISTINCT {x})"), Column::Native(Ty::Long))
+            (format!("pg_catalog.count(DISTINCT {x})"), Column::Native(Ty::Long))
         }
         ("count-distinct", None, x) => (
-            format!("COUNT(DISTINCT {})", x.encoded()),
+            format!("pg_catalog.count(DISTINCT {})", x.encoded()),
             Column::Native(Ty::Long),
         ),
-        ("distinct", None, x) => (format!("array_agg(DISTINCT {})", x.encoded()), Column::List),
+        ("distinct", None, x) => (format!("pg_catalog.array_agg(DISTINCT {})", x.encoded()), Column::List),
         // A sum of longs can be too large for one: 'n' is read as either.
         ("sum", None, Term::One(x, Ty::Long | Ty::Ref)) => {
-            (format!("'n' || SUM({x})::TEXT"), Column::Encoded)
+            (format!("'n' || pg_catalog.sum({x})::pg_catalog.text"), Column::Encoded)
         }
         ("avg", None, Term::One(x, Ty::Long | Ty::Ref)) => {
-            double(format!("AVG({x})::DOUBLE PRECISION"))
+            double(format!("pg_catalog.avg({x})::DOUBLE PRECISION"))
         }
         // The sum of values of any type adds up the numbers. It is a long
         // unless a double is among them.
         ("sum", None, Term::Mixed { number: false, .. }) => {
-            let total = Term::One(format!("SUM({})", x.number()), Ty::Double);
+            let total = Term::One(format!("pg_catalog.sum({})", x.number()), Ty::Double);
             (
                 format!(
-                    "CASE WHEN bool_or({} IS NOT NULL) THEN {} ELSE 'n' || SUM({})::TEXT END",
+                    "CASE WHEN pg_catalog.bool_or({} IS NOT NULL) THEN {} ELSE 'n' || pg_catalog.sum({})::pg_catalog.text END",
                     x.as_ty(Ty::Double),
                     total.encoded(),
                     x.as_ty(Ty::Long)
@@ -457,19 +461,19 @@ fn aggregate(a: &Aggregate, n: Option<i64>, x: &Term) -> Result<(String, Column)
                 Column::Encoded,
             )
         }
-        ("sum" | "avg", None, x) => double(format!("{}({})", name.to_uppercase(), x.number())),
+        ("sum" | "avg", None, x) => double(format!("pg_catalog.{name}({})", x.number())),
         ("min" | "max", None, Term::Mixed { number: true, .. }) => {
-            double(format!("{}({})", name.to_uppercase(), x.number()))
+            double(format!("pg_catalog.{name}({})", x.number()))
         }
         ("min", None, Term::One(x, Ty::Bool)) => {
-            (format!("bool_and({x})"), Column::Native(Ty::Bool))
+            (format!("pg_catalog.bool_and({x})"), Column::Native(Ty::Bool))
         }
         ("max", None, Term::One(x, Ty::Bool)) => {
-            (format!("bool_or({x})"), Column::Native(Ty::Bool))
+            (format!("pg_catalog.bool_or({x})"), Column::Native(Ty::Bool))
         }
         // PostgreSQL has no min and max of these two in every version.
         ("min" | "max", None, Term::One(x, t)) if !matches!(t, Ty::Uuid | Ty::Bytes) => {
-            (format!("{}({x})", name.to_uppercase()), Column::Native(*t))
+            (format!("pg_catalog.{name}({x})"), Column::Native(*t))
         }
         ("min", None, _) => (format!("({})[1]", sorted("ASC")), Column::Encoded),
         ("max", None, _) => (format!("({})[1]", sorted("DESC")), Column::Encoded),
@@ -477,7 +481,7 @@ fn aggregate(a: &Aggregate, n: Option<i64>, x: &Term) -> Result<(String, Column)
         ("max", Some(n), _) => (format!("({})[1:{n}]", sorted("DESC")), Column::List),
         ("sample", Some(n), x) => (
             format!(
-                "ARRAY(SELECT s FROM unnest(array_agg(DISTINCT {})) AS s ORDER BY random() \
+                "ARRAY(SELECT s FROM pg_catalog.unnest(pg_catalog.array_agg(DISTINCT {})) AS s ORDER BY pg_catalog.random() \
                  LIMIT {n})",
                 x.encoded()
             ),

@@ -946,7 +946,7 @@ impl<'q> Compiler<'q> {
         for (k, (_, ty, cells)) in columns.iter().enumerate() {
             for name in ty.columns() {
                 names.push(format!("c{k}_{name}"));
-                arrays.push(if name == TAG {
+                let array = if name == TAG {
                     let tags = cells.iter().map(|c| c.as_ref().map(|c| c.ty().tag()));
                     self.params.bind(tags.collect::<Vec<_>>())
                 } else {
@@ -954,7 +954,8 @@ impl<'q> Compiler<'q> {
                     let t = t.unwrap_or(Ty::Str);
                     let of_type = |c: &Option<Scalar>| c.clone().filter(|c| c.ty() == t);
                     self.params.array(t, cells.iter().map(of_type).collect())
-                });
+                };
+                arrays.push(format!("pg_catalog.unnest({array})"));
             }
         }
         if arrays.is_empty() {
@@ -965,7 +966,7 @@ impl<'q> Compiler<'q> {
             return Ok(());
         }
         b.from.push(format!(
-            "unnest({}) AS {alias}({})",
+            "ROWS FROM ({}) AS {alias}({})",
             arrays.join(", "),
             names.join(", ")
         ));
@@ -1462,9 +1463,9 @@ impl<'q> Compiler<'q> {
         Ok(match op {
             "like" => format!("({s} LIKE {t})"),
             "ilike" => format!("({s} ILIKE {t})"),
-            "starts-with?" => format!("(left({s}, length({t})) = {t})"),
-            "ends-with?" => format!("(right({s}, length({t})) = {t})"),
-            _ => format!("(strpos({s}, {t}) > 0)"),
+            "starts-with?" => format!("(pg_catalog.left({s}, pg_catalog.length({t})) = {t})"),
+            "ends-with?" => format!("(pg_catalog.right({s}, pg_catalog.length({t})) = {t})"),
+            _ => format!("(pg_catalog.strpos({s}, {t}) > 0)"),
         })
     }
 

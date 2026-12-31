@@ -553,4 +553,258 @@ mod tests {
         // Document the behavior
         drop(result);
     }
+
+    // ========================================================================
+    // 11. Names resolved through the caller's search_path
+    // ========================================================================
+
+    /// Put functions, aggregates, operators and a type under the names that
+    /// mentat's SQL uses into public. Each does what PostgreSQL's own does, and
+    /// writes its name into public.decoy_hits.
+    fn create_decoys() {
+        let run = |sql: &str| Spi::run(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        run("CREATE TABLE public.decoy_hits (name pg_catalog.text)");
+        run("GRANT INSERT ON public.decoy_hits TO PUBLIC");
+        let decoy = |name: &str, sql_name: &str, args: &str, returns: &str, body: &str| {
+            let set = returns.starts_with("SETOF");
+            let ret = if set { "RETURN QUERY SELECT" } else { "RETURN" };
+            run(&format!(
+                "CREATE FUNCTION public.{sql_name}({args}) RETURNS {returns} LANGUAGE plpgsql AS \
+                 $$BEGIN INSERT INTO public.decoy_hits VALUES ('{name}'); {ret} {body}; END$$"
+            ));
+        };
+        for (name, args, returns) in [
+            ("unnest", "bigint[]", "SETOF bigint"),
+            ("unnest", "pg_catalog.text[]", "SETOF pg_catalog.text"),
+            ("left", "pg_catalog.text, integer", "pg_catalog.text"),
+            ("right", "pg_catalog.text, integer", "pg_catalog.text"),
+            ("length", "pg_catalog.text", "integer"),
+            ("strpos", "pg_catalog.text, pg_catalog.text", "integer"),
+            ("encode", "bytea, pg_catalog.text", "pg_catalog.text"),
+            ("float8send", "double precision", "bytea"),
+            ("random", "", "double precision"),
+            ("now", "", "timestamptz"),
+            ("to_timestamp", "double precision", "timestamptz"),
+            ("to_timestamp", "bigint", "timestamptz"),
+            ("date_trunc", "pg_catalog.text, timestamptz", "timestamptz"),
+            ("to_tsvector", "regconfig, pg_catalog.text", "tsvector"),
+            ("plainto_tsquery", "regconfig, pg_catalog.text", "tsquery"),
+            ("phraseto_tsquery", "regconfig, pg_catalog.text", "tsquery"),
+            ("ts_rank_cd", "tsvector, tsquery, integer", "real"),
+            ("ts_rank_cd", "tsvector, tsquery", "real"),
+            ("pg_size_pretty", "bigint", "pg_catalog.text"),
+            ("pg_relation_size", "oid", "bigint"),
+            ("pg_relation_size", "regclass", "bigint"),
+            ("pg_total_relation_size", "oid", "bigint"),
+            ("round", "numeric, integer", "numeric"),
+            ("pg_has_role", "name, oid, pg_catalog.text", "boolean"),
+        ] {
+            let n = args.split(',').filter(|a| !a.is_empty()).count();
+            let params: Vec<String> = (1..=n).map(|i| format!("${i}")).collect();
+            let from = if returns.starts_with("SETOF") {
+                "* FROM "
+            } else {
+                ""
+            };
+            let body = format!("{from}pg_catalog.{name}({})", params.join(", "));
+            decoy(name, name, args, returns, &body);
+        }
+        for (name, ty) in [
+            ("count", ""),
+            ("count", "bigint"),
+            ("count", "pg_catalog.text"),
+            ("sum", "bigint"),
+            ("sum", "double precision"),
+            ("avg", "bigint"),
+            ("avg", "double precision"),
+            ("min", "bigint"),
+            ("max", "bigint"),
+            ("min", "timestamptz"),
+            ("max", "timestamptz"),
+            ("max", "double precision"),
+            ("bool_and", "boolean"),
+            ("bool_or", "boolean"),
+        ] {
+            let step = format!("decoy_{name}_{}", ty.replace([' ', '.'], "_"));
+            let args = if ty.is_empty() {
+                "integer"
+            } else {
+                "integer, "
+            };
+            decoy(name, &step, &format!("{args}{ty}"), "integer", "0");
+            let ty = if ty.is_empty() { "*" } else { ty };
+            run(&format!(
+                "CREATE AGGREGATE public.{name}({ty}) (sfunc = public.{step}, stype = integer, \
+                 initcond = '0')"
+            ));
+        }
+        // Operators for pairs of types that PostgreSQL has none for: it would
+        // cast an operand, but an operator that needs no cast goes first.
+        for (i, (op, l, r, returns)) in [
+            (">", "bigint", "double precision", "boolean"),
+            ("<", "double precision", "bigint", "boolean"),
+            ("=", "bigint", "double precision", "boolean"),
+            ("=", "double precision", "bigint", "boolean"),
+            ("%", "bigint", "integer", "bigint"),
+            ("*", "bigint", "interval", "interval"),
+            ("||", "name", "pg_catalog.text", "pg_catalog.text"),
+            ("~~", "name", "pg_catalog.text", "boolean"),
+            ("/", "numeric", "bigint", "numeric"),
+            ("*", "numeric", "integer", "numeric"),
+            ("/", "double precision", "bigint", "double precision"),
+            ("=", "oid", "regclass", "boolean"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = format!("decoy_op{i}");
+            let body = format!("$1 OPERATOR(pg_catalog.{op}) $2");
+            decoy(
+                &format!("{l} {op} {r}"),
+                &step,
+                &format!("{l}, {r}"),
+                returns,
+                &body,
+            );
+            run(&format!(
+                "CREATE OPERATOR public.{op} (leftarg = {l}, rightarg = {r}, \
+                 function = public.{step})"
+            ));
+        }
+        decoy(
+            "type text",
+            "decoy_type",
+            "pg_catalog.text",
+            "boolean",
+            "true",
+        );
+        run("CREATE DOMAIN public.text AS pg_catalog.text CHECK (public.decoy_type(VALUE))");
+    }
+
+    fn decoy_hits() -> Vec<String> {
+        let hits = Spi::get_one::<Vec<String>>(
+            "SELECT pg_catalog.array_agg(DISTINCT name) FROM public.decoy_hits",
+        );
+        Spi::run("DELETE FROM public.decoy_hits").expect("delete");
+        hits.expect("hits").unwrap_or_default()
+    }
+
+    /// A role that may create in a schema on another's search_path can't get
+    /// that one to run its code: mentat's SQL names PostgreSQL's own functions
+    /// and types by schema, and gives operators the types they are made for.
+    #[pg_test]
+    fn sql_does_not_use_functions_from_the_search_path() {
+        setup();
+        for tx in [
+            r#"[{:db/ident :dc/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                {:db/ident :dc/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                {:db/ident :dc/x :db/valueType :db.type/double :db/cardinality :db.cardinality/one}
+                {:db/ident :dc/at :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
+                {:db/ident :dc/raw :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
+                {:db/ident :dc/ok :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}
+                {:db/ident :dc/ref :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}]"#,
+            r#"[{:db/id "a" :dc/name "ann" :dc/n 5 :dc/x 1.5 :dc/ok true :dc/ref ["a" "b"]
+                 :dc/at #inst "2020-01-01T00:00:00.000001Z" :dc/raw #bytes 0a0b}
+                {:db/id "b" :dc/name "bob" :dc/n 6 :dc/x 7.5}]"#,
+        ] {
+            for store in ["default", "dc_s"] {
+                if store != "default" && tx.contains(":dc/name :db/valueType") {
+                    Spi::run("SELECT create_store('dc_s')").expect("store");
+                }
+                crate::functions::transact::t(store, tx).expect(tx);
+            }
+        }
+        let query = |q: &str, inputs: &str| format!("SELECT edn_q('{q}', '{inputs}')");
+        let ann = Spi::get_one::<pgrx::JsonB>(&query("[:find ?e . :where [?e :dc/n 5]]", "{}"));
+        let ann = ann.expect("ann").expect("NULL").0["result"]
+            .as_i64()
+            .expect("ann");
+        let mut calls: Vec<String> = [
+            "[:find ?v :where [?e ?a ?v]]",
+            "[:find (count ?v) (count-distinct ?v) (sum ?v) (avg ?v) (max ?v) :where [_ ?a ?v]]",
+            "[:find (count ?n) (count-distinct ?n) (sum ?n) (avg ?n) :where [_ :dc/n ?n]]",
+            "[:find (min ?n) (max ?n) :where [_ :dc/n ?n]]",
+            "[:find (sum ?x) (avg ?x) (max ?x) :where [_ :dc/x ?x]]",
+            "[:find (min 1 ?n) (max 1 ?n) (sample 1 ?n) (distinct ?n) :where [_ :dc/n ?n]]",
+            "[:find (min ?ok) (max ?ok) :where [_ :dc/ok ?ok]]",
+            "[:find ?n :where [_ :dc/n ?n] [(> ?n 1.5)] [(= ?n 5.0)]]",
+            "[:find ?n ?x :where [_ :dc/n ?n] [_ :dc/x ?x] [(< ?x ?n)] [(!= ?n ?x)]]",
+            "[:find ?v :where [_ ?a ?v] [(> ?v 1)] [(< ?v 5.5)]]",
+            "[:find ?e :where [?e :dc/name ?s] [(starts-with? ?s \"a\")] [(ends-with? ?s \"n\")]
+              [(includes? ?s \"n\")] [(like ?s \"a%\")]]",
+            "[:find ?z :where [_ :dc/at ?t] [(+ ?t 1) ?z]]",
+            "[:find ?z :where [_ :dc/n ?n] [(* ?n 1.5) ?z]]",
+            "[:find ?e ?s :where [(fulltext $ :dc/name \"ann\") [[?e ?v ?t ?s]]]]",
+            "[:find ?e ?s :where [(fulltext $ :dc/name \"\\\"ann\\\"\") [[?e ?v ?t ?s]]]]",
+            "[:find (pull ?e [*]) :where [?e :dc/n _]]",
+            "[:find ?y :rules [[(r ?x ?y) [?x :dc/ref ?y]] [(r ?x ?y) [?x :dc/ref ?z] (r ?z ?y)]]
+              :where (r ?x ?y)]",
+        ]
+        .iter()
+        .map(|q| query(&q.replace("\\\"", "\\\""), "{\"tagged\": true}"))
+        .collect();
+        let every = "[:find ?e ?v ?tx :where [?e ?a ?v ?tx]]";
+        calls.extend([
+            query(every, "{\"asOf\": 1000000000003}"),
+            query(every, "{\"since\": 1000000000001}"),
+            query(every, "{\"history\": true}"),
+            query("[:find ?e :in [?n ...] [[?s ?x]] :where [?e :dc/n ?n] [?e :dc/name ?s] [?e :dc/x ?x]]",
+                "{\"inputs\": [[5, 6], [[\"ann\", 1.5]]]}"),
+            format!("SELECT edn_pull('[* {{:dc/ref 2}} :dc/_ref]', {ann})"),
+            format!("SELECT edn_pull('[*]', {ann}, '{{\"asOf\": 1000000000003}}')"),
+            format!("SELECT mentat_pull_many('[* :dc/_ref]', ARRAY[{ann}])"),
+            format!("SELECT mentat_entity({ann})"),
+            "SELECT log('default', 0, 2000000000000)".to_string(),
+            format!("SELECT * FROM edn_q_rows('{every}')"),
+            format!("SELECT * FROM mentat_query_view('{every}', '{{}}')"),
+            format!("SELECT mentat_explain('{every}', '{{}}')"),
+            "SELECT mentat_query_stats()".to_string(),
+            "SELECT mentat_slow_queries()".to_string(),
+            "SELECT mentat_storage_stats()".to_string(),
+            "SELECT * FROM mentat_index_health()".to_string(),
+            "SELECT mentat_health_check()".to_string(),
+        ]);
+        create_decoys();
+        Spi::run(
+            "CREATE ROLE dc_reader; GRANT USAGE ON SCHEMA mentat, mentat_dc_s TO dc_reader; \
+             GRANT SELECT ON ALL TABLES IN SCHEMA mentat, mentat_dc_s TO dc_reader; \
+             SET LOCAL search_path = public, pg_catalog",
+        )
+        .expect("role");
+        // The decoys work: this is what an unqualified name finds.
+        Spi::run("SELECT length('x'), count(*), 1::bigint > 1.5::double precision, 'x'::text")
+            .expect("control");
+        let control = ["bigint > double precision", "count", "length", "type text"];
+        assert_eq!(decoy_hits(), control);
+        Spi::run("SET LOCAL ROLE dc_reader").expect("role");
+        for call in &calls {
+            Spi::run(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+            Spi::run("RESET ROLE").expect("role");
+            assert_eq!(decoy_hits(), Vec::<String>::new(), "{call}");
+            Spi::run("SET LOCAL ROLE dc_reader").expect("role");
+        }
+        Spi::run("RESET ROLE").expect("role");
+        // The views and functions of a named store keep what they were made
+        // with, or look names up when they run.
+        for call in [
+            "SELECT create_virtual_tables('dc_s')",
+            "SELECT recursive('default', 'dc_v', 'r', 'SELECT 1 AS n', 'SELECT n + 1 FROM r')",
+            "SELECT * FROM mentat.dc_v",
+            "SELECT * FROM mentat_dc_s.entities",
+            "SELECT * FROM mentat_dc_s.facts",
+            "SELECT * FROM mentat_dc_s.entity_history",
+            "SELECT * FROM mentat_dc_s.recent_changes",
+            "SELECT * FROM mentat_dc_s.tx_log",
+            "SELECT * FROM mentat_dc_s.schema_summary",
+            "SELECT * FROM mentat_dc_s.searchable_text",
+            "SELECT * FROM mentat_dc_s.entities_with_attribute(':dc/n')",
+            "SELECT * FROM mentat_dc_s.lookup_entity(':dc/at', '2020-01-01 00:00:00.000001+00')",
+            "SELECT mentat_dc_s.entity_value(d.e, ':dc/raw') FROM mentat_dc_s.current_bytes d",
+            "SELECT * FROM mentat_dc_s.count_by_attribute()",
+            "SELECT * FROM mentat_dc_s.find_text('ann')",
+        ] {
+            Spi::run(call).unwrap_or_else(|e| panic!("{call}: {e}"));
+            assert_eq!(decoy_hits(), Vec::<String>::new(), "{call}");
+        }
+    }
 }

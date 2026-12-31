@@ -186,8 +186,17 @@ impl Term {
         match (self, other) {
             (Term::One(x, s), Term::One(y, t)) => {
                 let text = |t: &Ty| matches!(t, Ty::Str | Ty::Kw);
-                if s == t || (s.is_number() && t.is_number()) || (text(s) && text(t)) {
+                if s == t || (text(s) && text(t)) {
                     format!("({x} {op} {y})")
+                } else if s.is_number() && t.is_number() {
+                    // PostgreSQL has no operator for a long with a double.
+                    // Without the casts, one that anyone made in a schema on
+                    // the search path would be used.
+                    match (s, t) {
+                        (Ty::Double, _) => format!("({x} {op} ({y})::DOUBLE PRECISION)"),
+                        (_, Ty::Double) => format!("(({x})::DOUBLE PRECISION {op} {y})"),
+                        _ => format!("({x} {op} {y})"),
+                    }
                 } else {
                     FALSE.to_string()
                 }
@@ -247,10 +256,10 @@ pub(crate) const FALSE: &str = "FALSE";
 fn encode(x: &str, t: Ty) -> String {
     let body = match t {
         Ty::Str | Ty::Kw => x.to_string(),
-        Ty::Double => format!("('x' || encode(float8send({x}), 'hex'))::bit(64)::bigint::TEXT"),
-        Ty::Instant => format!("{}::TEXT", sql_micros_from_instant(x)),
-        Ty::Bytes => format!("encode({x}, 'hex')"),
-        _ => format!("({x})::TEXT"),
+        Ty::Double => format!("('x' || pg_catalog.encode(pg_catalog.float8send({x}), 'hex'))::bit(64)::bigint::pg_catalog.text"),
+        Ty::Instant => format!("{}::pg_catalog.text", sql_micros_from_instant(x)),
+        Ty::Bytes => format!("pg_catalog.encode({x}, 'hex')"),
+        _ => format!("({x})::pg_catalog.text"),
     };
     format!("'{}' || {body}", t.letter())
 }

@@ -55,7 +55,7 @@ fn language_tag(doc: &str) -> Option<&'static str> {
 
 /// A REAL as the double that prints the same.
 fn real(x: &str) -> String {
-    format!("({x})::REAL::TEXT::DOUBLE PRECISION")
+    format!("({x})::REAL::pg_catalog.text::DOUBLE PRECISION")
 }
 
 fn arity(f: &WhereFn, min: usize, max: usize, usage: &str) -> Result<(), Error> {
@@ -282,23 +282,23 @@ impl Compiler<'_> {
             .and_then(|w| w.strip_suffix('"'))
             .map(str::to_string);
         let parse = if phrase.is_some() {
-            "phraseto_tsquery"
+            "pg_catalog.phraseto_tsquery"
         } else {
-            "plainto_tsquery"
+            "pg_catalog.plainto_tsquery"
         };
         let words = self.params.bind(phrase.unwrap_or(words));
         let query = format!("{parse}('{lang}', {words})");
         let datoms = self.datoms(Ty::Str, Some(attr.entid), false);
         let d = self.alias('t');
         b.from.push(format!("({datoms}) AS {d}"));
-        let doc = format!("to_tsvector('{lang}', {d}.v)");
+        let doc = format!("pg_catalog.to_tsvector('{lang}', {d}.v)");
         b.conds.push(format!("{doc} @@ {query}"));
         let score = if rum {
             format!("{}({doc}, {query})", ext_qualified("rum", "rum_ts_score"))
         } else {
             // Cover density, divided by 1 + log(length): a long text does not
             // win by its length.
-            format!("ts_rank_cd({doc}, {query}, 32)")
+            format!("pg_catalog.ts_rank_cd({doc}, {query}, 32)")
         };
         let mut columns = vec![
             Term::One(format!("{d}.e"), Ty::Ref),
@@ -511,7 +511,10 @@ impl Compiler<'_> {
         let k = self.params.bind(k);
         let datoms = self.datoms(Ty::Str, Some(attr.entid), false);
         let d = self.alias('t');
-        let score = format!("v {} {text}::TEXT", ext_operator("pg_infer", "<~>"));
+        let score = format!(
+            "v {} {text}::pg_catalog.text",
+            ext_operator("pg_infer", "<~>")
+        );
         b.from.push(format!(
             "(SELECT e, {score} AS score FROM ({datoms}) AS t ORDER BY {score} LIMIT {k}) AS {d}"
         ));
@@ -584,7 +587,7 @@ impl Compiler<'_> {
         let Some(text) = self.string(arg) else {
             let error = bad_arg(f, i, "a string or a variable bound to strings");
             b.mistyped(error.to_string());
-            return Ok("NULL::TEXT".to_string());
+            return Ok("NULL::pg_catalog.text".to_string());
         };
         if mixed {
             b.conds.push(format!("{text} IS NOT NULL"));
@@ -607,7 +610,10 @@ impl Compiler<'_> {
         let (sql, ty) = match op {
             "soundex" => (format!("{}({x})", fuzzy("soundex")), Ty::Str),
             // An array, as text.
-            "daitch-mokotoff" => (format!("{}({x})::TEXT", fuzzy("daitch_mokotoff")), Ty::Str),
+            "daitch-mokotoff" => (
+                format!("{}({x})::pg_catalog.text", fuzzy("daitch_mokotoff")),
+                Ty::Str,
+            ),
             "metaphone" => {
                 let n = self.count_arg(b, f, 1)?;
                 (format!("{}({x}, {n}::INT)", fuzzy("metaphone")), Ty::Str)
@@ -670,8 +676,8 @@ impl Compiler<'_> {
         // PostGIS compares geometries of one SRID only: the column's.
         let srid = Spi::connect(|client| {
             let sql = format!(
-                "SELECT srid FROM {} WHERE f_table_schema = 'mentat' AND f_table_name = '{table}' \
-                 AND f_geometry_column = 'geom'",
+                "SELECT srid FROM {} WHERE f_table_schema::pg_catalog.text = 'mentat' \
+                 AND f_table_name::pg_catalog.text = '{table}' AND f_geometry_column::pg_catalog.text = 'geom'",
                 st("geometry_columns")
             );
             client.select(&sql, Some(1), &[])?.first().get_one::<i32>()
@@ -772,16 +778,16 @@ impl Compiler<'_> {
         let ident = self.params.bind(ident.to_string());
         let g = self.alias('t');
         b.from.push(format!(
-            "(SELECT (g.entity->>'e')::BIGINT AS e, g.value, g.probability, \
+            "(SELECT (g.entity OPERATOR(pg_catalog.->>) 'e'::pg_catalog.text)::BIGINT AS e, g.value, g.probability, \
              g.component::BIGINT AS component FROM {gaps}.{func}({model}) g \
-             JOIN pg_catalog.pg_attribute ga ON ga.attrelid = g.rel AND ga.attname = g.attname \
+             JOIN pg_catalog.pg_attribute ga ON ga.attrelid = g.rel::pg_catalog.oid AND ga.attname = g.attname \
              AND pg_catalog.col_description(ga.attrelid, ga.attnum) = {ident}) AS {g}"
         ));
         // The view writes a value as text: a ref as its ident, or as its
         // entity id if it has none.
         let value = match ty {
             Ty::Str => Term::One(format!("{g}.value"), ty),
-            Ty::Kw => Term::One(format!("substr({g}.value, 2)"), ty),
+            Ty::Kw => Term::One(format!("pg_catalog.substr({g}.value, 2)"), ty),
             Ty::Ref => {
                 let named = format!("{g}.value LIKE ':%'");
                 let columns: Vec<(String, &str)> = std::iter::once((
@@ -794,7 +800,9 @@ impl Compiler<'_> {
                 ))
                 .chain(Ty::ALL.into_iter().map(|t| {
                     let x = match t {
-                        Ty::Kw => format!("CASE WHEN {named} THEN substr({g}.value, 2) END"),
+                        Ty::Kw => {
+                            format!("CASE WHEN {named} THEN pg_catalog.substr({g}.value, 2) END")
+                        }
                         Ty::Ref => format!("CASE WHEN NOT {named} THEN {g}.value::BIGINT END"),
                         _ => format!("NULL::{}", t.sql()),
                     };

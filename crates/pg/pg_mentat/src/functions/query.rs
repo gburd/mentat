@@ -184,22 +184,22 @@ pub(crate) fn select_one_i64_ro(sql: &str, args: &[DatumWithOid<'_>]) -> Option<
 /// `ext` is installed in, for the SQL edn_q generates: on PostgreSQL 17
 /// CREATE / REFRESH MATERIALIZED VIEW run it with search_path = pg_catalog,
 /// pg_temp, as do the pinned trigger functions, so a bare name is not found
-/// (#382). The bare name when `ext` isn't installed: the query then fails
-/// with PostgreSQL's own "does not exist", as before.
+/// (#382).  When `ext` isn't installed, pg_catalog, which does not have it: the
+/// query fails with PostgreSQL's own "does not exist".  The bare name would
+/// find a function that anyone made under it in a schema on the search path.
 pub(crate) fn ext_qualified(ext: &str, name: &str) -> String {
-    match crate::functions::virtual_tables::extension_schema(ext) {
-        Some(schema) => format!("{schema}.{name}"),
-        None => name.to_string(),
-    }
+    format!("{}.{name}", schema_of(ext))
 }
 
 /// Operator `op` of extension `ext`, as `OPERATOR(schema.op)` (see
-/// [`ext_qualified`]); the bare operator when `ext` isn't installed.
+/// [`ext_qualified`]).
 pub(crate) fn ext_operator(ext: &str, op: &str) -> String {
-    match crate::functions::virtual_tables::extension_schema(ext) {
-        Some(schema) => format!("OPERATOR({schema}.{op})"),
-        None => op.to_string(),
-    }
+    format!("OPERATOR({}.{op})", schema_of(ext))
+}
+
+fn schema_of(ext: &str) -> String {
+    crate::functions::virtual_tables::extension_schema(ext)
+        .unwrap_or_else(|| "pg_catalog".to_string())
 }
 
 /// Resolve a schema_prefix (e.g., "mentat." or "\"mentat_foo\".") to a store_id.

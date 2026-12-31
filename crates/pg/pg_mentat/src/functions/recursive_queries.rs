@@ -128,14 +128,14 @@ fn ensure_metadata_table() -> Result<(), pgrx::spi::SpiError> {
     Spi::run(
         r"
         CREATE TABLE IF NOT EXISTS mentat.recursive_views (
-            view_name   TEXT NOT NULL,
-            schema_name TEXT NOT NULL,
-            store_name  TEXT NOT NULL,
-            rule_name   TEXT NOT NULL,
-            base_query  TEXT NOT NULL,
-            recursive_query TEXT NOT NULL,
+            view_name   pg_catalog.text NOT NULL,
+            schema_name pg_catalog.text NOT NULL,
+            store_name  pg_catalog.text NOT NULL,
+            rule_name   pg_catalog.text NOT NULL,
+            base_query  pg_catalog.text NOT NULL,
+            recursive_query pg_catalog.text NOT NULL,
             max_depth   INTEGER NOT NULL DEFAULT 100,
-            created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+            created_at  pg_catalog.timestamptz NOT NULL DEFAULT pg_catalog.now(),
             PRIMARY KEY (schema_name, view_name)
         )
         ",
@@ -287,7 +287,7 @@ pub fn recursive(
     Spi::connect(|client| {
         let schema_exists = client
             .select(
-                "SELECT 1 FROM information_schema.schemata WHERE schema_name = $1",
+                "SELECT 1 FROM information_schema.schemata WHERE schema_name::pg_catalog.text = $1",
                 None,
                 &[DatumWithOid::from(schema_name.as_str())],
             )?
@@ -357,7 +357,7 @@ pub fn recursive(
              base_query = EXCLUDED.base_query, \
              recursive_query = EXCLUDED.recursive_query, \
              max_depth = EXCLUDED.max_depth, \
-             created_at = now()",
+             created_at = pg_catalog.now()",
         &[
             DatumWithOid::from(view_name),
             DatumWithOid::from(schema_name.as_str()),
@@ -441,7 +441,7 @@ pub fn list_recursive(store_name: &str) -> Result<JsonB, Box<dyn std::error::Err
         let mut result = Vec::new();
 
         let rows = client.select(
-            "SELECT view_name, rule_name, max_depth, created_at::TEXT \
+            "SELECT view_name, rule_name, max_depth, created_at::pg_catalog.text \
              FROM mentat.recursive_views \
              WHERE store_name = $1 \
              ORDER BY created_at",
