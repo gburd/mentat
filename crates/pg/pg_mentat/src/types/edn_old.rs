@@ -58,8 +58,8 @@ struct Reader<'a> {
 ///
 /// A string with a quote in it can often be read in several ways. The first of
 /// these that makes the whole text valid is taken: every string as short as
-/// possible with the quotes inside it in pairs, as in `say "hi" to "bob"`; then
-/// every string as short as possible.
+/// possible with the quotes inside it in pairs, as in `say "hi" to "bob"`, or
+/// with one at its end, as in `5"`; then every string as short as possible.
 pub fn read(old: &str) -> Option<Value> {
     let parse = |text: &str| Some(edn::parse::value(text).ok()?.without_spans());
     if !old.contains('\\') && quotes_are_plain(old) {
@@ -221,7 +221,11 @@ impl Reader<'_> {
             };
             choice.quotes += 1;
             choice.from = quote + 1;
-            if !matches!(b.get(quote + 1), None | Some(b' ')) || (self.paired && !pairs_up) {
+            // Two quotes and a space: the first is the string's own last
+            // character, as in `"5""` for a length of 5 inches.
+            let doubled = quote > choice.start && b[quote - 1] == b'"';
+            let ends = matches!(b.get(quote + 1), None | Some(b' '));
+            if !ends || (self.paired && !pairs_up && !doubled) {
                 continue;
             }
             self.pieces.truncate(choice.pieces);
@@ -261,6 +265,9 @@ mod tests {
             r#"["He said \"hi\" and \"bye\" and left"]"#,
             r#"{:path "C:\\dir" :b "\\"}"#,
             r#"{:a "5\" pipe" :b "6\" pipe"}"#,
+            r#"{:height "5\"" :width "6\""}"#,
+            r#"{:screen "15\"" :name "TV" :depth "3\""}"#,
+            r#"["15\"" "say \"hi\"" "17\"" "an \"\" empty one" "\""]"#,
             r#"["\"" "" "\"\"" "a\\" "x\\n" "a\nb"]"#,
             r#""\"""#,
             r#""\"hi\"""#,
