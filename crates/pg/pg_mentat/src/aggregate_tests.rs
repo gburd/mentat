@@ -470,6 +470,31 @@ mod tests {
         );
     }
 
+    /// Among longs and doubles, longs above 2^53 that are one double are still
+    /// in order.
+    #[pg_test]
+    fn test_agg_order_of_large_longs_and_doubles() {
+        setup();
+        setup_monsters();
+        let high = 9_007_199_254_740_993_i64;
+        let longs: Vec<String> = (0..6).map(|i| (high - i).to_string()).collect();
+        for tx in [
+            "[{:db/ident :big/n :db/valueType :db.type/long :db/cardinality :db.cardinality/many}]"
+                .to_string(),
+            format!("[{{:db/id 9000 :big/n [{}]}}]", longs.join(" ")),
+        ] {
+            crate::functions::transact::mentat_transact(&tx).expect(&tx);
+        }
+        let both = ":where (or [_ :big/n ?v] [_ :monster/weight ?v])";
+        for (q, want) in [
+            (format!("(max 1 ?v) . {both}"), json!([high])),
+            (format!("(max 2 ?v) . {both}"), json!([high, high - 1])),
+            (format!("?v . {both} :order (desc ?v)"), json!(high)),
+        ] {
+            assert_eq!(scalar_result(&format!("[:find {q}]")), want, "{q}");
+        }
+    }
+
     #[pg_test]
     fn test_agg_count_value_var_with_and_without_with() {
         setup();

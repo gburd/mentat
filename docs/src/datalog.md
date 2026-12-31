@@ -336,13 +336,15 @@ Aggregate functions wrap find variables:
 | `(distinct ?x)` | List of the different values |
 | `(sum ?x)` | Sum of numeric values |
 | `(avg ?x)` | Average of numeric values |
-| `(min ?x)`, `(max ?x)` | Smallest, largest value |
+| `(min ?x)`, `(max ?x)` | Smallest, largest value; a double if `?x` can be a long or a double |
 | `(min N ?x)`, `(max N ?x)` | List of the N smallest, or N largest, largest first |
 | `(sample N ?x)` | List of up to N different values, picked at random |
 
 Non-aggregated variables in the find spec become the `GROUP BY` columns automatically.
 
 A relation has its rows in a list, also when its only element is an aggregate: `[:find (count ?e) :where ...]` returns `[[5]]`.  For the bare number use a scalar find, `[:find (count ?e) . :where ...]`.  (Before 1.23.0 both returned `5`.)
+
+A double holds integers exactly up to 2^53.  Where `?x` can be a long or a double and longs may be larger, use `(max 1 ?x)` or `(min 1 ?x)`: they return a list with the value as it is stored.
 
 Over no rows, `count` and `count-distinct` return 0 and the other aggregates return nothing: a scalar or tuple find gives nil, a collection or relation find gives no values.
 

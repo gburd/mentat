@@ -146,7 +146,8 @@ impl Term {
     pub(crate) fn sort_keys(&self) -> Vec<String> {
         match self {
             Term::One(x, _) => vec![x.clone()],
-            Term::Mixed { number: true, .. } => vec![self.number()],
+            // Longs above 2^53 can be equal as doubles.
+            Term::Mixed { number: true, .. } => vec![self.number(), self.as_ty(Ty::Long)],
             Term::Mixed { prefix, .. } => {
                 let mut keys = vec![
                     format!(
