@@ -623,7 +623,18 @@ mod tests {
         let ext_schema = text(
             "SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'pg_mentat'",
         );
-        script[start..end + close.len()].replace("@extschema@", &ext_schema)
+        // Without the stores that other tests have committed: they can drop one while the
+        // block looks at it. (The upgrade itself locks mentat.stores against that.)
+        Spi::run(
+            "CREATE OR REPLACE TEMP VIEW own_stores AS SELECT * FROM mentat.stores \
+              WHERE store_name = 'default' \
+                 OR pg_catalog.pg_xact_status(xmin::text::pg_catalog.xid8) = 'in progress'",
+        )
+        .expect("own_stores");
+        script[start..end + close.len()]
+            .replace("@extschema@", &ext_schema)
+            .replace(" mentat.stores s\n", " pg_temp.own_stores s\n")
+            .replace(" mentat.stores s ", " pg_temp.own_stores s ")
     }
 
     // The 1.17.2 -> 1.18.0 DO block runs as the bootstrap superuser. It must
@@ -4253,10 +4264,11 @@ mod tests {
         );
         Spi::run("SET LOCAL lock_timeout = '200ms'").expect("lock_timeout");
         // Rolled back either way, so its locks don't block the cleanup.
-        let msg = text(&format!(
-            "SELECT pg_temp.try_rollback($cap${}$cap$)",
-            upgrade_119_block("views")
-        ));
+        let block = upgrade_119_block("views").replace(
+            "pg_temp.own_stores s",
+            "(SELECT * FROM mentat.stores WHERE store_name = 'lk_s') s",
+        );
+        let msg = text(&format!("SELECT pg_temp.try_rollback($cap${block}$cap$)"));
         Spi::run("RESET lock_timeout").expect("reset");
         on("lk_b", "ROLLBACK");
         on("lk_a", drop);
