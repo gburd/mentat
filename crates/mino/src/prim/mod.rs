@@ -5,6 +5,7 @@ pub mod collections;
 pub mod numeric;
 pub mod reflection;
 pub mod regex;
+mod regex_cost;
 pub mod stateful;
 pub mod string;
 

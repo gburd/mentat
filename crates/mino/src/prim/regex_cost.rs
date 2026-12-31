@@ -1,0 +1,426 @@
+//! What a pattern can cost, read off its syntax tree before it is compiled.
+//!
+//! The `regex` crate runs a pattern in one pass over the text if it can: then
+//! the pattern is _plain_. `fancy-regex` runs the others by backtracking, and
+//! hands their plain pieces to the `regex` crate. Nothing can stop a pass in the
+//! middle, or backtracking while it doesn't look at the text. So the numbers
+//! here are for the worst text, not for a usual one. The factors were measured
+//! on a server from 2023.
+
+use fancy_regex::{Assertion, Expr, LookAround};
+
+/// The states that the `regex` crate needs for a class such as `\w`, which has
+/// 700 ranges.
+const LARGE_CLASS: u64 = 350;
+
+/// The most calls of groups inside each other. `fancy-regex` compiles a call in
+/// place and by recursion.
+const MAX_CALLS: usize = 50;
+
+pub struct Cost {
+    /// The pattern in the syntax of the `regex` crate, if it is plain.
+    pub plain: Option<String>,
+    /// `plain` is `(A)B` for the pattern `A(?=B)`: its first group is the match.
+    pub hoisted: bool,
+    /// The bytes that compiling it takes.
+    pub memory: u64,
+    /// Whether `fancy-regex` may rewrite it first.
+    pub optimize: bool,
+    /// The most instructions that it may have for `fancy-regex`.
+    pub instructions: usize,
+    whole: Piece,
+}
+
+impl Cost {
+    /// `calls` is whether the pattern calls some of its groups.
+    pub fn new(source: &str, expr: &Expr, calls: bool) -> Cost {
+        let mut groups = Groups::new(expr, calls);
+        let mut plain = String::new();
+        let mut whole = Piece::of(expr, &mut groups);
+        let hoisted = hoist(expr, &mut groups);
+        if let Some((matched, ahead)) = hoisted {
+            let pieces = matched.iter().chain([ahead]);
+            whole = Piece::all(pieces.map(|expr| Piece::of(expr, &mut groups)), true);
+            whole.groups += 1;
+            plain.push('(');
+            matched.iter().for_each(|expr| expr.to_str(&mut plain, 2));
+            plain.push(')');
+            ahead.to_str(&mut plain, 2);
+        } else if whole.plain {
+            expr.to_str(&mut plain, 0);
+        }
+        // The slowest engine keeps the groups for each state.
+        let states = whole.states.saturating_mul(500 + 32 * whole.groups);
+        // Rewriting takes time in proportion to the square of the repeats, and
+        // makes `A\KB` a plain pattern.
+        let keeps_out = |expr: &Expr| matches!(expr, Expr::KeepOut);
+        Cost {
+            plain: whole.plain.then_some(plain),
+            hoisted: hoisted.is_some(),
+            memory: states.saturating_add(200 * source.len() as u64),
+            optimize: source.len() <= 4096 && !expr.has_descendant_or_self(keeps_out),
+            instructions: if calls { 1000 } else { 10_000 },
+            whole,
+        }
+    }
+
+    pub fn groups(&self) -> usize {
+        self.whole.groups as usize
+    }
+
+    /// The most bytes from the start of a match that decide it, lookahead
+    /// included. `usize::MAX` if there is no bound.
+    pub fn reach(&self) -> usize {
+        self.whole.reach
+    }
+
+    /// The most nanoseconds for one pass of a plain pattern over `bytes` bytes.
+    /// The `regex` crate has engines that are a thousand times faster than this,
+    /// but falls back to one that isn't when the text defeats them.
+    pub fn pass(&self, bytes: usize, groups: bool) -> u64 {
+        let groups = if groups { self.whole.groups } else { 0 };
+        nanoseconds(self.whole.positions, groups, bytes)
+    }
+
+    /// The most nanoseconds for one byte of the text if a DFA of a plain pattern
+    /// has to work out a new state for it: it goes through all of them.
+    pub fn new_state(&self) -> u64 {
+        self.whole.states.saturating_mul(10)
+    }
+
+    /// The most nanoseconds that backtracking in a text of `bytes` bytes goes on
+    /// after one look at it and before the next or the next branch.
+    pub fn step(&self, bytes: usize) -> u64 {
+        let far = nanoseconds(self.whole.far, self.whole.groups, bytes);
+        // No further than the end of a short text.
+        let all = (2 * bytes as u64 + 8).saturating_mul(self.whole.positions);
+        let near = nanoseconds(self.whole.near.min(all), self.whole.groups, 1);
+        // The end of an atomic group looks for each position saved in it among
+        // those that it has seen.
+        let cut = (self.stack(bytes) / 16).saturating_mul(self.whole.looped / 2);
+        far.max(near).max(cut).saturating_add(self.unseen())
+    }
+
+    /// The nanoseconds for all steps that don't look at the text. To save a
+    /// position, one goes through those saved since the last branch.
+    fn unseen(&self) -> u64 {
+        self.whole.steps.saturating_mul(20 + self.whole.saves)
+    }
+
+    /// The most branches that backtracking may go back to for all of it to end
+    /// within `nanoseconds` without a look at the text.
+    pub fn branches(&self, nanoseconds: u64) -> usize {
+        match self.whole.fails_unseen {
+            true => (nanoseconds / self.unseen().max(1)) as usize,
+            false => usize::MAX,
+        }
+    }
+
+    /// The most bytes that backtracking in a text of `bytes` bytes keeps: 24 for
+    /// each of at most a million branches, and 16 for each position saved since
+    /// the branch before.
+    pub fn stack(&self, bytes: usize) -> u64 {
+        let each = self.whole.positions.saturating_add(self.whole.steps);
+        let branches = each.saturating_mul(bytes as u64 + 1).min(1_000_000);
+        branches.saturating_mul(24 + 16 * self.whole.looped)
+    }
+}
+
+fn nanoseconds(positions: u64, groups: u64, bytes: usize) -> u64 {
+    positions
+        .saturating_mul(20 + 2 * groups)
+        .saturating_mul(bytes as u64)
+}
+
+/// `A` and `B`, for the pattern `A(?=B)` if both are plain. The `regex` crate has
+/// no lookahead, but can run `(A)B`.
+fn hoist<'a>(expr: &'a Expr, groups: &mut Groups) -> Option<(&'a [Expr], &'a Expr)> {
+    let pieces = match expr {
+        Expr::Concat(pieces) => pieces.as_slice(),
+        _ => std::slice::from_ref(expr),
+    };
+    let (Expr::LookAround(ahead, LookAround::LookAhead), matched) = pieces.split_last()? else {
+        return None;
+    };
+    let mut both = matched.iter().chain([&**ahead]);
+    let plain = both.all(|expr| Piece::of(expr, groups).plain);
+    plain.then_some((matched, ahead))
+}
+
+/// A piece of a pattern.
+#[derive(Clone, Copy)]
+struct Piece {
+    plain: bool,
+    /// Its characters and assertions, with each repeat written out as the
+    /// `regex` crate gets it: 8 for `(?:ab{3}){2}`.
+    positions: u64,
+    /// See [`Cost::reach`].
+    reach: usize,
+    groups: u64,
+    /// About how many states the `regex` crate has for it. Compiling takes 500
+    /// bytes for each, and as much for a node of a pattern that backtracks.
+    states: u64,
+    /// The positions that backtracking saves in it if it goes through all of it
+    /// once, and the most of them in a loop.
+    saves: u64,
+    looped: u64,
+    /// The most positions in a plain piece of a pattern that backtracks if the
+    /// piece can go on to the end of the text, and the most positions times
+    /// bytes if it can't.
+    far: u64,
+    near: u64,
+    /// The most steps that backtracking takes in it without a look at the text,
+    /// whether it always looks on the way through, and whether it can fail before
+    /// it does.
+    steps: u64,
+    looks: bool,
+    fails_unseen: bool,
+}
+
+/// The empty pattern.
+const EMPTY: Piece = Piece {
+    plain: true,
+    positions: 0,
+    reach: 0,
+    groups: 0,
+    states: 1,
+    saves: 0,
+    looped: 0,
+    far: 0,
+    near: 0,
+    steps: 0,
+    looks: false,
+    fails_unseen: false,
+};
+
+/// A piece that only backtracking has, and that can take or look back at as much
+/// text as there is.
+const ANY_LENGTH: Piece = Piece {
+    plain: false,
+    positions: 1,
+    reach: usize::MAX,
+    states: 10,
+    far: 1,
+    steps: 1,
+    ..EMPTY
+};
+
+impl Piece {
+    fn leaf(positions: usize, reach: usize, states: u64) -> Piece {
+        Piece {
+            positions: positions as u64,
+            reach,
+            states,
+            steps: 1,
+            looks: true,
+            ..EMPTY
+        }
+    }
+
+    fn of(expr: &Expr, groups: &mut Groups) -> Piece {
+        let children = expr.children_iter();
+        let pieces = children.map(|child| Piece::of(child, groups));
+        match expr {
+            Expr::Empty => EMPTY,
+            // It looks at one character more.
+            Expr::Assertion(a) if !needs_backtracking(a) => Piece::leaf(1, 4, 1),
+            Expr::Any { .. } => Piece::leaf(1, 4, 10),
+            Expr::Delegate { inner, .. } => {
+                let count = |class: &str| inner.matches(class).count() as u64;
+                let large = count("\\w") + count("\\W") + count("\\p") + count("\\P");
+                let digits = count("\\d") + count("\\D");
+                let states = LARGE_CLASS * large + 30 * digits + inner.len() as u64;
+                Piece::leaf(1, 4, 10 + states)
+            }
+            // The other case of a character can take more bytes.
+            Expr::Literal { val, casei } => {
+                let states = val.len() as u64 * if *casei { 4 } else { 1 };
+                Piece::leaf(val.len(), 4 * val.len(), states)
+            }
+            Expr::Concat(_) => Piece::all(pieces, true),
+            Expr::Alt(_) => {
+                let mut looks = true;
+                let mut all = Piece::all(pieces.inspect(|piece| looks &= piece.looks), true);
+                all.looks = looks;
+                all.node(0)
+            }
+            Expr::Group(_) => {
+                let mut all = Piece::all(pieces, true).node(2);
+                all.groups += 1;
+                all
+            }
+            Expr::Repeat { lo, hi, .. } => Piece::all(pieces, true).repeated(*lo, *hi),
+            Expr::AtomicGroup(_) | Expr::LookAround(_, LookAround::LookAhead) => {
+                Piece::all(pieces, false).node(4)
+            }
+            Expr::LookAround(_, LookAround::LookAheadNeg) => {
+                let all = Piece::all(pieces, false).node(4);
+                Piece {
+                    fails_unseen: all.fails_unseen || !all.looks,
+                    ..all
+                }
+            }
+            Expr::SubroutineCall(group) => groups.call(*group),
+            // A group that hasn't matched, or the wrong place, makes these fail
+            // at once. Comparing in another case takes as long as a few positions.
+            Expr::Backref { .. }
+            | Expr::KeepOut
+            | Expr::ContinueFromPreviousMatchEnd
+            | Expr::BackrefExistsCondition { .. }
+            | Expr::BacktrackingControlVerb(_) => Piece {
+                far: 13,
+                fails_unseen: true,
+                ..ANY_LENGTH
+            },
+            _ => {
+                let all = Piece::all(pieces, false).node(4);
+                Piece {
+                    reach: usize::MAX,
+                    far: all.far.max(all.positions).max(1),
+                    // Not every branch of a condition does.
+                    looks: false,
+                    ..all
+                }
+            }
+        }
+    }
+
+    /// Pieces that follow each other. `plain` is whether the `regex` crate can
+    /// run them if it can run each.
+    fn all(pieces: impl Iterator<Item = Piece>, plain: bool) -> Piece {
+        // The `regex` crate gets plain neighbours together.
+        let mut together = EMPTY;
+        let mut all = Piece { plain, ..EMPTY };
+        for piece in pieces {
+            if piece.plain {
+                together.positions = together.positions.saturating_add(piece.positions);
+                together.reach = together.reach.saturating_add(piece.reach);
+            }
+            all = Piece {
+                plain: all.plain && piece.plain,
+                positions: all.positions.saturating_add(piece.positions),
+                reach: all.reach.saturating_add(piece.reach),
+                groups: all.groups + piece.groups,
+                states: all.states.saturating_add(piece.states),
+                saves: all.saves.saturating_add(piece.saves),
+                looped: all.looped.max(piece.looped),
+                far: all.far.max(piece.far),
+                near: all.near.max(piece.near),
+                steps: all.steps.saturating_add(piece.steps),
+                looks: all.looks || piece.looks,
+                fails_unseen: all.fails_unseen || piece.fails_unseen,
+            };
+        }
+        // `fancy-regex` can turn `X+Y?X+` into `X+(?:YX+|X)`.
+        let positions = together.positions.saturating_mul(2);
+        if together.reach == usize::MAX {
+            all.far = all.far.max(positions);
+        } else {
+            let bytes = together.reach as u64 + 4;
+            all.near = all.near.max(positions.saturating_mul(bytes));
+        }
+        all
+    }
+
+    /// The node around it, which saves `saves` positions.
+    fn node(mut self, saves: u64) -> Piece {
+        self.states = self.states.saturating_add(2);
+        self.saves = self.saves.saturating_add(saves);
+        self.steps = self.steps.saturating_add(4);
+        self
+    }
+
+    fn repeated(mut self, lo: usize, hi: usize) -> Piece {
+        // An endless repeat is one more loop at the end.
+        let times = if hi == usize::MAX { lo } else { hi }.max(1) as u64;
+        self.positions = self.positions.saturating_mul(times);
+        self.states = self.states.saturating_mul(times);
+        self.reach = match hi {
+            usize::MAX => usize::MAX,
+            hi => self.reach.saturating_mul(hi),
+        };
+        if hi > 1 {
+            self.looped = self.saves.saturating_add(2);
+        }
+        // It looks each time around. If not, an endless one ends when a time
+        // around takes no text, and that is one more than it needs.
+        let unseen = if self.looks {
+            2
+        } else {
+            times.saturating_add(1)
+        };
+        self.steps = self.steps.saturating_add(2).saturating_mul(unseen);
+        self.looks &= lo > 0;
+        self.node(2)
+    }
+}
+
+/// Whether only the backtracking engine has this assertion.
+fn needs_backtracking(a: &Assertion) -> bool {
+    matches!(
+        a,
+        Assertion::EndTextIgnoreTrailingNewlines { .. }
+            | Assertion::LeftWordHalfBoundary
+            | Assertion::RightWordHalfBoundary
+    )
+}
+
+/// The groups of a pattern that calls some of them.
+struct Groups<'a> {
+    /// The whole pattern, then what is in each group.
+    called: Vec<&'a Expr>,
+    known: Vec<Option<Piece>>,
+    /// The calls that this is in.
+    depth: usize,
+}
+
+impl<'a> Groups<'a> {
+    fn new(expr: &'a Expr, calls: bool) -> Groups<'a> {
+        fn collect<'a>(expr: &'a Expr, called: &mut Vec<&'a Expr>) {
+            if let Expr::Group(child) = expr {
+                called.push(child);
+            }
+            expr.children_iter()
+                .for_each(|child| collect(child, called));
+        }
+        let mut called = vec![expr];
+        if calls {
+            collect(expr, &mut called);
+        }
+        Groups {
+            known: vec![None; called.len()],
+            called,
+            depth: 0,
+        }
+    }
+
+    /// A call of a group. It is compiled in place.
+    fn call(&mut self, group: usize) -> Piece {
+        // For a call inside the group itself. It has to look at the text first.
+        let again = Piece {
+            looks: true,
+            ..ANY_LENGTH
+        };
+        if group >= self.called.len() {
+            return again; // It won't compile.
+        }
+        if let Some(piece) = self.known[group] {
+            return piece;
+        }
+        if self.depth == MAX_CALLS {
+            return Piece {
+                states: u64::MAX,
+                ..again
+            };
+        }
+        self.known[group] = Some(again);
+        self.depth += 1;
+        let mut piece = Piece::of(self.called[group], self).node(4);
+        self.depth -= 1;
+        piece.plain = false;
+        piece.far = piece.far.max(2 * piece.positions);
+        piece.groups = 0;
+        self.known[group] = Some(piece);
+        piece
+    }
+}

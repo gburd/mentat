@@ -283,8 +283,9 @@ pub fn split(it: &mut Interp, args: &[Value]) -> Result<Value, Throw> {
     Ok(Value::Vector(Gc::new(pv)))
 }
 
-/// What one piece of a split string takes besides its text.
-const PIECE: u64 = 128;
+/// The bytes charged for one piece of a split string. It takes 200, and live
+/// values may take four times the limit.
+const PIECE: u64 = 50;
 
 /// `(clojure.string/replace s match repl)`: STRING match, single pass, all
 /// occurrences. Char/regex `match` dispatch lives in the clojure.string
@@ -363,7 +364,6 @@ fn regex_split(it: &mut Interp, s: &str, pat: &Value, limit: i64) -> Result<Valu
             break;
         }
         it.charge(1, PIECE)?;
-        it.settle_pending()?;
         let Some(m) = find(it, &re, s, search, false, "split")? else {
             break;
         };
@@ -420,7 +420,6 @@ fn regex_replace(
     let mut search = 0usize;
     loop {
         it.charge(1, 0)?;
-        it.settle_pending()?;
         let Some(m) = find(it, &re, s, search, true, "replace")? else {
             break;
         };

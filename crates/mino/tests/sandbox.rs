@@ -283,6 +283,13 @@ fn a_slow_regex_can_be_cancelled() {
         ("(?:(?=[\\s\\S]*b)a)*c", a(1 << 17) + "b"),
         ("(.*)(.*)(.*)(.*)(.*)(.*)(.*)(.*)", a(1 << 22)),
         ("(?:\\ba?){200}Z", "é".repeat(1 << 20)),
+        // Backtracking that never looks at the text.
+        (&format!("(?:(?=)|){{20}}{}(?!)", "(?=)".repeat(300)), a(4)),
+        ("(?:(?:(?:(?>)){255}){255}){20}(a)\\1", a(4)),
+        // Each byte needs a new state of the DFA that goes back to the start.
+        ("^(?i)(?:\\pL{1,100})*$", "𐐷".repeat(1 << 18)),
+        // It takes long to compile.
+        (&"a*".repeat(1 << 16), a(4)),
     ] {
         for panics in [false, true] {
             let mut it = Interpreter::sandboxed();
@@ -305,11 +312,115 @@ fn a_slow_regex_can_be_cancelled() {
                 start.elapsed()
             );
             match r {
-                Ok(Ok(found)) => assert_eq!(found, "nil", "{pattern}"),
-                Ok(Err(e)) => assert!(e.contains("cancelled") || e.contains("too long"), "{e}"),
+                Ok(Ok(found)) => assert!(matches!(&*found, "nil" | "\"aaaa\""), "{found}"),
+                Ok(Err(e)) => assert!(
+                    ["cancelled", "could take more", "too much backtracking"]
+                        .iter()
+                        .any(|reason| e.contains(reason)),
+                    "{e}"
+                ),
                 Err(payload) => assert_eq!(payload.downcast_ref(), Some(&"cancelled")),
             }
         }
+    }
+}
+
+/// Patterns that check a password, a name or an address work with the limits of
+/// `edn_eval`, on short and on long texts.
+#[test]
+fn ordinary_patterns_are_not_refused() {
+    let log = "2026-12-31 user=joe12 mail=joe.smith@example.com ip=10.0.0.12 status=500 é\n";
+    for (pattern, text, found) in [
+        (
+            r"^(?=.*\d)(?=.*[a-z])(?=.*[A-Z])\w{8,64}$",
+            "Abcdefg1",
+            "\"Abcdefg1\"",
+        ),
+        (r"^(?!\d)\w{3,30}$", "abc", "\"abc\""),
+        (r"^(?!-)[\w-]{1,63}$", "a-b", "\"a-b\""),
+        (
+            r"^(?=.{1,254}$)(?=.{1,64}@)[\w.+-]+@[\w-]+\.[\w.-]+$",
+            "a@b.com",
+            "\"a@b.com\"",
+        ),
+        (
+            r"(\p{L}{2,50}) (\p{L}{2,50}), \1",
+            "ab cd, ab",
+            "[\"ab cd, ab\" \"ab\" \"cd\"]",
+        ),
+        (
+            r"(?i)\b(\w{2,50})(?:\W+\1\b)+",
+            "The the",
+            "[\"The the\" \"The\"]",
+        ),
+        // On 4 MB of text.
+        (r"zzz(\d+)(?=[^\n]{1,200}status=500)", log, "nil"),
+        (r"(?!.{100})\w+", log, "\"2026\""),
+        (r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}999\b", log, "nil"),
+        (
+            r"(?i)\b(?:about|above|after|again|against|all|and|any|are|because|been)\b",
+            log,
+            "nil",
+        ),
+        (r"zzz(.{1,80})(?=\s|$)", log, "nil"),
+    ] {
+        let mut it = Interpreter::sandboxed();
+        it.set_limits(Limits {
+            // Matching is charged by the clock, and this is a debug build.
+            steps: Some(200_000_000),
+            heap_bytes: Some(64 * MB),
+            depth: Some(1000),
+        });
+        let text = match text == log {
+            true => text.repeat((4 << 20) / text.len()),
+            false => text.to_string(),
+        };
+        it.def_global("pattern", mino_rs::Value::Str(gc::Gc::new(pattern.into())));
+        it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text)));
+        let r = it.eval_to_string("(re-find (re-pattern pattern) text)");
+        assert_eq!(r.as_deref(), Ok(found), "{pattern}");
+    }
+}
+
+/// A pattern that is refused says which limit it could hit. It isn't invalid.
+#[test]
+fn a_refused_pattern_says_why() {
+    let a = "a".repeat(4 << 20);
+    for (pattern, text, reason) in [
+        (
+            "(\\w{255}){255}".into(),
+            "aaaa",
+            "more memory than the heap limit",
+        ),
+        (
+            "\\w".repeat(1 << 18),
+            "aaaa",
+            "more memory than the heap limit",
+        ),
+        // The groups of all times around a loop.
+        (
+            format!("(?:(?=a){}a{})*$", "(".repeat(20), ")".repeat(20)),
+            &a,
+            "more memory",
+        ),
+        // A part that can go over all of the text at each step.
+        (
+            "(?=(?:a{1,50}){1,50}b*c)a".into(),
+            &a,
+            "could take more than 3 s",
+        ),
+        (
+            "(?=a)((?:a{1,50}){1,50})+\\1".into(),
+            &a,
+            "could take more than 3 s",
+        ),
+        ("a(".into(), "aaaa", "invalid regex pattern"),
+    ] {
+        let (mut it, _) = limited();
+        it.def_global("pattern", mino_rs::Value::Str(gc::Gc::new(pattern)));
+        it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text.into())));
+        let e = err_of(&mut it, "(re-find (re-pattern pattern) text)");
+        assert!(e.contains("MCT001") && e.contains(reason), "{reason}: {e}");
     }
 }
 
@@ -498,6 +609,10 @@ fn limited_scripts_use_limited_memory() {
             "(let [n (reduce (fn [a _] (*' a a)) 3N (range 22))] {})",
             keep("(+' n i)")
         ),
+        // Compiled patterns, and the stack of one that backtracks.
+        keep("(try (re-find (re-pattern (str \"\\\\w{100}\" i)) \"a\") (catch :default e nil))"),
+        "(re-find (re-pattern (loop [i 0 s \"\\\\w\"] (if (< i 17) (recur (inc i) (str s s)) s))) \"a\")".into(),
+        format!("(re-find #\"(?:(?=k)((((((((k)))))))))*$\" {mb})"),
     ] {
         let peak = peak_of(&src, 1);
         assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);

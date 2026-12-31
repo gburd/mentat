@@ -2,13 +2,12 @@
 //! (`re-pattern`, `re-find`, `re-matches`, `re-find-from`); `re-seq`,
 //! `re-matcher`, `re-groups`, and the matcher-aware `re-find` arity live in
 //! `resources/core.clj` on top of these, exactly as in mino. `re-seq` works
-//! (its `lazy-seq` is evaluated eagerly). `re-matcher`/`re-groups` LOAD but
-//! throw when called: they are `atom`-backed and atoms are Phase 5.3 (not yet
-//! ported), so stateful matching is deferred with the atoms task.
+//! (its `lazy-seq` is evaluated eagerly).
 //!
-//! ENGINE: `fancy-regex` (pure Rust) rather than the `regex` crate, because
-//! mino's bundled engine supports BACKREFERENCES (`(a+)\1`, `(\w)\1`) which
-//! the `regex` crate's DFA cannot express. fancy-regex is a backtracking
+//! ENGINE: the `regex` crate's `meta::Regex` for the patterns that it can run,
+//! and `fancy-regex` for the others, because mino's bundled engine supports
+//! BACKREFERENCES (`(a+)\1`, `(\w)\1`), which the first cannot express. Both
+//! read a pattern as `fancy-regex` parses it. That is a backtracking
 //! engine with backrefs, lazy quantifiers, `{n,m}`, inline flags `(?i)`,
 //! `\b`, `\d\w\s`, and positional/named capture groups -- the full surface
 //! mino's `tests/regex_test.clj` exercises.
@@ -22,12 +21,15 @@
 use crate::collections::vector::PVec;
 use crate::error::{throw_classified, Throw};
 use crate::eval::Interp;
+use crate::prim::regex_cost::Cost;
 use crate::value::{RegexVal, Value};
 use crate::work;
-use fancy_regex::{Assertion, Expr, Regex, RegexInput};
+use fancy_regex::{CompileError, Expr, Regex, RegexInput};
 use gc::Gc;
 use regex_automata::hybrid::{dfa, regex as lazy, LazyStateID};
+use regex_automata::meta;
 use std::cell::{Cell, OnceCell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -84,42 +86,8 @@ fn uses_unsupported(src: &str) -> bool {
     false
 }
 
-/// How large a compiled pattern may get, tried in order: the bytes of each part
-/// that the `regex` crate runs (`part`), how many of those a backtracking
-/// pattern may have (`parts`), and the bytes of each part's DFA cache.
-///
-/// The first covers ordinary patterns. A backtracking one may instead have many
-/// small parts, and a plain one a single large part. Without a bound on `parts`
-/// a pattern of a few bytes that calls its own groups expands until memory runs
-/// out.
-struct Size {
-    part: usize,
-    parts: usize,
-    cache: usize,
-}
-
-const SIZES: &[Size] = &[
-    Size {
-        part: 256 << 10,
-        parts: 64,
-        cache: 512 << 10,
-    },
-    Size {
-        part: 64 << 10,
-        parts: 1000,
-        cache: 64 << 10,
-    },
-    Size {
-        part: 10 << 20,
-        parts: 6,
-        cache: 2 << 20,
-    },
-];
-
-/// The most times one match may backtrack, `fancy-regex`'s own default.
-const MAX_BACKTRACKS: usize = 1_000_000;
-
-/// How many patterns an interpreter keeps compiled.
+/// How many patterns an interpreter keeps compiled, if they fit in the heap
+/// limit.
 const CACHED: usize = 8;
 
 /// The patterns compiled last, the most recent at the end.
@@ -129,125 +97,21 @@ pub struct Cache(Vec<Rc<Compiled>>);
 /// A compiled pattern.
 pub struct Compiled {
     source: String,
-    size: &'static Size,
-    regex: Regex,
-    shape: Shape,
+    cost: Cost,
+    engine: Engine,
+    /// The most bytes that a match with it can have kept for the next one.
+    kept: Cell<u64>,
     /// See [`Scanner`]. Made when first needed; `None` if it can't be.
     scanner: OnceCell<Option<Scanner>>,
 }
 
-/// What a pattern says about the time it can take.
-#[derive(Clone, Copy)]
-struct Shape {
-    /// The most characters and assertions that the `regex` crate gets in one
-    /// part, with each repeat written out: 9 for `(?:ab{3}|c){2}`, at least.
-    positions: u64,
-    groups: u64,
-    /// Whether the `regex` crate can run all of it.
-    plain: bool,
+enum Engine {
+    Plain(meta::Regex),
+    Backtracking(Regex),
 }
 
-impl Shape {
-    fn of(expr: &Expr) -> Shape {
-        match expr {
-            Expr::Empty | Expr::Any { .. } | Expr::Delegate { .. } => Shape::leaf(1, true),
-            Expr::Assertion(a) => Shape::leaf(1, !needs_backtracking(a)),
-            Expr::Literal { val, .. } => Shape::leaf(val.len() as u64, true),
-            Expr::Concat(children) | Expr::Alt(children) => Shape::all(children.iter(), true),
-            Expr::Group(child) => {
-                let child = Shape::of(child);
-                Shape {
-                    groups: child.groups + 1,
-                    ..child
-                }
-            }
-            Expr::Repeat { child, lo, hi, .. } => {
-                let mut shape = Shape::of(child);
-                // The backtracking engine loops; the other one gets a copy of
-                // the child for each time.
-                if shape.plain {
-                    let times = if *hi == usize::MAX { *lo } else { *hi };
-                    shape.positions = shape.positions.saturating_mul(times.max(1) as u64);
-                }
-                shape
-            }
-            _ => Shape::all(expr.children_iter(), false),
-        }
-    }
-
-    fn leaf(positions: u64, plain: bool) -> Shape {
-        Shape {
-            positions: positions.max(1),
-            groups: 0,
-            plain,
-        }
-    }
-
-    fn all<'a>(children: impl Iterator<Item = &'a Expr>, plain: bool) -> Shape {
-        let mut all = Shape::leaf(1, plain);
-        let mut largest = 0;
-        for child in children.map(Shape::of) {
-            // Plain neighbours are one part.
-            if child.plain {
-                all.positions = all.positions.saturating_add(child.positions);
-            } else {
-                largest = largest.max(child.positions);
-            }
-            all.groups += child.groups;
-            all.plain &= child.plain;
-        }
-        all.positions = all.positions.max(largest);
-        all
-    }
-
-    /// The most time, in nanoseconds, that the `regex` crate can take for one
-    /// pass over `bytes` bytes. It has engines that are a thousand times faster
-    /// than this, but falls back to one that isn't when the text defeats them.
-    /// The factors were measured on that one, on a server from 2023.
-    fn worst(&self, bytes: usize, groups: bool) -> u64 {
-        let groups = if groups { self.groups } else { 0 };
-        (self.positions.saturating_mul(20 + 2 * groups)).saturating_mul(bytes as u64)
-    }
-}
-
-/// Whether only the backtracking engine has this assertion.
-fn needs_backtracking(a: &Assertion) -> bool {
-    matches!(
-        a,
-        Assertion::EndTextIgnoreTrailingNewlines { .. }
-            | Assertion::LeftWordHalfBoundary
-            | Assertion::RightWordHalfBoundary
-    )
-}
-
-/// The most time one pass over the text may take when nothing can stop it in
-/// the middle.
-const LONGEST_PASS: u64 = 2 * work::ONE_OPERATION;
-
-impl Compiled {
-    fn build(source: &str, size: &Size) -> Result<Regex, fancy_regex::Error> {
-        fancy_regex::RegexBuilder::new(source)
-            .delegate_size_limit(size.part)
-            .max_prog_size(size.parts)
-            .delegate_dfa_size_limit(size.cache)
-            .backtrack_limit(MAX_BACKTRACKS)
-            .build()
-    }
-
-    fn scanner(&self) -> Option<&Scanner> {
-        let build = || timed(|| Scanner::new(&self.source));
-        self.scanner.get_or_init(build).as_ref()
-    }
-}
-
-/// Run `f` and charge the time it took. For work whose cost can't be told
-/// beforehand; the caller bounds it another way.
-fn timed<R>(f: impl FnOnce() -> R) -> R {
-    let start = Instant::now();
-    let r = f();
-    work::spend(start.elapsed().as_nanos() as u64, 0);
-    r
-}
+/// The most time a match may go on when nothing can stop it in the meantime.
+const LONGEST_PASS: u64 = 6 * work::ONE_OPERATION;
 
 /// The compiled form of a pattern (a regex or a string). mino compiles at match
 /// time and returns MCT001 on failure (as it does for the constructs it
@@ -261,61 +125,89 @@ pub fn compile(it: &mut Interp, v: &Value, ctx: &str) -> Result<Rc<Compiled>, Th
 }
 
 fn compile_source(it: &mut Interp, source: String, ctx: &str) -> Result<Rc<Compiled>, Throw> {
+    let heap = it.limits.heap_bytes.unwrap_or(u64::MAX);
     let cache = &mut it.regexes.0;
-    if let Some(i) = cache.iter().position(|c| c.source == source) {
-        let hit = cache.remove(i);
-        cache.push(hit.clone());
-        return Ok(hit);
-    }
-    // Parsing takes memory in proportion to the source.
-    work::afford(1000 * source.len() as u64, 64 * source.len() as u64)?;
-    let shape = match timed(|| Expr::parse_tree(&source)) {
-        Ok(tree) => Shape::of(&tree.expr),
-        Err(_) => return Err(invalid(ctx)),
+    let compiled = match cache.iter().position(|c| c.source == source) {
+        Some(i) => cache.remove(i),
+        None => Rc::new(compile_new(it, source, heap, ctx)?),
     };
-    for size in SIZES {
-        if let Ok(regex) = timed(|| Compiled::build(&source, size)) {
-            let compiled = Rc::new(Compiled {
-                source,
-                size,
-                regex,
-                shape,
-                scanner: OnceCell::new(),
-            });
-            // Only one that isn't of the ordinary size at a time.
-            cache.retain(|c| std::ptr::eq(c.size, &SIZES[0]) || std::ptr::eq(size, &SIZES[0]));
-            if cache.len() == CACHED {
-                cache.remove(0);
-            }
-            cache.push(compiled.clone());
-            return Ok(compiled);
-        }
-        work::afford(0, 0)?;
+    let cache = &mut it.regexes.0;
+    cache.push(compiled.clone());
+    let size = |c: &Rc<Compiled>| c.cost.memory.saturating_add(c.kept.get());
+    while cache.len() > CACHED
+        || cache.len() > 1 && cache.iter().map(size).fold(0, u64::saturating_add) > heap
+    {
+        cache.remove(0);
     }
-    Err(invalid(ctx))
+    Ok(compiled)
 }
+
+fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<Compiled, Throw> {
+    // Parsing takes memory in proportion to the source.
+    work::afford(1000 * source.len() as u64, 0)?;
+    if 200 * source.len() as u64 > heap {
+        return Err(too_large(ctx));
+    }
+    let start = Instant::now();
+    let tree = Expr::parse_tree(&source).map_err(|_| invalid(ctx))?;
+    let cost = Cost::new(&source, &tree.expr, tree.contains_subroutines);
+    drop(tree);
+    if cost.memory > heap {
+        return Err(too_large(ctx));
+    }
+    let engine = build(&source, &cost, ctx);
+    it.charge_time(start.elapsed())?;
+    Ok(Compiled {
+        engine: engine?,
+        source,
+        cost,
+        kept: Cell::new(0),
+        scanner: OnceCell::new(),
+    })
+}
+
+fn build(source: &str, cost: &Cost, ctx: &str) -> Result<Engine, Throw> {
+    if let Some(plain) = &cost.plain {
+        return match meta::Regex::new(plain) {
+            Ok(regex) => Ok(Engine::Plain(regex)),
+            Err(e) if e.size_limit().is_some() => Err(too_large(ctx)),
+            Err(_) => Err(invalid(ctx)),
+        };
+    }
+    let branches = cost.branches(LONGEST_PASS);
+    if branches == 0 {
+        return Err(too_slow(ctx));
+    }
+    let regex = fancy_regex::RegexBuilder::new(source)
+        .optimize(cost.optimize)
+        .max_prog_size(cost.instructions)
+        // Its default, a million, if that isn't too many.
+        .backtrack_limit(branches.min(1_000_000))
+        .build();
+    match regex {
+        Ok(regex) => Ok(Engine::Backtracking(regex)),
+        Err(fancy_regex::Error::CompileError(e)) => match *e {
+            CompileError::PatternTooComplex => Err(too_large(ctx)),
+            CompileError::InnerError(e) if e.size_limit().is_some() => Err(too_large(ctx)),
+            _ => Err(invalid(ctx)),
+        },
+        Err(_) => Err(invalid(ctx)),
+    }
+}
+
+/// Where a match or a group is.
+type Span = (usize, usize);
 
 /// A match: where it and its groups are in the text.
 pub struct Found<'t> {
     text: &'t str,
     /// The whole match, then each group that took part.
-    spans: Vec<Option<(usize, usize)>>,
+    spans: Vec<Option<Span>>,
 }
 
 impl<'t> Found<'t> {
-    fn new(
-        text: &'t str,
-        len: usize,
-        span: impl FnMut(usize) -> Option<(usize, usize)>,
-    ) -> Found<'t> {
-        Found {
-            text,
-            spans: (0..len).map(span).collect(),
-        }
-    }
-
     /// The bounds of the whole match.
-    pub fn bounds(&self) -> (usize, usize) {
+    pub fn bounds(&self) -> Span {
         self.spans[0].expect("a match has bounds")
     }
 
@@ -335,8 +227,8 @@ impl<'t> Found<'t> {
 /// `groups`.
 ///
 /// Matching is charged by the clock. The host's hook has to be able to run in
-/// the meantime, and the `regex` crate can't be interrupted, so it only gets
-/// what it finishes in time whatever the text is.
+/// the meantime, and the engines can't be interrupted, so each gets only what it
+/// finishes in time whatever the text is.
 pub fn find<'t>(
     it: &mut Interp,
     re: &Compiled,
@@ -345,82 +237,159 @@ pub fn find<'t>(
     groups: bool,
     ctx: &str,
 ) -> Result<Option<Found<'t>>, Throw> {
-    let groups = groups && re.shape.groups > 0;
     let limited = it.limits.steps.is_some() || it.check_hook.is_some();
-    let worst = re.shape.worst(text.len() - from, groups);
-    let all = RegexInput::new(text).from_pos(from);
-    if !limited || (re.shape.plain && worst <= work::ONE_OPERATION) {
-        return run(it, re, all, groups, ctx);
-    }
-    if !re.shape.plain {
-        // One step of the backtracking engine can be a pass over the text.
-        return match worst {
-            0..=LONGEST_PASS => backtrack(it, re, text, from, worst, ctx),
-            _ => Err(too_long(ctx)),
-        };
-    }
-    let found = match re.scanner() {
-        Some(scanner) => scanner.find(it, text, from, re.shape.positions)?,
+    let range = from..text.len();
+    let spans = match &re.engine {
+        Engine::Plain(regex) => {
+            let groups = groups && re.cost.groups() > 0 || re.cost.hoisted;
+            if !limited || re.cost.pass(range.len(), groups) <= work::ONE_OPERATION {
+                pass(it, re, regex, text, range, groups)?
+            } else {
+                long_pass(it, re, regex, text, from, groups, ctx)?
+            }
+        }
+        Engine::Backtracking(regex) => {
+            let step = re.cost.step(range.len());
+            if limited && step > LONGEST_PASS {
+                return Err(too_slow(ctx));
+            }
+            let stack = re.cost.stack(range.len());
+            // As much as the values of a script may take.
+            if it.limits.heap_bytes.is_some_and(|heap| stack / 4 > heap) {
+                return Err(too_large(ctx));
+            }
+            re.kept.set(re.kept.get().max(stack));
+            backtrack(it, regex, text, from, step, ctx)?
+        }
+    };
+    Ok(spans.map(|mut spans| {
+        if re.cost.hoisted {
+            spans.remove(0);
+        }
+        Found { text, spans }
+    }))
+}
+
+type Spans = Option<Vec<Option<Span>>>;
+
+/// Run one match of a plain pattern. It can't be interrupted.
+fn pass(
+    it: &mut Interp,
+    re: &Compiled,
+    regex: &meta::Regex,
+    text: &str,
+    range: Range<usize>,
+    groups: bool,
+) -> Result<Spans, Throw> {
+    let start = Instant::now();
+    let input = regex_automata::Input::new(text).range(range);
+    let spans = if groups {
+        let mut found = regex.create_captures();
+        regex.search_captures(&input, &mut found);
+        // This crate leaves out the last group of `a(b){0}`.
+        let span = |i| found.get_group(i).map(|span| (span.start, span.end));
+        let spans = || (0..=re.cost.groups()).map(span).collect();
+        found.is_match().then(spans)
+    } else {
+        regex
+            .search(&input)
+            .map(|m| vec![Some((m.start(), m.end()))])
+    };
+    it.charge_time(start.elapsed())?;
+    Ok(spans)
+}
+
+/// [`pass`] for a text that could take too long in one piece.
+fn long_pass(
+    it: &mut Interp,
+    re: &Compiled,
+    regex: &meta::Regex,
+    text: &str,
+    from: usize,
+    groups: bool,
+    ctx: &str,
+) -> Result<Spans, Throw> {
+    let start = Instant::now();
+    let scanner = re
+        .scanner
+        .get_or_init(|| Scanner::new(re.cost.plain.as_ref()?));
+    it.charge_time(start.elapsed())?;
+    let found = match scanner {
+        Some(scanner) => scanner.find(it, text, from, re.cost.new_state())?,
         None => Err(Unsupported),
     };
     match found {
         Ok(None) => Ok(None),
-        Ok(Some(bounds)) if !groups => Ok(Some(Found::new(text, 1, |_| Some(bounds)))),
+        Ok(Some(span)) if !groups => Ok(Some(vec![Some(span)])),
         // The groups are inside the match.
-        Ok(Some((start, end))) if re.shape.worst(end - start, true) <= LONGEST_PASS => {
-            let inside = RegexInput::new(text).range(start..end).anchored(true);
-            run(it, re, inside, true, ctx)
+        Ok(Some((start, end))) if re.cost.pass(end - start, true) <= LONGEST_PASS => {
+            pass(it, re, regex, text, start..end, true)
         }
-        Err(Unsupported) if worst <= LONGEST_PASS => run(it, re, all, groups, ctx),
-        _ => Err(too_long(ctx)),
+        Err(Unsupported) if re.cost.pass(text.len() - from, groups) <= LONGEST_PASS => {
+            pass(it, re, regex, text, from..text.len(), groups)
+        }
+        Err(Unsupported) => {
+            let most = (work::ONE_OPERATION / re.cost.pass(1, groups).max(1)) as usize;
+            if re.cost.reach() > most / 4 {
+                return Err(too_slow(ctx));
+            }
+            windows(it, re, regex, text, from, groups, most)
+        }
+        _ => Err(too_slow(ctx)),
     }
 }
 
-/// Run one match that can't be interrupted.
-fn run<'t>(
+/// [`pass`] over one piece of `most` bytes of the text after the other. A match
+/// that starts at least the pattern's reach before the end of its piece is the
+/// one that the whole text has. `most` is at least four times the reach.
+fn windows(
     it: &mut Interp,
     re: &Compiled,
-    input: RegexInput<'t, str>,
+    regex: &meta::Regex,
+    text: &str,
+    mut from: usize,
     groups: bool,
-    ctx: &str,
-) -> Result<Option<Found<'t>>, Throw> {
-    let text = input.haystack();
-    let start = Instant::now();
-    let span = |m: fancy_regex::Match| (m.start(), m.end());
-    let found = if groups {
-        re.regex
-            .captures_input(input)
-            .map(|m| m.map(|caps| Found::new(text, caps.len(), |i| caps.get(i).map(span))))
-    } else {
-        let m = re.regex.find_input(input);
-        m.map(|m| m.map(|m| Found::new(text, 1, |_| Some(span(m)))))
-    };
-    it.charge_time(start.elapsed())?;
-    found.map_err(|_| too_much_backtracking(ctx))
+    most: usize,
+) -> Result<Spans, Throw> {
+    let reach = re.cost.reach();
+    loop {
+        let mut end = text.len().min(from.saturating_add(most));
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let found = pass(it, re, regex, text, from..end, groups)?;
+        let start = found.as_ref().and_then(|spans| spans[0]).map(|s| s.0);
+        if end == text.len() || start.is_some_and(|start| start + reach <= end) {
+            return Ok(found);
+        }
+        from = start.unwrap_or(end - reach);
+        while !text.is_char_boundary(from) {
+            from -= 1;
+        }
+    }
 }
 
 /// Run one match of a pattern that backtracks. The engine asks its input for
 /// the text at every step, and that is where the clock is looked at.
-fn backtrack<'t>(
+fn backtrack(
     it: &mut Interp,
-    re: &Compiled,
-    text: &'t str,
+    regex: &Regex,
+    text: &str,
     from: usize,
-    worst_step: u64,
+    step: u64,
     ctx: &str,
-) -> Result<Option<Found<'t>>, Throw> {
+) -> Result<Spans, Throw> {
     let ticking = Ticking {
         text,
         it: RefCell::new(it),
         left: Cell::new(1),
-        every: ((1 << 26) / worst_step.max(1)).clamp(1, 1024) as u32,
+        every: (LONGEST_PASS / step.max(1)).clamp(1, 1024) as u32,
         billed: Cell::new(Instant::now()),
         stopped: Cell::new(None),
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let input = RegexInput::new(&ticking).from_pos(from);
-        let caps = re.regex.captures_input(input);
-        caps.map(|m| m.map(|caps| Found::new(text, caps.len(), |i| caps.get(i))))
+        let found = regex.captures_input(RegexInput::new(&ticking).from_pos(from));
+        found.map(|found| found.map(|found| (0..found.len()).map(|i| found.get(i)).collect()))
     }));
     if let Some(stopped) = ticking.stopped.take() {
         return Err(stopped);
@@ -481,7 +450,9 @@ impl fancy_regex::Input for Ticking<'_> {
     where
         Self: 't;
 
+    // At the end of the text it asks for nothing else.
     fn len(&self) -> usize {
+        self.tick();
         self.text.len()
     }
     fn as_bytes(&self) -> &[u8] {
@@ -521,74 +492,54 @@ struct Unsupported;
 const SCANNER_CACHE: usize = 1 << 20;
 
 impl Scanner {
-    fn new(source: &str) -> Option<Scanner> {
-        let mut plain = String::new();
-        // In the syntax of the `regex` crate.
-        Expr::parse_tree(source).ok()?.expr.to_str(&mut plain, 0);
+    fn new(plain: &str) -> Option<Scanner> {
         let config = dfa::DFA::config()
             .cache_capacity(SCANNER_CACHE)
             .skip_cache_capacity_check(true)
             .unicode_word_boundary(true);
-        let limit = regex_automata::nfa::thompson::Config::new()
-            .nfa_size_limit(Some(SIZES[SIZES.len() - 1].part));
-        let regex = lazy::Regex::builder()
-            .dfa(config)
-            .thompson(limit)
-            .build(&plain)
-            .ok()?;
+        let regex = lazy::Regex::builder().dfa(config).build(plain).ok()?;
         Some(Scanner {
             cache: RefCell::new(regex.create_cache()),
             regex,
         })
     }
 
-    /// The bounds of the first match in `text` from byte `from`.
+    /// The bounds of the first match in `text` from byte `from`. A byte can take
+    /// `slowest` nanoseconds if it needs a new state.
     fn find(
         &self,
         it: &mut Interp,
         text: &str,
         from: usize,
-        positions: u64,
-    ) -> Result<Result<Option<(usize, usize)>, Unsupported>, Throw> {
+        slowest: u64,
+    ) -> Result<Result<Option<Span>, Unsupported>, Throw> {
         let mut cache = self.cache.borrow_mut();
         let (forward, reverse) = cache.as_parts_mut();
-        // A byte that needs a new state takes about as long as in the slowest
-        // engine.
-        let piece = ((1 << 25) / positions.saturating_mul(20)).clamp(1, 1 << 16) as usize;
-        let mut from = from;
-        loop {
-            let ends = Walk {
-                dfa: self.regex.forward(),
-                cache: &mut *forward,
-                text: text.as_bytes(),
-                piece,
-            }
-            .last_match(it, from, text.len(), false)?;
-            let end = match ends {
-                Ok(Some(end)) => end,
-                Ok(None) => return Ok(Ok(None)),
-                Err(Unsupported) => return Ok(Err(Unsupported)),
-            };
-            let starts = Walk {
-                dfa: self.regex.reverse(),
-                cache: &mut *reverse,
-                text: text.as_bytes(),
-                piece,
-            }
-            .last_match(it, from, end, true)?;
-            let start = match starts {
-                Ok(start) => start.unwrap_or(end),
-                Err(Unsupported) => return Ok(Err(Unsupported)),
-            };
-            // A match of nothing isn't one in the middle of a character.
-            if text.is_char_boundary(start) && text.is_char_boundary(end) {
-                return Ok(Ok(Some((start, end))));
-            }
-            from = end + 1;
-            while !text.is_char_boundary(from) {
-                from += 1;
-            }
+        let piece = ((1 << 25) / slowest.max(1)).clamp(1, 1 << 16) as usize;
+        let ends = Walk {
+            dfa: self.regex.forward(),
+            cache: &mut *forward,
+            text: text.as_bytes(),
+            piece,
         }
+        .last_match(it, from, text.len(), false)?;
+        let end = match ends {
+            Ok(Some(end)) => end,
+            Ok(None) => return Ok(Ok(None)),
+            Err(Unsupported) => return Ok(Err(Unsupported)),
+        };
+        let starts = Walk {
+            dfa: self.regex.reverse(),
+            cache: &mut *reverse,
+            text: text.as_bytes(),
+            piece,
+        }
+        .last_match(it, from, end, true)?;
+        let start = match starts {
+            Ok(start) => start.unwrap_or(end),
+            Err(Unsupported) => return Ok(Err(Unsupported)),
+        };
+        Ok(Ok(Some((start, end))))
     }
 }
 
@@ -686,13 +637,27 @@ impl Walk<'_> {
     }
 }
 
-fn too_long(ctx: &str) -> Throw {
+fn too_slow(ctx: &str) -> Throw {
     throw_classified(
         "eval/contract",
         "MCT001",
         &format!(
-            "{ctx}: this pattern could take too long on a text of this size; \
-             match shorter pieces of the text, or make the pattern simpler"
+            "{ctx}: this pattern is too slow: it could take more than {} s on a text of this \
+             size without a chance to cancel it; match shorter pieces of the text, or make the \
+             pattern simpler",
+            LONGEST_PASS / 1_000_000_000
+        ),
+    )
+}
+
+fn too_large(ctx: &str) -> Throw {
+    throw_classified(
+        "eval/contract",
+        "MCT001",
+        &format!(
+            "{ctx}: this pattern is too large: it could take more memory than the heap limit \
+             allows, for itself or on a text of this size; repeat less, or use smaller \
+             classes, such as [0-9A-Za-z_] for \\w"
         ),
     )
 }
@@ -959,9 +924,10 @@ mod tests {
     }
 
     /// All the ways to run a pattern find the same first match, with the same
-    /// groups, as the regex crate does on its own.
+    /// groups, as the two crates do on their own.
     #[test]
     fn every_engine_finds_the_same_match() {
+        use super::{Engine, Spans};
         let atoms = [
             "a",
             "b",
@@ -985,6 +951,7 @@ mod tests {
             "(?i)B",
             "(a)\\1",
             "(?=b)",
+            "(?=.\\w)",
             "(?!a)",
             "x{2}",
         ];
@@ -1000,9 +967,9 @@ mod tests {
         let mut it = Interp::new();
         // With a limit set, or it wouldn't scan or tick.
         it.limits.steps = Some(u64::MAX);
-        let (mut scanned, mut ticked) = (0, 0);
+        let (mut scanned, mut windows, mut hoisted, mut ticked) = (0, 0, 0, 0);
         for _ in 0..3000 {
-            let source: String = (0..=pick(4))
+            let mut source: String = (0..=pick(4))
                 .map(|_| match pick(5) {
                     0 => format!("|{}", atoms[pick(atoms.len())]),
                     _ => format!(
@@ -1012,7 +979,10 @@ mod tests {
                     ),
                 })
                 .collect();
-            let text: String = (0..pick(12)).map(|_| pieces[pick(pieces.len())]).collect();
+            if pick(8) == 0 {
+                source = format!("(?:{source})(?=b|(é))");
+            }
+            let text: String = (0..pick(40)).map(|_| pieces[pick(pieces.len())]).collect();
             let mut from = pick(text.len() + 1);
             while !text.is_char_boundary(from) {
                 from -= 1;
@@ -1020,34 +990,70 @@ mod tests {
             let Ok(re) = super::compile_source(&mut it, source.clone(), "test") else {
                 continue;
             };
-            let right = re.regex.captures_from_pos(&text, from).unwrap();
-            let right: Option<Vec<_>> = right.map(|c| {
-                (0..c.len())
-                    .map(|i| c.get(i).map(|m| (m.start(), m.end())))
-                    .collect()
-            });
             let context = || format!("{source:?} on {text:?} from {from}");
-            if re.shape.plain {
-                let scanner = re.scanner().unwrap();
-                let found = scanner.find(&mut it, &text, from, re.shape.positions);
-                if let Ok(Ok(found)) = found {
-                    scanned += 1;
-                    assert_eq!(found, right.as_ref().and_then(|r| r[0]), "{}", context());
-                    let Some((start, end)) = found else { continue };
-                    let inside = fancy_regex::RegexInput::new(text.as_str());
-                    let inside = inside.range(start..end).anchored(true);
-                    let found = super::run(&mut it, &re, inside, true, "test");
-                    let found = found.ok().flatten().map(|f| f.spans);
-                    assert_eq!(found, right, "{}", context());
+            let from_fancy = |regex: &fancy_regex::Regex| -> Spans {
+                let found = regex.captures_from_pos(&text, from).unwrap()?;
+                let span = |i| {
+                    found
+                        .get(i)
+                        .map(|m: fancy_regex::Match| (m.start(), m.end()))
+                };
+                Some((0..found.len()).map(span).collect())
+            };
+            let end = text.len();
+            match &re.engine {
+                Engine::Plain(regex) => {
+                    let found = super::pass(&mut it, &re, regex, &text, from..end, true);
+                    let right = found.ok().unwrap();
+                    let bounds = right.as_ref().and_then(|spans| spans[0]);
+                    if re.cost.hoisted {
+                        hoisted += 1;
+                        let without = |mut spans: Vec<_>| {
+                            spans.remove(0);
+                            spans
+                        };
+                        let fancy = fancy_regex::Regex::new(&source).unwrap();
+                        let fancy = from_fancy(&fancy);
+                        assert_eq!(right.clone().map(without), fancy, "{}", context());
+                    } else {
+                        // The rewriting of `fancy-regex` gets `(a+?)*` wrong.
+                        let mut builder = fancy_regex::RegexBuilder::new(&source);
+                        let fancy = from_fancy(&builder.optimize(false).build().unwrap());
+                        assert_eq!(right, fancy, "{}", context());
+                    }
+                    let scanner = super::Scanner::new(re.cost.plain.as_ref().unwrap()).unwrap();
+                    if let Ok(Ok(found)) = scanner.find(&mut it, &text, from, 20) {
+                        scanned += 1;
+                        assert_eq!(found, bounds, "{}", context());
+                        if let Some((start, end)) = found {
+                            let found = super::pass(&mut it, &re, regex, &text, start..end, true);
+                            assert_eq!(found.ok().unwrap(), right, "{}", context());
+                        }
+                    }
+                    let most = re.cost.reach().max(4).saturating_mul(4);
+                    if most < end {
+                        windows += 1;
+                        let found = super::windows(&mut it, &re, regex, &text, from, true, most);
+                        assert_eq!(found.ok().unwrap(), right, "{}", context());
+                    }
                 }
-            } else {
-                ticked += 1;
-                let found = super::backtrack(&mut it, &re, &text, from, 1, "test");
-                let found = found.ok().unwrap().map(|f| f.spans);
-                assert_eq!(found, right, "{}", context());
+                Engine::Backtracking(regex) => {
+                    ticked += 1;
+                    let found =
+                        super::backtrack(&mut it, regex, &text, from, super::LONGEST_PASS, "test");
+                    assert_eq!(found.ok().unwrap(), from_fancy(regex), "{}", context());
+                }
             }
         }
-        assert!(scanned > 1000 && ticked > 200, "{scanned} {ticked}");
+        let counts = [scanned, windows, hoisted, ticked];
+        assert!(counts.iter().all(|n| *n > 50), "{counts:?}");
+    }
+
+    /// A group that is repeated no times is still a group, also as the last one.
+    #[test]
+    fn a_group_that_never_runs_is_nil() {
+        assert_eq!(ev(r#"(re-find #"(a)(b){0}" "ab")"#), r#"["a" "a" nil]"#);
+        assert_eq!(ev(r#"(re-find #"(b){0}a(?=b)" "ab")"#), r#"["a" nil]"#);
     }
 
     #[test]
