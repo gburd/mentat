@@ -1049,7 +1049,7 @@ mod tests {
         tx("sb_s", "[{:p/name \"in-named\"}]");
         let fired = json("SELECT jsonb_agg(n) FROM public.sb_fired");
         assert_eq!(fired, serde_json::json!([1]), "fired once, after the data");
-        let sent = text("SELECT current_setting('mentat.sub_hash_sb_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_sb_names', true)");
         let named = text(&format!(
             "SELECT md5(q('sb_s', '{query}', '{{}}'::jsonb)::text)"
         ));
@@ -1109,7 +1109,7 @@ mod tests {
         tx("sbr_b", "[{:p/name \"after\"}]");
         // The trigger ran q() on the renamed store (see
         // subscribe_on_a_named_store_queries_that_store for the hash).
-        let sent = text("SELECT current_setting('mentat.sub_hash_sbr_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_sbr_names', true)");
         let now = text(&format!(
             "SELECT md5(q('sbr_b', '{query}', '{{}}'::jsonb)::text)"
         ));
@@ -2083,7 +2083,7 @@ mod tests {
         Spi::run("SET search_path TO mentat, public").expect("path back");
         let hits = json("SELECT coalesce(jsonb_agg(f), '[]') FROM public.sp_hits");
         assert_eq!(hits, serde_json::json!([]), "called from the triggers");
-        let sent = text("SELECT current_setting('mentat.sub_hash_sp_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_sp_names', true)");
         let now = text(&format!(
             "SELECT md5(q('sp_s', '{query}', '{{}}'::jsonb)::text)"
         ));
@@ -2121,7 +2121,7 @@ mod tests {
         ))
         .expect("subscribe a query containing $$");
         tx("dq_s", "[{:p/name \"one\"}]");
-        let sent = text("SELECT current_setting('mentat.sub_hash_dq_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_dq_names', true)");
         let now = text(&format!(
             "SELECT md5(q('dq_s', $q${query}$q$, '{{}}'::jsonb)::text)"
         ));
@@ -2166,7 +2166,7 @@ mod tests {
             assert_eq!(rows, vec![format!("{store}-1")], "{store}");
             Spi::run(&format!("SELECT drop_matview('{store}', 'fpt_mv')")).expect("drop_matview");
         }
-        let sent = text("SELECT current_setting('mentat.sub_hash_fpt_names', true)");
+        let sent = text("SELECT current_setting('mentat.sub_sent_fpt_names', true)");
         let now = text(&format!(
             "SELECT md5(q('fpt_s', '{pull_q}', '{{}}'::jsonb)::text)"
         ));
@@ -2201,7 +2201,7 @@ mod tests {
         Spi::run("SELECT edn_t('[{:p/name \"sd-1\"}]')").expect("edn_t");
         for (sub, query) in [("sd_names", names_q), ("sd_pull", pull_q)] {
             let sent = text(&format!(
-                "SELECT current_setting('mentat.sub_hash_{sub}', true)"
+                "SELECT current_setting('mentat.sub_sent_{sub}', true)"
             ));
             let now = text(&format!(
                 "SELECT md5(edn_q('{query}', '{{}}'::jsonb)::text)"

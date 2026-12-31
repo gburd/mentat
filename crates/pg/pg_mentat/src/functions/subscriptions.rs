@@ -180,13 +180,12 @@ fn dollar_tag(body: &str) -> String {
 }
 
 /// Generate the SQL for the trigger function that re-evaluates a Datalog query
-/// on datom changes and issues NOTIFY if results differ.
+/// after a write and issues NOTIFY.
 ///
-/// The trigger function:
-/// 1. Runs the subscribed Datalog query against the subscribed store, via q()
-/// 2. Computes an MD5 hash of the result
-/// 3. Compares with the last known hash (stored in a session variable)
-/// 4. Sends NOTIFY on the subscription channel if the hash changed
+/// Every transaction that writes to the store notifies, whether its own result
+/// changed or not. A session can't tell: another one may have sent a different
+/// result since, and a listener must hear that it is the old one again. Only
+/// within one transaction is a repeated result skipped.
 ///
 /// It runs as the writer, so its search_path is pinned and every call in it
 /// is qualified: `q_fn` is pg_mentat's q, named through its schema (#383).
@@ -196,8 +195,8 @@ fn dollar_tag(body: &str) -> String {
 /// current transaction (null for a statement in a transaction with none,
 /// see `mentat.current_tx` in transact.rs) and the result's md5. Anyone who
 /// can LISTEN gets the payload (#379); a token tells them only that the
-/// result changed, and they re-run the query with their own privileges. A result over PostgreSQL's NOTIFY limit is sent as
-/// a token with `"too_large": true`, so the write doesn't fail (#400).
+/// store changed, and they re-run the query with their own privileges. A result
+/// over PostgreSQL's NOTIFY limit is sent as a token with `"too_large": true`, so the write doesn't fail (#400).
 fn trigger_function_sql(
     schema: &str,
     subscription_name: &str,
@@ -208,9 +207,9 @@ fn trigger_function_sql(
 ) -> String {
     let func_name = format!("{}.mentat_sub_{}", schema, subscription_name);
 
-    // The session variable key stores the last known hash for this subscription.
-    // We use a custom GUC-like approach with current_setting / set_config.
-    let var_name = format!("mentat.sub_hash_{}", subscription_name);
+    // Settings local to the transaction: the hash it sent last, and how many it sent.
+    let var_name = format!("mentat.sub_sent_{}", subscription_name);
+    let count_name = format!("mentat.sub_count_{}", subscription_name);
 
     let token_only = if token_only { "true" } else { "false" };
     let body = format!(
@@ -218,7 +217,7 @@ fn trigger_function_sql(
 DECLARE
     sub_store TEXT;
     new_hash TEXT;
-    old_hash TEXT;
+    sent INT;
     result_json JSONB;
     payload TEXT;
     cur_tx TEXT;
@@ -238,22 +237,16 @@ BEGIN
     -- Compute hash of current results
     new_hash := pg_catalog.md5(result_json::TEXT);
 
-    -- Get last known hash from session state (returns empty string if unset)
-    BEGIN
-        old_hash := pg_catalog.current_setting('{var_name}', true);
-    EXCEPTION WHEN OTHERS THEN
-        old_hash := '';
-    END;
-
-    -- If results changed, notify and update the stored hash
-    IF old_hash IS DISTINCT FROM new_hash THEN
-        PERFORM pg_catalog.set_config('{var_name}', new_hash, false);
+    IF pg_catalog.current_setting('{var_name}', true) IS DISTINCT FROM new_hash THEN
+        sent := COALESCE(NULLIF(pg_catalog.current_setting('{count_name}', true), '')::INT, 0);
+        PERFORM pg_catalog.set_config('{var_name}', new_hash, true),
+                pg_catalog.set_config('{count_name}', (sent + 1)::TEXT, true);
         payload := result_json::TEXT;
         -- PostgreSQL's NOTIFY payload limit (NOTIFY_PAYLOAD_MAX_LENGTH): over
         -- it pg_notify raises, and the write would fail with it (#400).
         IF {token_only} OR pg_catalog.octet_length(payload) >=
                pg_catalog.current_setting('block_size')::INT
-             - pg_catalog.current_setting('max_identifier_length')::INT - 129 THEN
+             - pg_catalog.current_setting('max_identifier_length')::INT - 129 - 32 THEN
             -- '<schema>:<tx>' of this transaction's last t() / edn_t()
             -- (transaction-local); null unless it wrote this view's store.
             cur_tx := pg_catalog.current_setting('mentat.current_tx', true);
@@ -266,6 +259,12 @@ BEGIN
             payload := pg_catalog.jsonb_build_object('tx', tx_id, 'hash', new_hash)
                 || CASE WHEN {token_only} THEN '{{}}'::JSONB
                         ELSE pg_catalog.jsonb_build_object('too_large', true) END;
+        END IF;
+        -- PostgreSQL drops a payload the transaction has sent before, so after
+        -- 1, 2, 1 a listener would be left with 2. The count in white space, 32
+        -- characters, tells them apart, and it is still the same JSON.
+        IF sent > 0 THEN
+            payload := payload || pg_catalog.translate(sent::BIT(32)::TEXT, '01', E' \t');
         END IF;
         PERFORM pg_catalog.pg_notify('{channel}', payload);
     END IF;
@@ -326,8 +325,8 @@ DROP FUNCTION IF EXISTS {func_name}();
 /// Create a subscription that monitors Datalog query results for changes.
 ///
 /// When data in the store's datoms table changes (INSERT, UPDATE, DELETE),
-/// the subscribed query is re-evaluated. If the results differ from the
-/// previous evaluation, a NOTIFY is sent on channel `mentat_<subscription_name>`
+/// the subscribed query is re-evaluated, and its result is sent with a NOTIFY on
+/// channel `mentat_<subscription_name>`
 /// with the new query results as the payload.
 ///
 /// Clients can listen for changes using:
@@ -357,7 +356,7 @@ pub fn subscribe(
 
 /// `subscribe(store, name, query, token_only)`: with `token_only` true the
 /// NOTIFY payload is `{"tx": T, "hash": H}` instead of the query result, so
-/// a listener learns only that the result changed and re-runs the query with
+/// a listener learns only that the store changed and re-runs the query with
 /// its own privileges (any role that can connect can LISTEN, #379). An
 /// overload, not a default, so the three-argument form is unchanged.
 #[pg_extern(name = "subscribe")]

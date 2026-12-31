@@ -1064,4 +1064,77 @@ mod tests {
         // Both attributes whole, exclusive; no per-value keys.
         assert_eq!(gained(&before), vec!["4d6e7431 ExclusiveLock +2"]);
     }
+    /// A listener ends on the current result, whichever session wrote it. Each
+    /// session used to skip a result equal to the last one it sent itself, so
+    /// after 1 (A), 2 (B), 1 (A) the listener was left with 2.
+    #[pg_test]
+    fn a_listener_ends_on_the_current_result() {
+        let Some(r) = Race::new("cw_sub") else {
+            return;
+        };
+        r.t(
+            "cw_a",
+            "[{:db/ident :s/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        );
+        let e = r.t("cw_a", "[{:db/id \"e\" :s/n 0}]")["tempids"]["e"].clone();
+        for (name, token_only) in [("cw_sub_r", false), ("cw_sub_t", true)] {
+            get(
+                "cw_a",
+                &format!(
+                "subscribe('cw_sub', '{name}', '[:find ?n . :where [_ :s/n ?n]]', {token_only})"
+            ),
+            );
+            on("cw_b", &format!("LISTEN mentat_{name}"));
+        }
+        let mut heard: Vec<(String, serde_json::Value)> = Vec::new();
+        // Everything sent before `want` more messages are in, within 10 s.
+        let mut listen = |want: usize| {
+            let until = heard.len() + want;
+            for _ in 0..200 {
+                get("cw_b", "1");
+                let new = Spi::get_one::<pgrx::JsonB>(
+                    "SELECT coalesce(jsonb_agg(jsonb_build_array(notify_name, extra)), '[]') \
+                     FROM dblink_get_notify('cw_b')",
+                )
+                .expect("notify")
+                .expect("notify");
+                for n in new.0.as_array().expect("array") {
+                    let payload = n[1].as_str().expect("payload");
+                    let payload = serde_json::from_str(payload).expect("JSON payload");
+                    heard.push((n[0].as_str().expect("channel").to_string(), payload));
+                }
+                if heard.len() >= until {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let of = |channel: &str, key: &str| -> Vec<serde_json::Value> {
+                let of = heard.iter().filter(|(c, _)| c == channel);
+                of.map(|(_, p)| p[key].clone()).collect()
+            };
+            (
+                of("mentat_cw_sub_r", "result"),
+                of("mentat_cw_sub_t", "hash"),
+            )
+        };
+        let set = |c: &str, n: i64| r.t(c, &format!("[[:db/add {e} :s/n {n}]]"));
+
+        set("cw_a", 1);
+        set("cw_b", 2);
+        set("cw_a", 1);
+        let (results, hashes) = listen(6);
+        assert_eq!(results, [1, 2, 1]);
+        assert!(hashes.len() == 3 && hashes[0] == hashes[2] && hashes[0] != hashes[1]);
+
+        // Within one transaction too, where PostgreSQL drops equal payloads.
+        on("cw_a", "BEGIN");
+        for n in [5, 6, 5] {
+            set("cw_a", n);
+        }
+        on("cw_a", "COMMIT");
+        let (results, hashes) = listen(6);
+        assert_eq!(results, [1, 2, 1, 5, 6, 5]);
+        assert!(hashes.len() == 6 && hashes[3] == hashes[5] && hashes[3] != hashes[4]);
+        r.finish();
+    }
 }

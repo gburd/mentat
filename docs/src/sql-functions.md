@@ -415,9 +415,11 @@ next transaction on the store sends a new one.
 ### `mentat.subscribe(store, name, query [, token_only])`
 
 Subscribe to changes matching a Datalog query pattern. Uses PostgreSQL `LISTEN`/`NOTIFY`:
-the channel is `mentat_<name>`. After each write to the store whose result
-differs from the last one this session sent, the payload is the query
-result as JSON. PostgreSQL limits a payload to just under 8000 bytes; a
+the channel is `mentat_<name>`. After each transaction that writes to the
+store, the payload is the query result as JSON, whether it changed or not: the
+last notification a listener gets has the current result. (Before 1.23.0 a
+session skipped a result equal to the last one it had sent itself, so with
+several writing sessions a listener could be left with an old one.) PostgreSQL limits a payload to just under 8000 bytes; a
 larger result is sent as a token instead (`{"tx": T, "hash": H,
 "too_large": true}`, see below), so the write still succeeds and the
 listener re-runs the query.
@@ -444,7 +446,8 @@ SELECT mentat.subscribe('acme', 'payroll', '[:find ?n :where [_ :p/name ?n]]',
 
 The payload is then `{"tx": T, "hash": H}`: `tx` is the id of the
 transaction's last `t()` / `edn_t()` on this store, `hash` the md5 of the
-result's JSON text. `tx` is null when the write was a plain statement on
+result's JSON text: if it is the one you had last, the result hasn't changed.
+`tx` is null when the write was a plain statement on
 the store's `datoms` view in a transaction that called neither on this
 store. The listener re-runs the query itself, with its
 own privileges. The channel name, and so the subscription name, is still
