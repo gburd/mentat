@@ -269,6 +269,50 @@ fn native_work_is_limited() {
     assert!(e.contains("too large to print"), "{e}");
 }
 
+/// A pattern that takes long can be stopped while it runs, or is refused, in
+/// whatever part of the text the slow part is. The first took 33 seconds in one
+/// native call.
+#[test]
+fn a_slow_regex_can_be_cancelled() {
+    let a = |n: usize| "a".repeat(n);
+    for (pattern, text) in [
+        ("(a{1,50}){1,50}b", a(1 << 20)),
+        ("(?:a{1,100}){1,100}b", "x".repeat(1 << 20) + &a(1 << 17)),
+        ("(?=a)(a{1,50}){1,50}b", a(1 << 13)),
+        ("(?=a)(a{1,50}){1,50}b", a(1 << 20)),
+        ("(?:(?=[\\s\\S]*b)a)*c", a(1 << 17) + "b"),
+        ("(.*)(.*)(.*)(.*)(.*)(.*)(.*)(.*)", a(1 << 22)),
+        ("(?:\\ba?){200}Z", "é".repeat(1 << 20)),
+    ] {
+        for panics in [false, true] {
+            let mut it = Interpreter::sandboxed();
+            it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text.clone())));
+            let start = Instant::now();
+            let late = move || start.elapsed() > Duration::from_millis(50);
+            // The hook of a PostgreSQL backend unwinds.
+            it.set_check_hook(Box::new(move || match late() {
+                true if panics => std::panic::resume_unwind(Box::new("cancelled")),
+                true => Err(mino_rs::error::throw_str("cancelled")),
+                false => Ok(()),
+            }));
+            let src = format!("(re-find #\"{pattern}\" text)");
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_to_string(&src)));
+            // Many times what a release build takes.
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{pattern}: {:?}",
+                start.elapsed()
+            );
+            match r {
+                Ok(Ok(found)) => assert_eq!(found, "nil", "{pattern}"),
+                Ok(Err(e)) => assert!(e.contains("cancelled") || e.contains("too long"), "{e}"),
+                Err(payload) => assert_eq!(payload.downcast_ref(), Some(&"cancelled")),
+            }
+        }
+    }
+}
+
 /// The host can stop a replacement between two matches.
 #[test]
 fn a_long_replacement_can_be_cancelled() {

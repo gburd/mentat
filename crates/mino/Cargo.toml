@@ -12,6 +12,9 @@ gc = { package = "mino_gc", path = "vendor/gc", version = "0.5.2", features = ["
 # fancy-regex: pure-Rust regex WITH backreferences, which mino's engine
 # supports (`(a+)\1`) and the `regex` crate cannot. See src/prim/regex.rs.
 fancy-regex = "0.20"
+# What fancy-regex runs plain patterns on. Used directly for a search that can be
+# interrupted.
+regex-automata = { version = "0.4.16", default-features = false, features = ["std", "syntax", "hybrid"] }
 # Numeric tower (Phase 5.5): arbitrary-precision int + exact rationals.
 # Pure Rust, NOT a port of mino's vendored imath.
 num-bigint = "0.4"

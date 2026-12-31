@@ -344,7 +344,7 @@ fn str_replace(it: &mut Interp, args: &[Value], first_only: bool) -> Result<Valu
 // ---- regex-backed split/replace (Task 5.2) ----
 
 use crate::eval::func::apply;
-use crate::prim::regex::{captures, compile, find};
+use crate::prim::regex::{compile, find, match_result, Found};
 
 /// `(clojure.string/split s #"re" limit)`: JVM `Pattern.split` semantics.
 /// Emits the substrings between successive non-overlapping matches. A
@@ -362,9 +362,10 @@ fn regex_split(it: &mut Interp, s: &str, pat: &Value, limit: i64) -> Result<Valu
         }
         it.charge(1, PIECE)?;
         it.settle_pending()?;
-        let Some((ms, me)) = find(it, &re, s, search, "split")? else {
+        let Some(m) = find(it, &re, s, search, false, "split")? else {
             break;
         };
+        let (ms, me) = m.bounds();
         // Ignore a zero-width match at the very start of the string (Java).
         if ms == me {
             if ms == 0 {
@@ -418,11 +419,10 @@ fn regex_replace(
     loop {
         it.charge(1, 0)?;
         it.settle_pending()?;
-        let Some(m) = captures(it, &re, s, search, "replace")? else {
+        let Some(m) = find(it, &re, s, search, true, "replace")? else {
             break;
         };
-        let whole = m.get(0).unwrap();
-        let (ms, me) = (whole.start(), whole.end());
+        let (ms, me) = m.bounds();
         append(&mut out, &s[last_end..ms])?;
         append(&mut out, &build_replacement(it, &m, repl)?)?;
         last_end = me;
@@ -451,29 +451,11 @@ fn regex_replace(
 }
 
 /// Compute one match's replacement text: expand a `$N` template or call a fn.
-fn build_replacement(
-    it: &mut Interp,
-    caps: &fancy_regex::Captures<str>,
-    repl: &Value,
-) -> Result<String, Throw> {
-    let n_groups = caps.len() - 1;
+fn build_replacement(it: &mut Interp, found: &Found, repl: &Value) -> Result<String, Throw> {
     match repl {
-        Value::Str(tmpl) => expand_template(tmpl, caps),
+        Value::Str(tmpl) => expand_template(tmpl, found),
         Value::Fn(_) | Value::Prim(_) | Value::PrimClosure(_) => {
-            // The match arg mirrors re-find: string (no groups) or
-            // [whole g1 ...] (groups).
-            let arg = if n_groups == 0 {
-                Value::Str(Gc::new(caps.get(0).unwrap().as_str().to_string()))
-            } else {
-                let mut items = Vec::with_capacity(caps.len());
-                for i in 0..caps.len() {
-                    items.push(match caps.get(i) {
-                        Some(mm) => Value::Str(Gc::new(mm.as_str().to_string())),
-                        None => Value::Nil,
-                    });
-                }
-                Value::Vector(Gc::new(PVec::from_vec(items)))
-            };
+            let arg = match_result(found);
             let result = apply(it, repl, &[arg])?;
             let mut buf = String::new();
             arg_to_str(&mut buf, &result)?;
@@ -487,11 +469,10 @@ fn build_replacement(
 
 /// Expand a `$N` template: `$0` whole match, `$1`.. groups; `\$`/`\\` are
 /// literal `$`/`\`. A `$N` past the last group throws MCT001 (matches mino).
-fn expand_template(tmpl: &str, caps: &fancy_regex::Captures<str>) -> Result<String, Throw> {
+fn expand_template(tmpl: &str, found: &Found) -> Result<String, Throw> {
     let b = tmpl.as_bytes();
     let mut out = String::new();
     let mut i = 0;
-    let n_groups = caps.len() - 1;
     while i < b.len() {
         match b[i] {
             b'\\' => {
@@ -514,13 +495,13 @@ fn expand_template(tmpl: &str, caps: &fancy_regex::Captures<str>) -> Result<Stri
                     continue;
                 }
                 let num: usize = tmpl[i + 1..j].parse().unwrap_or(usize::MAX);
-                if num > n_groups {
+                if num > found.groups() {
                     return Err(throw_str_mct(
                         "str-replace: replacement references missing capture group",
                     ));
                 }
-                if let Some(m) = caps.get(num) {
-                    append(&mut out, m.as_str())?;
+                if let Some(text) = found.get(num) {
+                    append(&mut out, text)?;
                 }
                 i = j;
             }

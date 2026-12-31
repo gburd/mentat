@@ -708,6 +708,18 @@ impl Interp {
         Ok(())
     }
 
+    /// Charge native work by the time it took, and run the hook if it is due. For
+    /// work that isn't bounded by [`work::ONE_OPERATION`].
+    pub(crate) fn charge_time(&mut self, took: std::time::Duration) -> Result<(), Throw> {
+        let ns = self.unbilled_ns.saturating_add(took.as_nanos() as u64);
+        self.unbilled_ns = ns % work::NS_PER_STEP;
+        self.charge(ns / work::NS_PER_STEP, 0)?;
+        if self.steps >= self.check_at {
+            self.settle()?;
+        }
+        Ok(())
+    }
+
     /// Charge `n` elements of `Value` (steps + `n * size_of::<Value>()` bytes).
     pub fn charge_values(&mut self, n: usize) -> Result<(), Throw> {
         let n = n as u64;
