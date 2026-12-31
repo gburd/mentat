@@ -497,6 +497,7 @@ impl ConjoiningClauses {
                     let ty = types.entry(v.clone()).or_insert_with(ValueTypeSet::none);
                     *ty = ty.union(r.known_type_set(v));
                 }
+                self.untyped_columns.extend(r.untyped_columns);
                 alternates.push(r.wheres);
             }
 

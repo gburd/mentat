@@ -108,6 +108,13 @@ fn values_of_different_types_are_different() {
           [?a :db/ident ?i]]",
         &[":v/l", ":v/l2", ":v/s"],
     );
+    // An `or` of patterns with the same variables in the same places is one pattern in SQL.
+    expect(
+        &s,
+        "[:find [?i ...] :where [?e :v/id \"one\"] [?e :v/l ?v] (or [?e ?a ?v] [?e ?a ?v])
+          [?a :db/ident ?i]]",
+        &[":v/l", ":v/l2"],
+    );
     // Neither side's attribute is known.
     expect(
         &s,
