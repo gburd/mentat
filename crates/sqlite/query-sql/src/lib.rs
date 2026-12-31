@@ -20,7 +20,7 @@ use std::boxed::Box;
 
 use core_traits::{Entid, TypedValue, ValueType};
 
-use mentat_core::SQLTypeAffinity;
+use mentat_core::{SQLTypeAffinity, ToMicros};
 
 use edn::query::{Direction, Limit, Variable};
 
@@ -441,10 +441,10 @@ impl QueryFragment for Constraint {
                 ref left,
                 ref right,
             } => {
-                // DuckDB stores `v` as a UNION, which orders within one member
-                // only. SQLite orders INTEGER and REAL together (5 < 9.5 < 10),
-                // and mentat's numeric predicates rely on it, so on DuckDB an
-                // ordering comparison against `v` goes through `mentat_num`.
+                // DuckDB stores `v` as a UNION, whose values are ordered, and
+                // equal, within one member only. SQLite compares INTEGER and
+                // REAL as numbers (5 < 9.5 < 10), and mentat's numeric
+                // predicates rely on it: `push_duckdb_number_comparison`.
                 //
                 // And a join of an entity/tx column (BIGINT) with `v` (a ref
                 // value) would cast `e` to the UNION, which DuckDB can't use as
@@ -453,11 +453,11 @@ impl QueryFragment for Constraint {
                 // instead -- NULL for a non-integer value, so no match, as on
                 // SQLite.
                 let duck = out.dialect() == Dialect::DuckDb;
-                let numeric = duck && matches!(op.0, "<" | "<=" | ">" | ">=");
-                let int_join = duck
-                    && matches!(op.0, "=" | "<>")
-                    && (is_value_column(left) != is_value_column(right))
-                    && (is_integer_column(left) || is_integer_column(right));
+                let integers = is_integer_column(left) || is_integer_column(right);
+                if duck && op.0 != "=" && !integers {
+                    return push_duckdb_number_comparison(out, op.0, left, right);
+                }
+                let int_join = duck && integers && is_value_column(left) != is_value_column(right);
                 // `v = <constant>`: compare the constant's own typed column
                 // (a plain column DuckDB filters in the scan).
                 let typed_eq = |c: &ColumnOrExpression| match c {
@@ -465,7 +465,7 @@ impl QueryFragment for Constraint {
                     ColumnOrExpression::Entid(_) | ColumnOrExpression::Long(_) => Some("v_i"),
                     _ => None,
                 };
-                let eq_member = if duck && matches!(op.0, "=" | "<>") {
+                let eq_member = if duck && op.0 == "=" {
                     if is_value_column(left) {
                         typed_eq(right)
                     } else if is_value_column(right) {
@@ -480,9 +480,7 @@ impl QueryFragment for Constraint {
                 // view keys each text by itself).
                 let fts_join =
                     duck && op.0 == "=" && (is_fulltext_rowid(left) || is_fulltext_rowid(right));
-                let mode = if numeric {
-                    Comparand::Numeric
-                } else if fts_join {
+                let mode = if fts_join {
                     Comparand::Member("v_s")
                 } else if int_join {
                     Comparand::Member("v_i")
@@ -807,12 +805,94 @@ fn is_integer_column(c: &ColumnOrExpression) -> bool {
     }
 }
 
+/// True for a constant that no long but itself rounds to as a DOUBLE.
+fn is_exact_as_double(c: &ColumnOrExpression) -> bool {
+    let number = match c {
+        ColumnOrExpression::Entid(x) | ColumnOrExpression::Long(x) => *x as f64,
+        ColumnOrExpression::Value(TypedValue::Long(x) | TypedValue::Ref(x)) => *x as f64,
+        ColumnOrExpression::Value(TypedValue::Double(x)) => x.0,
+        ColumnOrExpression::Value(TypedValue::Instant(x)) => x.to_micros() as f64,
+        _ => return false,
+    };
+    number.is_infinite() || number.abs() < (1i64 << 53) as f64
+}
+
+/// `left op right` on DuckDB for the numbers that two values hold, where `op` isn't `=`.
+///
+/// They are compared as DOUBLEs. That rounds a long past 2^53, which can make two numbers equal
+/// but never swaps them, so for equal DOUBLEs the exact integers decide. (A double that large is
+/// an integer; one past HUGEINT is NULL as an integer, and equals no long.) The first condition
+/// stays outside the `OR`, where DuckDB can use it to join.
+fn push_duckdb_number_comparison(
+    out: &mut dyn QueryBuilder,
+    op: &str,
+    left: &ColumnOrExpression,
+    right: &ColumnOrExpression,
+) -> BuildQueryResult {
+    let compare = |out: &mut dyn QueryBuilder, op: &str, exact: bool| -> BuildQueryResult {
+        push_duckdb_number(out, left, exact)?;
+        out.push_sql(&format!(" {op} "));
+        push_duckdb_number(out, right, exact)
+    };
+    if is_exact_as_double(left) || is_exact_as_double(right) {
+        return compare(out, op, false);
+    }
+    out.push_sql("(");
+    if op != "<>" {
+        compare(out, if op.starts_with('<') { "<=" } else { ">=" }, false)?;
+        out.push_sql(" AND (");
+    }
+    compare(out, op.trim_end_matches('='), false)?;
+    out.push_sql(" OR coalesce(");
+    compare(out, op, true)?;
+    // Equal DOUBLEs that aren't both integers in range are equal.
+    out.push_sql(if op.ends_with('=') {
+        ", true)"
+    } else {
+        ", false)"
+    });
+    out.push_sql(if op == "<>" { ")" } else { "))" });
+    Ok(())
+}
+
+/// The number in a value on DuckDB, as a DOUBLE or as an `exact` HUGEINT.
+fn push_duckdb_number(
+    out: &mut dyn QueryBuilder,
+    c: &ColumnOrExpression,
+    exact: bool,
+) -> BuildQueryResult {
+    let part = |out: &mut dyn QueryBuilder, member: &str| -> BuildQueryResult {
+        match c {
+            ColumnOrExpression::Column(QualifiedAlias(alias, _)) if is_value_column(c) => {
+                out.push_identifier(alias.as_str())?;
+                out.push_sql(&format!(".v_{member}"));
+            }
+            _ => {
+                out.push_sql("union_extract(CAST(");
+                c.push_sql(out)?;
+                out.push_sql(&format!(" AS {DUCKDB_VALUE}), '{member}')"));
+            }
+        }
+        Ok(())
+    };
+    if matches!(c, ColumnOrExpression::Value(_)) && !exact {
+        return c.push_sql(out);
+    }
+    out.push_sql("coalesce(");
+    part(out, "i")?;
+    out.push_sql(if exact {
+        "::HUGEINT, TRY_CAST("
+    } else {
+        "::DOUBLE, "
+    });
+    part(out, "d")?;
+    out.push_sql(if exact { " AS HUGEINT))" } else { ")" });
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum Comparand {
     AsIs,
-    /// `v` as a number (DuckDB ordering comparisons): its plain long or double
-    /// copy, as DOUBLE.
-    Numeric,
     /// One of `v`'s plain typed copies (`v_i`, `v_d`, `v_s`; DuckDB).
     Member(&'static str),
 }
@@ -837,14 +917,6 @@ fn push_comparand(
     if let ColumnOrExpression::Column(QualifiedAlias(alias, _)) = c {
         if is_value_column(c) {
             match mode {
-                Comparand::Numeric => {
-                    out.push_sql("coalesce(");
-                    out.push_identifier(alias.as_str())?;
-                    out.push_sql(".v_i::DOUBLE, ");
-                    out.push_identifier(alias.as_str())?;
-                    out.push_sql(".v_d)");
-                    return Ok(());
-                }
                 Comparand::Member(m) => {
                     out.push_identifier(alias.as_str())?;
                     out.push_sql(".");

@@ -217,6 +217,12 @@ pub const QUERIES: &[&str] = &[
     "[:find ?n ?b :where [?e :p/alive ?b _ ?b] [?e :p/name ?n]]",
     "[:find ?n ?b :where [?e :p/name ?n] (or [?e :p/alive ?b] [?e :p/age _ _ ?b])]",
     "[:find (max ?added) :where [_ :p/age _ _ ?added]]",
+    // Longs and doubles compare as numbers, exactly, wherever they come from.
+    "[:find ?n ?a :where [?e :p/name ?n] [?e :p/age ?a] [(!= ?a 25.0)]]",
+    "[:find ?n ?h :where [?e :p/name ?n] [?e :p/height ?h] [(!= ?h 2)]]",
+    "[:find ?n ?h :where [?e :p/name ?n] [(get-else $ ?e :p/height 5.0) ?h] [(< ?h 4)]]",
+    "[:find ?x :where [(ground [9007199254740992 9007199254740993 5]) [?x ...]] [(< 9007199254740992 ?x)]]",
+    "[:find ?x ?y :where [(ground [9007199254740992 9007199254740993]) [?x ...]] [(ground [9007199254740992.0 0.5]) [?y ...]] [(<= ?x ?y)]]",
     "[:find (pull ?e [:p/name :p/age {:p/boss [:p/name]}]) . :where [?e :p/name \"Bob\"]]",
     "[:find (pull ?e [*]) . :where [?e :p/name \"Carol\"]]",
     "[:find (pull ?e [:p/name :p/_boss]) . :where [?e :p/name \"Alice\"]]",
