@@ -104,9 +104,8 @@ A role that runs `rename_store` or `drop_store` also needs `UPDATE` and
 `DELETE` on `mentat.subscriptions` and `mentat.materialized_views`, and since
 1.23.0 `UPDATE` on `mentat.excision_log` for `rename_store`. One that excises
 needs `INSERT` on that table. One that runs `mentat.repair_tx_order` or
-`mentat.rebuild_current_projection` needs `SELECT` on it (since 1.23.0), and
-`INSERT` if they finish an excision. The installing role of a trusted install
-has all of these.
+`mentat.rebuild_current_projection` needs `SELECT` on it (since 1.23.0). The
+installing role of a trusted install has all of these.
 
 ### Upgrading from 1.17
 

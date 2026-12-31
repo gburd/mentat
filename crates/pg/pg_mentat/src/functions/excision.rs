@@ -1,7 +1,7 @@
 use pgrx::prelude::*;
 use pgrx::spi::Spi;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::functions::store_management::get_schema_for_store;
 use crate::functions::write_locks::{lock_store, StoreUse};
@@ -328,106 +328,95 @@ fn erase(
     Ok(total_datoms_removed)
 }
 
-/// Entities that `mentat_excise` removed and the store's log still has facts of. Up to
-/// 1.22.0 an excision could miss what another transaction was writing: its log rows
-/// stayed, and the current state shows nothing of them.
-pub(crate) struct Leftovers {
-    /// All that the log has on them is older than their excision.
-    pub(crate) old: HashSet<i64>,
-    /// Some of it can be newer, and so written on purpose.
-    pub(crate) unclear: HashSet<i64>,
-}
-
-/// Finish the excision of the entities in `Leftovers::old`, or only name them in a dry run,
-/// and warn of the others. The caller must not make a fact of these current. For a real
-/// run it holds off the store's writers.
-pub(crate) fn finish_excisions(
-    store: &str,
+/// The entities on which the store's log and its current state contradict each other, and
+/// that `mentat_excise` may have removed from the store; with the names under which
+/// `mentat.excision_log` has them. That is all it has: another store can have such a name
+/// now, with the same entity ids. Only the default store's name is always its own.
+pub(crate) fn excised_contradictions(
     store_id: i64,
     schema_name: &str,
-    dry_run: bool,
-) -> Result<Leftovers, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(HashSet<i64>, BTreeSet<String>), pgrx::spi::SpiError> {
     let facts: Vec<String> = [
         "ref", "boolean", "long", "double", "instant", "text", "keyword", "uuid", "bytes",
     ]
     .iter()
     .map(|ty| {
         format!(
-            "SELECT x.e, x.excised_at IS NOT NULL AS sure, c.e IS NULL AS hidden, \
-                    pg_catalog.bool_or(d.added) AS asserted, \
-                    (pg_catalog.array_agg(d.added ORDER BY d.tx DESC))[1] AS latest, \
-                    pg_catalog.bool_and(COALESCE(t.at < x.excised_at, false)) AS old \
-               FROM excised x \
+            "SELECT x.e, x.store_name FROM excised x \
                JOIN {schema_name}.datoms_{ty}_new d ON d.store_id = $1 AND d.e = x.e \
-               LEFT JOIN txs t ON t.tx = d.tx \
                LEFT JOIN {schema_name}.current_{ty} c \
                  ON c.store_id = $1 AND c.e = d.e AND c.a = d.a AND c.v = d.v \
-              GROUP BY x.e, x.excised_at, d.a, d.v, c.e"
+              WHERE c.e IS NULL GROUP BY x.e, x.store_name, d.a, d.v \
+             HAVING (pg_catalog.array_agg(d.added ORDER BY d.tx DESC))[1] \
+                 OR NOT pg_catalog.bool_or(d.added)"
         )
     })
     .collect();
-    // `at` is NULL if a smaller id has a later date: users can date a transaction back.
-    // An excision whose store_name names no store of its time can be this store's, which
-    // 1.22.0 has renamed since, or that of a store that is gone, whose entities had the same
-    // ids. It has no date here, and counts only if the log contradicts the current state.
+    let can_be_its = if store_id == 0 {
+        "l.store_name = 'default'"
+    } else {
+        "l.store_name <> 'default' AND l.excised_at >= \
+           (SELECT s.created_at FROM mentat.stores s WHERE s.store_id = $1)"
+    };
     let sql = format!(
-        "WITH txs AS ( \
-           SELECT tx, CASE WHEN tx_instant = pg_catalog.max(tx_instant) OVER (ORDER BY tx) \
-                           THEN tx_instant END AS at \
-             FROM {schema_name}.transactions), \
-         excised AS ( \
-           SELECT x.e, pg_catalog.max(l.excised_at) FILTER (WHERE s.store_id IS NOT NULL) AS excised_at \
-             FROM mentat.stores me \
-             JOIN mentat.excision_log l ON me.store_id = 0::bigint OR me.created_at <= l.excised_at \
-             LEFT JOIN mentat.stores s ON s.store_name = l.store_name \
-                                      AND (s.store_id = 0::bigint OR s.created_at <= l.excised_at) \
+        "WITH excised AS ( \
+           SELECT DISTINCT x.e, l.store_name FROM mentat.excision_log l \
             CROSS JOIN LATERAL pg_catalog.unnest(l.entity_ids) AS x (e) \
-            WHERE me.store_id = $1 AND x.e NOT IN (SELECT entid FROM {schema_name}.schema) \
-              AND (s.store_id = $1 OR s.store_id IS NULL AND $1 <> 0::bigint) GROUP BY x.e), \
-         facts AS ({}) \
-         SELECT e, pg_catalog.bool_and(old AND hidden) FROM facts GROUP BY e \
-         HAVING pg_catalog.bool_and(hidden AND sure) \
-             OR pg_catalog.bool_or(hidden AND (latest OR NOT asserted))",
-        facts.join(" UNION ALL ")
+            WHERE {can_be_its} AND x.e NOT IN (SELECT entid FROM {schema_name}.schema)) \
+         {}",
+        facts.join(" UNION ")
     );
-    let (mut old, mut unclear) = (HashSet::new(), HashSet::new());
+    let (mut ids, mut names) = (HashSet::new(), BTreeSet::new());
     // Not select(): its snapshot can be older than the wait for the store's writers.
     Spi::connect_mut(|client| {
         for row in client.update(&sql, None, &[store_id.into()])? {
-            if let (Some(e), Some(is_old)) = (row.get::<i64>(1)?, row.get::<bool>(2)?) {
-                if is_old { &mut old } else { &mut unclear }.insert(e);
-            }
+            ids.extend(row.get::<i64>(1)?);
+            names.extend(row.get::<String>(2)?);
         }
-        Ok::<_, pgrx::spi::SpiError>(())
-    })?;
-    if !old.is_empty() {
-        let ids = id_list(&old);
-        if !dry_run {
-            let removed = erase(store, store_id, schema_name, &ids)?;
-            let reason = "the rest of an earlier excision";
-            log_excision(store, &ids, removed, 0, Some(reason))?;
-        }
-        pgrx::notice!(
-            "pg_mentat: {} what the log of store '{store}' still had, from before \
-             mentat_excise removed them, of the entities {ids}",
-            if dry_run {
-                "a real run deletes"
-            } else {
-                "deleted"
-            }
-        );
+        Ok((ids, names))
+    })
+}
+
+/// Name in a WARNING the entities of which the store may still have what an excision should
+/// have removed. Up to 1.22.0 it could miss what another transaction was writing: the log
+/// rows stayed, and the current state shows nothing of them. Returns the entities of which
+/// the caller must make no fact current.
+///
+/// The caller deletes none of these facts, and in a named store they count like all others,
+/// since the excision may have been another store's.
+pub(crate) fn excised_leftovers(
+    store: &str,
+    store_id: i64,
+    schema_name: &str,
+) -> Result<HashSet<i64>, pgrx::spi::SpiError> {
+    let (left, names) = excised_contradictions(store_id, schema_name)?;
+    if left.is_empty() {
+        return Ok(left);
     }
-    if !unclear.is_empty() {
-        let ids = id_list(&unclear);
+    let ids = id_list(&left);
+    let remedy = format!(
+        "run SELECT mentat_excise(ARRAY[{ids}], '{store}'), which deletes all that the store \
+         has on these entities"
+    );
+    if store_id == 0 {
         warning!(
             "pg_mentat: the log of store '{store}' has facts of entities that mentat_excise \
              removed: {ids}. They stay out of the current state, but as-of and history \
-             queries show them. If they are left from before the excision, run SELECT \
-             mentat_excise(ARRAY[{ids}], '{store}'), which deletes all that the store has on \
-             these entities. If you wrote them later, assert again what should be live"
+             queries show them. If they are left from before the excision, {remedy}. If you \
+             wrote them later, assert again what should be live"
         );
+        return Ok(left);
     }
-    Ok(Leftovers { old, unclear })
+    let names: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+    warning!(
+        "pg_mentat: the log of store '{store}' has facts that its current state lacks, of the \
+         entities {ids}. mentat_excise removed entities with these ids from a store that was \
+         named {} then. That may have been another store, so a rebuild or a repair treats these \
+         facts like all others, and can make them current. If they are left from before an \
+         excision in this store, {remedy}",
+        names.join(" or ")
+    );
+    Ok(HashSet::new())
 }
 
 /// The ids in ascending order, with commas between them.
@@ -439,7 +428,7 @@ fn id_list(ids: &HashSet<i64>) -> String {
 }
 
 /// The start of `mentat.rebuild_current_projection`: hold off every write to the store until
-/// the transaction ends, once the open ones have ended, and finish earlier excisions.
+/// the transaction ends, once the open ones have ended.
 /// Returns the entities it must make no fact current of.
 #[pg_extern(schema = "mentat", name = "_start_rebuild")]
 fn start_rebuild(store_id: i64) -> Result<Vec<i64>, Box<dyn std::error::Error + Send + Sync>> {
@@ -451,6 +440,6 @@ fn start_rebuild(store_id: i64) -> Result<Vec<i64>, Box<dyn std::error::Error + 
     .ok_or("the store was dropped")?;
     let schema_name =
         crate::functions::store_management::quote_ident(&get_schema_for_store(&store));
-    let left = finish_excisions(&store, store_id, &schema_name, false)?;
-    Ok(left.unclear.into_iter().collect())
+    let left = excised_leftovers(&store, store_id, &schema_name)?;
+    Ok(left.into_iter().collect())
 }

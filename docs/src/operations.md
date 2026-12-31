@@ -609,39 +609,39 @@ so the second one alone can leave the log as it was.
 #### Excised entities that the log still has
 
 Up to 1.22.0, `mentat_excise` could miss what another session was writing on the entity
-at that moment. The current state shows nothing of it, but the rows are still in the
-log, where `asOf` and history queries find them, and a rebuild made them current again.
-Since 1.23.0 an excision waits for such writers, and a rebuild or a repair of the store
-(`mentat.rebuild_current_projection`, `mentat.repair_tx_order`) makes no fact current
-that is left of an entity in `mentat.excision_log`:
+at that moment. Its rows are still in the log then, where `asOf` and history queries find
+them, also if the current state shows nothing of them. Since 1.23.0 an excision waits for
+such writers.
 
-- If everything the log has on the entity is older than its excision, a real run deletes
-  it, as the excision should have, and says so in a `NOTICE`. It goes by the time of the
-  transactions, and only if no transaction with a smaller id has a later time.
-- If some of it can be newer, it may have been written on purpose. It stays out of the
-  current state and in the log, `verify_current_projection` counts it, and a `WARNING`
-  names the entities. If it is left from before the excision, excise them again:
+A rebuild and a repair of the store (`mentat.rebuild_current_projection`,
+`mentat.repair_tx_order`, a dry run too) name such entities in a `WARNING`, if the log and
+the current state contradict each other on them. They never delete the rows: only you can
+know whose they are. `mentat.excision_log` has the entity ids and the name that the store
+had, and not which store it was. After a rename, or a `drop_store`, another store can have
+that name, and in it the same ids are other entities.
 
-  ```sql
-  SELECT mentat_excise(ARRAY[1000004], 'default');
-  ```
+- In the default store, whose name never changes, a rebuild and a repair keep these facts
+  out of the current state.
+- In a named store they treat these facts like all others, so **they can make excised data
+  current again**. The `WARNING` names every entity that `mentat_excise` removed from any
+  named store since this store was created, with the names those stores had.
 
-  This deletes all that the store has on these entities. If you did write it later,
-  assert it again, which makes it current.
+If the facts are left from before the excision, excise the entities again:
 
-If you ever excised data that has to be gone, for example personal data, run
-`SELECT * FROM mentat.repair_tx_order('<store>')` after the upgrade. It is a dry run,
-and its messages name every such entity. An excision counts for the store that has its
-`store_name` now. If you renamed the store since then with 1.22.0, nothing is deleted,
-and the `WARNING` names only entities on which the log and the current state differ:
-excise the ids that `mentat.excision_log` has under the old name again.
+```sql
+SELECT mentat_excise(ARRAY[1000004], 'acme');
+```
+
+This deletes all that the store has on these entities. If the facts were written later, or
+the excision was another store's, there is nothing to excise. To make a fact of the
+default store current that stays out, assert it again.
 
 #### What a rebuild does
 
 `mentat.rebuild_current_projection(store_id)` repairs the current-state tables
 from the log, and is safe on such a store. It changes only what the log proves: a
-fact that was asserted and never retracted is live (unless its entity was
-[excised](#excised-entities-that-the-log-still-has)), and one that was never
+fact that was asserted and never retracted is live (in the default store, unless its
+entity was [excised](#excised-entities-that-the-log-still-has)), and one that was never
 asserted is not. Where a fact was asserted and retracted, and its newest log row
 disagrees with the current state, it keeps the current state and names the fact
 in a `WARNING`, with what each side says. `repair_tx_order` settles most of those,
