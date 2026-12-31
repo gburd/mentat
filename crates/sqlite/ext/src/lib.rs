@@ -159,6 +159,8 @@ fn uri_path(name: &str) -> std::borrow::Cow<'_, str> {
     let (bytes, mut decoded, mut i) = (path.as_bytes(), vec![], 0);
     while i < bytes.len() {
         match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            // SQLite ignores the rest of the path.
+            (b'%', Some(0), Some(0)) => break,
             (b'%', Some(high), Some(low)) => {
                 decoded.push((high * 16 + low) as u8);
                 i += 3;
@@ -548,6 +550,7 @@ mod tests {
             format!("file://{encoded}#x"),
             format!("file://localhost{encoded}"),
             format!("file:{}", path("link.db")),
+            format!("file:{encoded}%00/other.db?mode=ro"),
         ] {
             assert!(same_file(&host, &name), "{name}");
         }
