@@ -44,7 +44,7 @@ and it hardly ever ran.
 - `allocated_bytes`, `set_alarm` and `alarm` let the program stop when the heap
   passes a limit.
 - After a collection the threshold for the next one follows the live size down
-  as well as up.
+  as well as up, but stays at least 32 MB above it.
 
 ## `GcCellRefMut` holds a pointer (`gc/src/lib.rs`)
 

@@ -17,8 +17,10 @@ struct GcState {
 }
 
 /// mentat: the least the heap grows between two collections, in bytes. Before
-/// the first one it is `GcConfig::threshold`.
-const MIN_GROWTH: usize = 8 << 20;
+/// the first one it is `GcConfig::threshold`. Marking the libraries of an
+/// interpreter takes about as long as making 10 MB of garbage, so with much less
+/// a script that builds a small collection spends half its time here.
+const MIN_GROWTH: usize = 32 << 20;
 
 impl GcState {
     /// Record that the box `header` belongs to occupies `bytes` more.

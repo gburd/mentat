@@ -647,6 +647,32 @@ fn ordinary_names_are_free() {
     assert!(it.interp().heap < MB / 4, "{}", it.interp().heap);
 }
 
+/// A script that keeps little is hardly ever interrupted to look for garbage.
+/// Building a small collection item by item took two or three times as long when
+/// that happened for every 8 MB.
+#[test]
+fn a_small_heap_is_rarely_collected() {
+    /// Counts how often the collector comes by.
+    struct Marked(std::rc::Rc<std::cell::Cell<u32>>);
+    impl gc::Finalize for Marked {}
+    // SAFETY: it owns nothing that is garbage-collected.
+    unsafe impl gc::Trace for Marked {
+        unsafe fn trace(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+        unsafe fn root(&self) {}
+        unsafe fn unroot(&self) {}
+        fn finalize_glue(&self) {}
+    }
+    let (mut it, _) = limited();
+    let marks = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _live = gc::Gc::new(Marked(marks.clone()));
+    // It makes about 330 MB of garbage.
+    let n = it.eval_to_string("(count (reduce conj #{} (range 20000)))");
+    assert_eq!(n.as_deref(), Ok("20000"));
+    assert!((1..20).contains(&marks.get()), "{}", marks.get());
+}
+
 /// Garbage from big-number arithmetic is collected as the script runs.
 #[test]
 fn big_number_garbage_is_collected() {
