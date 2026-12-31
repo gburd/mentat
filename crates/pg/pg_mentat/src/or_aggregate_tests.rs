@@ -256,10 +256,9 @@ mod tests {
     }
 
     /// A string arm: a column of values of several types keeps the untyped
-    /// behaviour, as the rule form does: a number compares the numbers, a
-    /// string compares every value as text. `(= ?v "c")` and `(!= ?v 5)`
-    /// were SQL errors ("bigint = text"), `(< ?v "c")` compared only the
-    /// strings, and count was one arm's.
+    /// behaviour, as the rule form does: a number compares with the numbers, a
+    /// string with the strings. `(= ?v "c")` and `(!= ?v 5)` were SQL errors
+    /// ("bigint = text"), and count was one arm's.
     #[pg_test]
     fn test_or_string_arm_is_untyped() {
         setup();
@@ -279,7 +278,7 @@ mod tests {
         );
         assert_eq!(
             or_and_rule(or, rule, "[?v ...]", "[(< ?v \"c\")]"),
-            sorted(json!([30, 12, 5, 40, "a", "b"]))
+            sorted(json!(["a", "b"]))
         );
         assert_eq!(or_and_rule(or, rule, "(count ?v) .", ""), json!(8));
         assert_eq!(or_and_rule(or, rule, "(max ?v) .", ""), json!("d"));

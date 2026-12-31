@@ -642,6 +642,22 @@ pub fn pull_many(store: &str, pattern: &str, entity_ids: Vec<i64>) -> Result<Jso
     Ok(JsonB(serde_json::Value::Array(results)))
 }
 
+/// The maps of a find-pull: `pattern` on each of `ids`, on the query's basis.
+pub(crate) fn pull_for_find(
+    store: &str,
+    pattern: &str,
+    ids: &[i64],
+    (as_of, since): (Option<i64>, Option<i64>),
+    _tagged: bool,
+) -> Result<Vec<serde_json::Value>, PullError> {
+    let basis = (as_of.is_some() || since.is_some()).then_some(PullBasis { as_of, since });
+    with_basis(basis, || {
+        ids.iter()
+            .map(|id| pull(store, pattern, *id).map(|m| m.0))
+            .collect()
+    })
+}
+
 /// Batched pull for simple attribute-only patterns.
 ///
 /// Fetches all requested attributes for all entities in a single SQL query

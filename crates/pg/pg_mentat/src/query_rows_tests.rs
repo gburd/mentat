@@ -166,7 +166,7 @@ mod tests {
         Spi::run("SET LOCAL max_parallel_workers_per_gather = 0").expect("guc");
         Spi::run("SET LOCAL enable_hashagg = off").expect("guc");
         let err = error_of(
-            "SELECT edn_q('[:find ?a ?b :where [?a :qr/s ?x] [?b :qr/s ?y]]', '{\"limit\": 1}')",
+            "SELECT edn_q('[:find ?x ?y :where [?a :qr/s ?x] [?b :qr/s ?y]]', '{\"limit\": 1}')",
         );
         assert!(err.contains("mentat.temp_file_limit = 64kB"), "{err}");
         assert!(

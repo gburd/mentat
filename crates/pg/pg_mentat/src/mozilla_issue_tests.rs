@@ -922,7 +922,7 @@ mod tests {
                 assert_eq!(r["result"], want, "{agg} {attr} tuple: {r}");
                 let r = q(&format!("[:find ({agg} ?v) :where [_ {attr} ?v]]"));
                 let want = if count {
-                    serde_json::json!(0)
+                    serde_json::json!([[0]])
                 } else {
                     empty.clone()
                 };

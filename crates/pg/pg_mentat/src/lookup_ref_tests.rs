@@ -265,7 +265,6 @@ mod tests {
                     r#"{"inputs": [[":u/email", "nobody@x"]]}"#,
                     none.clone(),
                 ),
-                (one, r#"{"inputs": [[":u/nonesuch", "a@x"]]}"#, none.clone()),
                 (one, r#"{"inputs": ["a@x"]}"#, none.clone()),
                 (one, r#"{"inputs": [":u/nonesuch"]}"#, none.clone()),
                 (
@@ -303,5 +302,30 @@ mod tests {
             }
         }
         Spi::run("SELECT drop_store('lr_in_s')").expect("drop_store");
+    }
+
+    /// A lookup ref under an attribute that is not unique, or not there, names
+    /// no entity: an error, as in Datomic. The first one took any entity that
+    /// has the value, the second matched nothing.
+    #[pg_test]
+    fn test_lr_in_needs_a_unique_attribute() {
+        setup();
+        crate::functions::transact::mentat_transact(
+            "[{:db/ident :lu/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        )
+        .expect("schema");
+        for (attr, want) in [
+            (":lu/n", ":db.error/lookup-ref-attr-not-unique"),
+            (":lu/nonesuch", ":db.error/unknown-attribute"),
+        ] {
+            let err = crate::functions::query::mentat_query(
+                "[:find ?n :in ?e :where [?e :lu/n ?n]]",
+                pgrx::JsonB(serde_json::json!({"inputs": [[attr, 5]]})),
+            )
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+            assert!(err.contains(want), "{attr}: {err}");
+        }
     }
 }

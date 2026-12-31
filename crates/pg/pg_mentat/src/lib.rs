@@ -873,6 +873,8 @@ mod ref_graph_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod regression_tests;
 #[cfg(any(test, feature = "pg_test"))]
+mod result_type_tests;
+#[cfg(any(test, feature = "pg_test"))]
 mod retraction_tests;
 #[cfg(any(test, feature = "pg_test"))]
 mod rule_value_tests;
@@ -2051,7 +2053,9 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&result.expect("Query returned NULL"))
             .expect("Failed to parse JSON");
 
-        let count = json["result"].as_i64().expect("Count should be integer");
+        let count = json["result"][0][0]
+            .as_i64()
+            .expect("Count should be integer");
         assert_eq!(count, 1, "Only Alice should exist at tx1");
 
         let result = Spi::get_one::<String>(&format!(
@@ -2066,7 +2070,9 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&result.expect("Query returned NULL"))
             .expect("Failed to parse JSON");
 
-        let count = json["result"].as_i64().expect("Count should be integer");
+        let count = json["result"][0][0]
+            .as_i64()
+            .expect("Count should be integer");
         assert_eq!(count, 2, "Both Alice and Bob should exist at tx3");
     }
 
