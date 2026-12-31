@@ -137,6 +137,10 @@ pub struct ConjoiningClauses {
     /// A data source used to generate an alias for a table -- e.g., from "datoms" to "datoms123".
     alias_counter: RcCounter,
 
+    /// The same for computed tables.  Shared with nested CCs, because a `not` body refers to the
+    /// enclosing query's computed tables by alias.
+    computed_counter: RcCounter,
+
     /// A vector of source/alias pairs used to construct a SQL `FROM` list.
     pub from: Vec<SourceAlias>,
 
@@ -173,9 +177,19 @@ pub struct ConjoiningClauses {
     /// Usually that state should be represented by `ValueTypeSet::Any`.
     pub known_types: BTreeMap<Variable, ValueTypeSet>,
 
+    /// Types that a variable has by one clause and can't have because of an `or-join`, if any.  A
+    /// comparison that needs one of them has no rows, but it isn't an error.  It isn't one either
+    /// if a local variable of the `or-join` has the same name: that is easy to mix up.
+    ruled_out_types: BTreeMap<Variable, ValueTypeSet>,
+
     /// A mapping, similar to `column_bindings`, but used to pull type tags out of the store at runtime.
     /// If a var isn't unit in `known_types`, it should be present here.
     pub extracted_types: BTreeMap<Variable, QualifiedAlias>,
+
+    /// The value columns bound to a variable whose type varies by row: the value of a pattern with
+    /// no known attribute, or an `or` over values of several types.  Every other bound column has
+    /// one type, which is then the variable's.  See `expand_column_bindings`.
+    untyped_columns: Vec<QualifiedAlias>,
 
     /// Map of variables to the set of type requirements we have for them.
     required_types: BTreeMap<Variable, ValueTypeSet>,
@@ -279,6 +293,7 @@ impl Default for ConjoiningClauses {
         ConjoiningClauses {
             empty_because: None,
             alias_counter: RcCounter::new(),
+            computed_counter: RcCounter::new(),
             from: vec![],
             computed_tables: vec![],
             wheres: ColumnIntersection::default(),
@@ -287,7 +302,9 @@ impl Default for ConjoiningClauses {
             column_bindings: BTreeMap::new(),
             value_bindings: BTreeMap::new(),
             known_types: BTreeMap::new(),
+            ruled_out_types: BTreeMap::new(),
             extracted_types: BTreeMap::new(),
+            untyped_columns: vec![],
             temporal: None,
             value_filtered_attributes: BTreeSet::new(),
         }
@@ -379,10 +396,12 @@ impl ConjoiningClauses {
     fn make_receptacle(&self) -> ConjoiningClauses {
         ConjoiningClauses {
             alias_counter: self.alias_counter.clone(),
+            computed_counter: self.computed_counter.clone(),
             empty_because: self.empty_because.clone(),
             input_variables: self.input_variables.clone(),
             value_bindings: self.value_bindings.clone(),
             known_types: self.known_types.clone(),
+            ruled_out_types: self.ruled_out_types.clone(),
             extracted_types: self.extracted_types.clone(),
             required_types: self.required_types.clone(),
             temporal: self.temporal,
@@ -395,10 +414,12 @@ impl ConjoiningClauses {
     fn use_as_template(&self, vars: &BTreeSet<Variable>) -> ConjoiningClauses {
         ConjoiningClauses {
             alias_counter: self.alias_counter.clone(),
+            computed_counter: self.computed_counter.clone(),
             empty_because: self.empty_because.clone(),
             input_variables: self.input_variables.intersection(vars).cloned().collect(),
             value_bindings: self.value_bindings.with_intersected_keys(vars),
             known_types: self.known_types.with_intersected_keys(vars),
+            ruled_out_types: self.ruled_out_types.with_intersected_keys(vars),
             extracted_types: self.extracted_types.with_intersected_keys(vars),
             required_types: self.required_types.with_intersected_keys(vars),
             temporal: self.temporal,
@@ -422,13 +443,6 @@ impl ConjoiningClauses {
                     QueryValue::TypedValue(value.clone()),
                 ));
             }
-        }
-
-        // Are we also trying to figure out the type of the value when the query runs?
-        // If so, constrain that!
-        if let Some(qa) = self.extracted_types.get(var) {
-            self.wheres
-                .add_intersection(ColumnConstraint::has_unit_type(qa.0.clone(), vt));
         }
 
         // Finally, store the binding for future use.
@@ -496,6 +510,14 @@ impl ConjoiningClauses {
                 }
 
                 Column::Transactions(_) => {
+                    let alias = QualifiedAlias(table.clone(), column.clone());
+                    if alias.for_associated_type_tag().is_some() {
+                        self.wheres
+                            .add_intersection(ColumnConstraint::has_unit_type(
+                                alias,
+                                bound_val.value_type(),
+                            ));
+                    }
                     self.constrain_column_to_constant(table, column, bound_val);
                 }
 
@@ -608,11 +630,19 @@ impl ConjoiningClauses {
         self.constrain_column_to_entity(table, DatomsColumn::Attribute, attribute)
     }
 
-    pub(crate) fn constrain_value_to_numeric(&mut self, table: TableAlias, value: i64) {
+    /// An integer as the value of an unknown attribute: a long, or an entity.  Instants and
+    /// booleans are stored as integers too, and SQLite takes 5 for equal to 5.0.
+    fn constrain_value_to_integer(&mut self, column: QualifiedAlias, value: i64) {
         self.wheres.add_intersection(ColumnConstraint::Equals(
-            QualifiedAlias(table, Column::Fixed(DatomsColumn::Value)),
-            QueryValue::PrimitiveLong(value),
-        ))
+            column.clone(),
+            QueryValue::TypedValue(TypedValue::Long(value)),
+        ));
+        let mut value_types = ValueTypeSet::of_one(ValueType::Long);
+        value_types.insert(ValueType::Ref);
+        self.wheres.add_intersection(ColumnConstraint::HasTypes {
+            value: column,
+            value_types,
+        });
     }
 
     /// Mark the given value as a long.
@@ -704,41 +734,6 @@ impl ConjoiningClauses {
             }
         };
         self.mark_known_empty(empty_because);
-    }
-
-    /// Like `constrain_var_to_type` but in reverse: this expands the set of types
-    /// with which a variable is associated.
-    ///
-    /// N.B.,: if we ever call `broaden_types` after `empty_because` has been set, we might
-    /// actually move from a state in which a variable can have no type to one that can
-    /// yield results! We never do so at present -- we carefully set-union types before we
-    /// set-intersect them -- but this is worth bearing in mind.
-    pub(crate) fn broaden_types(&mut self, additional_types: BTreeMap<Variable, ValueTypeSet>) {
-        for (var, new_types) in additional_types {
-            match self.known_types.entry(var) {
-                Entry::Vacant(e) => {
-                    if new_types.is_unit() {
-                        self.extracted_types.remove(e.key());
-                    }
-                    e.insert(new_types);
-                }
-                Entry::Occupied(mut e) => {
-                    let new;
-                    // Scoped borrow of `e`.
-                    {
-                        let existing_types = e.get();
-                        if existing_types.is_empty() &&  // The set is empty: no types are possible.
-                           self.empty_because.is_some()
-                        {
-                            panic!("Uh oh: we failed this pattern, probably because {:?} couldn't match, but now we're broadening its type.",
-                                   e.key());
-                        }
-                        new = existing_types.union(new_types);
-                    }
-                    e.insert(new);
-                }
-            }
-        }
     }
 
     /// Restrict the known types for `var` to intersect with `types`.
@@ -846,6 +841,32 @@ impl ConjoiningClauses {
         }
     }
 
+    /// The log table for a pattern on the history, with the text of its value if that can be a
+    /// fulltext one: the log itself has a rowid there.
+    fn history_table(
+        &self,
+        schema: &Schema,
+        attribute: Option<&Attribute>,
+        value: &EvolvedValuePlace,
+    ) -> DatomsTable {
+        let text = match value {
+            EvolvedValuePlace::Variable(ref v) => {
+                self.known_type_set(v).contains(ValueType::String)
+            }
+            EvolvedValuePlace::Value(TypedValue::String(_)) => true,
+            _ => false,
+        };
+        let fulltext = match attribute {
+            Some(attribute) => attribute.fulltext,
+            None => schema.attribute_map.values().any(|a| a.fulltext),
+        };
+        if text && fulltext {
+            DatomsTable::AllTransactions
+        } else {
+            DatomsTable::Transactions
+        }
+    }
+
     fn table_for_unknown_attribute(
         &self,
         value: &EvolvedValuePlace,
@@ -937,7 +958,9 @@ impl ConjoiningClauses {
 
     pub(crate) fn next_alias_for_table(&mut self, table: DatomsTable) -> TableAlias {
         match table {
-            DatomsTable::Computed(u) => format!("{}{:02}", table.name(), u),
+            DatomsTable::Computed(_) => {
+                format!("{}{:02}", table.name(), self.computed_counter.next())
+            }
             _ => format!("{}{:02}", table.name(), self.alias_counter.next()),
         }
     }
@@ -1014,19 +1037,53 @@ impl ConjoiningClauses {
     ///    datoms12.e = datoms13.v
     ///    datoms12.e = datoms14.e
     /// ```
+    ///
+    /// Equal values of different types are different values: 1, 1.0, true, entity 1 and an instant
+    /// all compare equal in SQL.  So a column whose type varies by row must also have the
+    /// variable's type or, if that isn't known, the same type as the other columns.
     pub(crate) fn expand_column_bindings(&mut self) {
-        for cols in self.column_bindings.values() {
-            if cols.len() > 1 {
-                let primary = &cols[0];
-                let secondaries = cols.iter().skip(1);
-                for secondary in secondaries {
-                    // TODO: if both primary and secondary are .v, should we make sure
-                    // the type tag columns also match?
-                    // We don't do so in the ClojureScript version.
+        for (var, cols) in &self.column_bindings {
+            let primary = &cols[0];
+            for secondary in cols.iter().skip(1) {
+                self.wheres.add_intersection(ColumnConstraint::Equals(
+                    primary.clone(),
+                    QueryValue::Column(secondary.clone()),
+                ));
+            }
+
+            let mut untyped = cols.iter().filter(|c| self.untyped_columns.contains(c));
+            let types = match self.known_types.get(var) {
+                Some(types) => *types,
+                None => ValueTypeSet::any(),
+            };
+            if let (true, Some(value_type)) = (types.is_unit(), types.exemplar()) {
+                for column in untyped {
+                    self.wheres
+                        .add_intersection(ColumnConstraint::has_unit_type(
+                            column.clone(),
+                            value_type,
+                        ));
+                }
+                continue;
+            }
+            // The type isn't known, so no column has a fixed one.
+            let Some(first) = untyped.next() else {
+                continue;
+            };
+            for column in untyped {
+                if let (Some(left), Some(right)) = (first.type_tag(), column.type_tag()) {
                     self.wheres.add_intersection(ColumnConstraint::Equals(
-                        primary.clone(),
-                        QueryValue::Column(secondary.clone()),
+                        left,
+                        QueryValue::Column(right),
                     ));
+                }
+                // The other column may hold both, whatever this variable can be.
+                if types.contains(ValueType::Long) || types.contains(ValueType::Double) {
+                    self.wheres
+                        .add_intersection(ColumnConstraint::SameStorageClass(
+                            first.clone(),
+                            column.clone(),
+                        ));
                 }
             }
         }
@@ -1104,14 +1161,14 @@ impl ConjoiningClauses {
             // Update known types.
             self.narrow_types_for_var(var.clone(), types);
 
-            let qa = self
+            let value = self
                 .extracted_types
                 .get(&var)
+                .and_then(|tag| tag.tagged_value())
                 .ok_or_else(|| AlgebrizerError::UnboundVariable(var.name()))?;
             self.wheres.add_intersection(ColumnConstraint::HasTypes {
-                value: qa.0.clone(),
+                value,
                 value_types: types,
-                check_value: true,
             });
         }
 
@@ -1243,6 +1300,11 @@ impl ConjoiningClauses {
     // This is here, rather than in `lib.rs`, because it's recursive: `or` can contain `or`,
     // and so on.
     pub(crate) fn apply_clause(&mut self, known: Known, where_clause: WhereClause) -> Result<()> {
+        // Nothing can make an empty result fuller, and a variable this clause needs may be
+        // unbound only because the pattern that binds it was cut short.
+        if self.is_known_empty() {
+            return Ok(());
+        }
         match where_clause {
             WhereClause::Pattern(p) => {
                 reject_unsupported_pattern(&p)?;

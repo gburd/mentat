@@ -128,12 +128,50 @@ unsafe fn guard_host_file(ctx: Ctx, db_path: &str) -> Res<()> {
     Ok(())
 }
 
-fn same_file(a: &str, b: &str) -> bool {
+/// Decided from the names alone: opening the file and closing it again would already drop the
+/// host's locks on it.
+fn same_file(host: &str, db_path: &str) -> bool {
+    let db_path = uri_path(db_path);
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(host), std::fs::metadata(&*db_path)) {
+        use std::os::unix::fs::MetadataExt;
+        return (a.dev(), a.ino()) == (b.dev(), b.ino()); // a hard link too
+    }
     let norm = |p: &str| {
         let p = Path::new(p);
         p.canonicalize().or_else(|_| std::path::absolute(p))
     };
-    matches!((norm(a), norm(b)), (Ok(x), Ok(y)) if x == y)
+    matches!((norm(host), norm(&db_path)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// The path that SQLite opens for `name`, which can be a `file:` URI (sqlite.org/uri.html).
+fn uri_path(name: &str) -> std::borrow::Cow<'_, str> {
+    let Some(uri) = name.strip_prefix("file:") else {
+        return name.into();
+    };
+    // `file:///path` and `file://localhost/path`: skip the authority.
+    let path = match uri.strip_prefix("//") {
+        Some(rest) => &rest[rest.find('/').unwrap_or(rest.len())..],
+        None => uri,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let hex = |b: Option<&u8>| b.and_then(|&b| char::from(b).to_digit(16));
+    let (bytes, mut decoded, mut i) = (path.as_bytes(), vec![], 0);
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            // SQLite ignores the rest of the path.
+            (b'%', Some(0), Some(0)) => break,
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                i += 3;
+            }
+            (b, ..) => {
+                decoded.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned().into()
 }
 
 /// Run `f` (panic-safe) and hand its result to SQLite: text, NULL, or error.
@@ -492,6 +530,37 @@ mod tests {
         assert!(parse_opts(Some("{nope"))
             .unwrap_err()
             .contains("not valid JSON"));
+    }
+
+    #[test]
+    fn same_file_by_any_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        let host = path("the host.db");
+        std::fs::write(&host, "x").unwrap();
+        std::fs::write(path("other.db"), "x").unwrap();
+        std::fs::hard_link(&host, path("link.db")).unwrap();
+        let encoded = host.replace(' ', "%20");
+        for name in [
+            host.clone(),
+            path("./the host.db"),
+            path("link.db"),
+            format!("file:{host}"),
+            format!("file:{encoded}?mode=rwc&cache=private"),
+            format!("file://{encoded}#x"),
+            format!("file://localhost{encoded}"),
+            format!("file:{}", path("link.db")),
+            format!("file:{encoded}%00/other.db?mode=ro"),
+        ] {
+            assert!(same_file(&host, &name), "{name}");
+        }
+        for name in [
+            path("other.db"),
+            format!("file:{}", path("new.db")),
+            encoded,
+        ] {
+            assert!(!same_file(&host, &name), "{name}");
+        }
     }
 
     // #281: counts a store didn't take are JSON null.

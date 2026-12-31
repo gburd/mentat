@@ -25,10 +25,12 @@ use edn::query::{
 pub enum DatomsTable {
     Datoms,          // The non-fulltext datoms table.
     FulltextValues,  // The virtual table mapping IDs to strings.
+    FulltextHistory, // The same, with every string the store ever held.
     FulltextDatoms,  // The fulltext-datoms view.
     AllDatoms,       // Fulltext and non-fulltext datoms.
     Computed(usize), // A computed table, tracked elsewhere in the query.
     Transactions,    // The transactions table, which makes the tx-data log API efficient.
+    AllTransactions, // The same, with the text of a fulltext value as its value (see `RawValue`).
 }
 
 /// A source of rows that isn't a named table -- typically a subquery or union.
@@ -50,11 +52,12 @@ impl DatomsTable {
     pub fn name(&self) -> &'static str {
         match *self {
             DatomsTable::Datoms => "datoms",
-            DatomsTable::FulltextValues => "fulltext_values",
+            DatomsTable::FulltextValues | DatomsTable::FulltextHistory => "fulltext_values",
             DatomsTable::FulltextDatoms => "fulltext_datoms",
             DatomsTable::AllDatoms => "all_datoms",
             DatomsTable::Computed(_) => "c",
             DatomsTable::Transactions => "transactions",
+            DatomsTable::AllTransactions => "all_transactions",
         }
     }
 }
@@ -89,6 +92,8 @@ pub enum TransactionsColumn {
     Tx,
     Added,
     ValueTypeTag,
+    /// `AllTransactions` only: `v` as stored, a rowid for a fulltext value.
+    RawValue,
 }
 
 #[derive(PartialEq, Eq, Clone)]
@@ -220,6 +225,7 @@ impl TransactionsColumn {
             Tx => "tx",
             Added => "added",
             ValueTypeTag => "value_type_tag",
+            RawValue => "raw_v",
         }
     }
 
@@ -281,6 +287,32 @@ impl QualifiedAlias {
         }
         .map(|d| QualifiedAlias(self.0.clone(), d))
     }
+
+    /// The column with the type tag of this value column, which can be a computed table's.
+    pub fn type_tag(&self) -> Option<QualifiedAlias> {
+        match self.1 {
+            Column::Variable(VariableColumn::Variable(ref v)) => Some(QualifiedAlias::new(
+                self.0.clone(),
+                VariableColumn::VariableTypeTag(v.clone()),
+            )),
+            _ => self.for_associated_type_tag(),
+        }
+    }
+
+    /// The value column whose type tag this column is: the inverse of `type_tag`.
+    pub fn tagged_value(&self) -> Option<QualifiedAlias> {
+        let column = match self.1 {
+            Column::Fixed(DatomsColumn::ValueTypeTag) => DatomsColumn::Value.into(),
+            Column::Transactions(TransactionsColumn::ValueTypeTag) => {
+                TransactionsColumn::Value.into()
+            }
+            Column::Variable(VariableColumn::VariableTypeTag(ref v)) => {
+                VariableColumn::Variable(v.clone()).into()
+            }
+            _ => return None,
+        };
+        Some(QualifiedAlias(self.0.clone(), column))
+    }
 }
 
 #[derive(PartialEq, Eq, Clone)]
@@ -288,15 +320,16 @@ pub enum QueryValue {
     Column(QualifiedAlias),
     Entid(Entid),
     TypedValue(TypedValue),
-
-    // This is different: a numeric value can only apply to the 'v' column, and it implicitly
-    // constrains the `value_type_tag` column. For instance, a primitive long on `datoms00` of `5`
-    // cannot be a boolean, so `datoms00.value_type_tag` must be in the set `#{0, 4, 5}`.
-    // Note that `5 = 5.0` in SQLite, and we preserve that here.
+    /// A number that matches a ref, an instant, a long or a double.
+    #[deprecated(
+        since = "1.23.0",
+        note = "use `TypedValue`: values of different types are different"
+    )]
     PrimitiveLong(i64),
 }
 
 impl Debug for QueryValue {
+    #[allow(deprecated)]
     fn fmt(&self, f: &mut Formatter) -> ::std::fmt::Result {
         use self::QueryValue::*;
         match self {
@@ -453,21 +486,29 @@ pub enum ColumnConstraint {
         left: QueryValue,
         right: QueryValue,
     },
+    /// The value column holds one of `value_types`.
     HasTypes {
-        value: TableAlias,
+        value: QualifiedAlias,
         value_types: ValueTypeSet,
-        check_value: bool,
     },
+    /// Both value columns hold a long or both a double, which share a type tag and compare as
+    /// numbers in SQLite.
+    SameStorageClass(QualifiedAlias, QualifiedAlias),
     NotExists(ComputedTable),
-    Matches(QualifiedAlias, QueryValue),
+    /// The text of a row of `fulltext_values` matches the query. `value` is the column that holds
+    /// the text's rowid.
+    Matches {
+        text: QualifiedAlias,
+        value: QualifiedAlias,
+        query: QueryValue,
+    },
 }
 
 impl ColumnConstraint {
-    pub fn has_unit_type(value: TableAlias, value_type: ValueType) -> ColumnConstraint {
+    pub fn has_unit_type(value: QualifiedAlias, value_type: ValueType) -> ColumnConstraint {
         ColumnConstraint::HasTypes {
             value,
             value_types: ValueTypeSet::of_one(value_type),
-            check_value: false,
         }
     }
 }
@@ -568,7 +609,11 @@ impl Debug for ColumnConstraint {
                 ref right,
             } => write!(f, "{:?} {:?} {:?}", left, operator, right),
 
-            Matches(ref qa, ref thing) => write!(f, "{:?} MATCHES {:?}", qa, thing),
+            Matches {
+                ref text,
+                ref query,
+                ..
+            } => write!(f, "{:?} MATCHES {:?}", text, query),
 
             StringMatch {
                 op,
@@ -580,31 +625,9 @@ impl Debug for ColumnConstraint {
             HasTypes {
                 ref value,
                 ref value_types,
-                check_value,
-            } => {
-                // This is cludgey, but it's debug code.
-                write!(f, "(")?;
-                for value_type in value_types.iter() {
-                    write!(f, "({:?}.value_type_tag = {:?}", value, value_type)?;
-                    if *check_value && value_type == ValueType::Double
-                        || value_type == ValueType::Long
-                    {
-                        write!(
-                            f,
-                            " AND typeof({:?}) = '{:?}')",
-                            value,
-                            if value_type == ValueType::Double {
-                                "real"
-                            } else {
-                                "integer"
-                            }
-                        )?;
-                    } else {
-                        write!(f, ")")?;
-                    }
-                    write!(f, " OR ")?;
-                }
-                write!(f, "1)")
+            } => write!(f, "{:?} has types {:?}", value, value_types),
+            SameStorageClass(ref left, ref right) => {
+                write!(f, "typeof({:?}) = typeof({:?})", left, right)
             }
             NotExists(ref ct) => write!(f, "NOT EXISTS {:?}", ct),
         }

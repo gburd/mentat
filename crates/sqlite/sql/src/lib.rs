@@ -169,6 +169,17 @@ impl QueryBuilder for SQLiteQueryBuilder {
             Ref(entid) => self.push_sql(entid.to_string().as_str()),
             Boolean(v) => self.push_sql(if *v { "1" } else { "0" }),
             Long(v) => self.push_sql(v.to_string().as_str()),
+            // Rust prints these as `inf` and `NaN`, which SQL reads as column names.
+            Double(OrderedFloat(v)) if v.is_infinite() => {
+                let sign = if *v < 0.0 { "-" } else { "" };
+                let infinity = match self.dialect() {
+                    Dialect::Sqlite => "9e999",
+                    Dialect::DuckDb => "'infinity'::DOUBLE",
+                };
+                self.push_sql(&format!("({sign}{infinity})"));
+            }
+            // The transactor refuses NaN, so it matches nothing, as NULL does.
+            Double(OrderedFloat(v)) if v.is_nan() => self.push_sql("NULL"),
             Double(OrderedFloat(v)) => {
                 // Rust's floats print without a trailing '.' in some cases.
                 // https://github.com/rust-lang/rust/issues/30967

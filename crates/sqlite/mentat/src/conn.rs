@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 
 use std::sync::{Arc, Mutex};
 
+use std::time::{Duration, Instant};
+
 use rusqlite::TransactionBehavior;
 
 pub use core_traits::{Attribute, Entid, KnownEntid, StructuredMap, TypedValue, ValueType};
@@ -66,6 +68,12 @@ pub struct Conn {
     // TODO: maintain cache of query plans that could be shared across threads and invalidated when
     // the schema changes. #315.
     pub(crate) tx_observer_service: Mutex<TxObservationService>,
+
+    /// When to try `extend_fulltext_hashes` again, after it failed.
+    retry_fulltext_hashes: Option<Instant>,
+
+    /// Whether the last of the fulltext hashes was checked.
+    checked_fulltext_hashes: bool,
 }
 
 /// SQLite's `PRAGMA data_version`, paired with the connection it came from
@@ -92,6 +100,8 @@ impl Conn {
                 Default::default(),
             )),
             tx_observer_service: Mutex::new(TxObservationService::new()),
+            retry_fulltext_hashes: None,
+            checked_fulltext_hashes: false,
         }
     }
 
@@ -419,12 +429,32 @@ impl Conn {
         lookup_value_for_attribute(sqlite, known, entity, attribute)
     }
 
+    /// Best effort: texts are found without the hashes too, only slower.  On a full disk or in a
+    /// file that can't be written, trying for each transaction would slow them all down.
+    fn extend_fulltext_hashes(&mut self, sqlite: &rusqlite::Connection) {
+        if self
+            .retry_fulltext_hashes
+            .is_some_and(|t| Instant::now() < t)
+        {
+            return;
+        }
+        self.retry_fulltext_hashes = None;
+        let check = !std::mem::replace(&mut self.checked_fulltext_hashes, true);
+        if let Err(e) = db::extend_fulltext_hashes(sqlite, check) {
+            log::debug!("extend_fulltext_hashes: {e}");
+            self.retry_fulltext_hashes = Some(Instant::now() + Duration::from_secs(60));
+        }
+    }
+
     /// Take a SQLite transaction.
     fn begin_transaction_with_behavior<'m, 'conn>(
         &'m mut self,
         sqlite: &'conn mut rusqlite::Connection,
         behavior: TransactionBehavior,
     ) -> Result<InProgress<'m, 'conn>> {
+        if let TransactionBehavior::Immediate = behavior {
+            self.extend_fulltext_hashes(sqlite);
+        }
         let tx = sqlite.transaction_with_behavior(behavior)?;
         self.refresh_if_stale(&tx)?;
         let (current_generation, current_partition_map, current_schema, cache_cow) = {
@@ -445,7 +475,7 @@ impl Conn {
             transaction: tx,
             generation: current_generation,
             partition_map: current_partition_map,
-            schema: (*current_schema).clone(),
+            schema: current_schema,
             cache: InProgressSQLiteAttributeCache::from_cache(cache_cow),
             use_caching: true,
             tx_observer: &self.tx_observer_service,

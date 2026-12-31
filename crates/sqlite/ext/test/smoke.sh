@@ -156,6 +156,7 @@ expect_err "SELECT edn_q('$DB', '[:find ?n :where', '{}');" "edn_q:"
 expect_err "SELECT edn_pull('$DB', '[*]] :where [(x)]', 1);" "must be an EDN vector"
 expect_err "SELECT edn_pull('$DB', '[*]', 'x');" "entity must be an INTEGER"
 expect_err "SELECT edn_t('$HOST', '[]');" "host's own database"
+expect_err "SELECT edn_t('file:$HOST', '[]');" "host's own database"
 # SQLITE_DIRECTONLY: not callable from a view (untrusted-schema defence).
 expect_err "CREATE VIEW vv AS SELECT edn_q('$DB', '[:find ?e :where [?e _ _]]', '{}') AS r; SELECT * FROM vv;" "unsafe use of edn_q"
 

@@ -502,10 +502,7 @@ pub(crate) fn project_elements<'a, I: IntoIterator<Item = &'a Element>>(
         .zip(::std::iter::repeat(false));
 
     for (var, group) in vars.chain(corresponds) {
-        if query.cc.is_value_bound(&var) {
-            continue;
-        }
-
+        // A constant is grouped by too: without a GROUP BY, an aggregate over no rows is a row.
         if group {
             // The GROUP BY goes outside, but it needs every variable and type tag to be
             // projected from inside. Collect in both directions here.

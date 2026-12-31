@@ -1020,14 +1020,9 @@ impl AttributeCaches {
         attribute: Entid,
         entid: Entid,
     ) -> Option<Option<&TypedValue>> {
-        if let Some(Some(tv)) = self
-            .value_pairs(schema, attribute)
+        self.value_pairs(schema, attribute)
             .and_then(|c| c.get(&entid))
-        {
-            Some(Some(tv))
-        } else {
-            None
-        }
+            .map(|v| v.as_ref())
     }
 }
 
@@ -1670,8 +1665,9 @@ impl SQLiteAttributeCache {
 pub struct InProgressSQLiteAttributeCache {
     inner: Arc<AttributeCaches>,
     pub overlay: AttributeCaches,
-    unregistered_forward: BTreeSet<Entid>,
-    unregistered_reverse: BTreeSet<Entid>,
+    /// Attributes whose old values are out of date, since nothing follows what transactions do to
+    /// an attribute that isn't cached.  They aren't in `inner`, and `commit_to` drops them too.
+    unregistered: BTreeSet<Entid>,
 }
 
 impl InProgressSQLiteAttributeCache {
@@ -1680,8 +1676,51 @@ impl InProgressSQLiteAttributeCache {
         InProgressSQLiteAttributeCache {
             inner: inner.inner,
             overlay,
-            unregistered_forward: Default::default(),
-            unregistered_reverse: Default::default(),
+            unregistered: Default::default(),
+        }
+    }
+
+    /// Follow a schema change.  Values are held by the attribute's cardinality and uniqueness, so
+    /// a cached attribute that changed is read again, and one that is gone is dropped.
+    pub fn schema_changed(&mut self, old: &Schema, new: &Schema, sqlite: &rusqlite::Connection) {
+        for a in self.cached_attributes() {
+            if old.attribute_for_entid(a) != new.attribute_for_entid(a) {
+                self.reread(a, new, sqlite);
+            }
+        }
+    }
+
+    /// Follow a rollback of a part of the transaction, which any cached value may be from.
+    pub fn rolled_back(&mut self, schema: &Schema, sqlite: &rusqlite::Connection) {
+        for a in self.cached_attributes() {
+            self.reread(a, schema, sqlite);
+        }
+    }
+
+    fn cached_attributes(&self) -> BTreeSet<Entid> {
+        [&*self.inner, &self.overlay]
+            .into_iter()
+            .flat_map(|c| [&c.forward_cached_attributes, &c.reverse_cached_attributes])
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    fn reread(&mut self, a: Entid, schema: &Schema, sqlite: &rusqlite::Connection) {
+        let forward = self.is_attribute_cached_forward(a);
+        let reverse = self.is_attribute_cached_reverse(a);
+        self.unregister(a);
+        let exists = schema.attribute_for_entid(a).is_some();
+        let read = match (exists, forward, reverse) {
+            (true, true, true) => self.register(schema, sqlite, a),
+            (true, true, false) => self.register_forward(schema, sqlite, a),
+            (true, false, true) => self.register_reverse(schema, sqlite, a),
+            _ => Ok(()),
+        };
+        // An attribute that isn't cached is read from the store, so this loses only speed.
+        if let Err(e) = read {
+            log::warn!("dropped attribute {a} from the cache: {e}");
+            self.unregister(a);
         }
     }
 
@@ -1705,7 +1744,6 @@ impl InProgressSQLiteAttributeCache {
             return Ok(());
         }
 
-        self.unregistered_forward.remove(&a);
         self.overlay.forward_cached_attributes.insert(a);
         self.overlay.repopulate(schema, sqlite, a)
     }
@@ -1730,7 +1768,6 @@ impl InProgressSQLiteAttributeCache {
             return Ok(());
         }
 
-        self.unregistered_reverse.remove(&a);
         self.overlay.reverse_cached_attributes.insert(a);
         self.overlay.repopulate(schema, sqlite, a)
     }
@@ -1759,8 +1796,6 @@ impl InProgressSQLiteAttributeCache {
             return Ok(());
         }
 
-        self.unregistered_forward.remove(&a);
-        self.unregistered_reverse.remove(&a);
         if !reverse_done {
             self.overlay.reverse_cached_attributes.insert(a);
         }
@@ -1777,16 +1812,17 @@ impl InProgressSQLiteAttributeCache {
     {
         let a = attribute.into();
         self.overlay.unregister_attribute(a);
-        self.unregistered_forward.insert(a);
-        self.unregistered_reverse.insert(a);
+        // This copies the cache if the `Conn` holds it, so only if there is something to drop.
+        if self.inner.is_attribute_cached_forward(a) || self.inner.is_attribute_cached_reverse(a) {
+            Arc::make_mut(&mut self.inner).unregister_attribute(a);
+        }
+        self.unregistered.insert(a);
     }
 
     pub fn unregister_all(&mut self) {
+        self.unregistered.extend(self.cached_attributes());
         self.overlay.unregister_all_attributes();
-        self.unregistered_forward
-            .extend(self.inner.forward_cached_attributes.iter().cloned());
-        self.unregistered_reverse
-            .extend(self.inner.reverse_cached_attributes.iter().cloned());
+        self.inner = Default::default();
     }
 }
 
@@ -1807,16 +1843,12 @@ impl CachedAttributes for InProgressSQLiteAttributeCache {
         attribute: Entid,
         entid: Entid,
     ) -> Option<&Vec<TypedValue>> {
-        if self.unregistered_forward.contains(&attribute) {
-            None
-        } else {
-            // If it was present in `inner` but the values were deleted, there will be an empty
-            // array in `overlay` -- `Some(vec![])` -- and we won't fall through.
-            // We can safely use `or_else`.
-            self.overlay
-                .get_values_for_entid(schema, attribute, entid)
-                .or_else(|| self.inner.get_values_for_entid(schema, attribute, entid))
-        }
+        // If it was present in `inner` but the values were deleted, there will be an empty
+        // array in `overlay` -- `Some(vec![])` -- and we won't fall through.
+        // We can safely use `or_else`.
+        self.overlay
+            .get_values_for_entid(schema, attribute, entid)
+            .or_else(|| self.inner.get_values_for_entid(schema, attribute, entid))
     }
 
     fn get_value_for_entid(
@@ -1825,59 +1857,30 @@ impl CachedAttributes for InProgressSQLiteAttributeCache {
         attribute: Entid,
         entid: Entid,
     ) -> Option<&TypedValue> {
-        if self.unregistered_forward.contains(&attribute) {
-            None
-        } else {
-            // If it was present in `inner` but the value was deleted, there will be `Some(None)`
-            // in `overlay`, and we won't fall through.
-            // We can safely use `or_else`.
-            match self
-                .overlay
-                .get_value_for_entid_if_present(schema, attribute, entid)
-            {
-                Some(present) => present,
-                None => self.inner.get_value_for_entid(schema, attribute, entid),
-            }
+        // If it was present in `inner` but the value was deleted, there will be `Some(None)`
+        // in `overlay`, and we won't fall through.
+        // We can safely use `or_else`.
+        match self
+            .overlay
+            .get_value_for_entid_if_present(schema, attribute, entid)
+        {
+            Some(present) => present,
+            None => self.inner.get_value_for_entid(schema, attribute, entid),
         }
     }
 
     fn is_attribute_cached_reverse(&self, attribute: Entid) -> bool {
-        !self.unregistered_reverse.contains(&attribute)
-            && (self.inner.reverse_cached_attributes.contains(&attribute)
-                || self.overlay.reverse_cached_attributes.contains(&attribute))
+        self.inner.is_attribute_cached_reverse(attribute)
+            || self.overlay.is_attribute_cached_reverse(attribute)
     }
 
     fn is_attribute_cached_forward(&self, attribute: Entid) -> bool {
-        !self.unregistered_forward.contains(&attribute)
-            && (self.inner.forward_cached_attributes.contains(&attribute)
-                || self.overlay.forward_cached_attributes.contains(&attribute))
+        self.inner.is_attribute_cached_forward(attribute)
+            || self.overlay.is_attribute_cached_forward(attribute)
     }
 
     fn has_cached_attributes(&self) -> bool {
-        // If we've added any, we're definitely not empty.
-        if self.overlay.has_cached_attributes() {
-            return true;
-        }
-
-        // If we haven't removed any, pass through to inner.
-        if self.unregistered_forward.is_empty() && self.unregistered_reverse.is_empty() {
-            return self.inner.has_cached_attributes();
-        }
-
-        // Otherwise, we need to check whether we've removed anything that was cached.
-        if self
-            .inner
-            .forward_cached_attributes
-            .iter()
-            .any(|a| !self.unregistered_forward.contains(a))
-        {
-            return true;
-        }
-
-        self.inner
-            .reverse_cached_attributes
-            .iter()
-            .any(|a| !self.unregistered_reverse.contains(a))
+        self.overlay.has_cached_attributes() || self.inner.has_cached_attributes()
     }
 
     fn get_entids_for_value(
@@ -1885,29 +1888,21 @@ impl CachedAttributes for InProgressSQLiteAttributeCache {
         attribute: Entid,
         value: &TypedValue,
     ) -> Option<&BTreeSet<Entid>> {
-        if self.unregistered_reverse.contains(&attribute) {
-            None
-        } else {
-            self.overlay
-                .get_entids_for_value(attribute, value)
-                .or_else(|| self.inner.get_entids_for_value(attribute, value))
-        }
+        self.overlay
+            .get_entids_for_value(attribute, value)
+            .or_else(|| self.inner.get_entids_for_value(attribute, value))
     }
 
     fn get_entid_for_value(&self, attribute: Entid, value: &TypedValue) -> Option<Entid> {
-        if self.unregistered_reverse.contains(&attribute) {
-            None
-        } else {
-            // If it was present in `inner` but the value was deleted, there will be `Some(None)`
-            // in `overlay`, and we won't fall through.
-            // We can safely use `or_else`.
-            match self
-                .overlay
-                .get_entid_for_value_if_present(attribute, value)
-            {
-                Some(present) => present,
-                None => self.inner.get_entid_for_value(attribute, value),
-            }
+        // If it was present in `inner` but the value was deleted, there will be `Some(None)`
+        // in `overlay`, and we won't fall through.
+        // We can safely use `or_else`.
+        match self
+            .overlay
+            .get_entid_for_value_if_present(attribute, value)
+        {
+            Some(present) => present,
+            None => self.inner.get_entid_for_value(attribute, value),
         }
     }
 }
@@ -1950,33 +1945,17 @@ impl InProgressSQLiteAttributeCache {
             return Ok(());
         }
 
-        // If we have exclusive write access to the destination cache, update it in place.
-        // Because the `Conn` also contains an `Arc`, this will ordinarily never be the case.
-        // In order to hit this code block, we need to eliminate our reference… do so by dropping
-        // our copy of the `Arc`.
+        // Drop our copy of the `Arc`, so that the destination is updated in place unless a caller
+        // still holds the cache (`Conn::current_cache`), who then keeps the old values.
         ::std::mem::drop(self.inner);
-        if let Some(dest) = Arc::get_mut(&mut destination.inner) {
-            // Yeah, we unregister in both directions. The only way
-            // `unregistered_forward` won't be the same as `unregistered_reverse` is if
-            // our `overlay` added one direction back in.
-            for unregistered in self.unregistered_forward.union(&self.unregistered_reverse) {
-                dest.unregister_attribute(*unregistered);
-            }
-
-            // Now replace each attribute's entry with `overlay`.
-            dest.absorb(self.overlay);
-            return Ok(());
+        let dest = Arc::make_mut(&mut destination.inner);
+        for a in &self.unregistered {
+            dest.unregister_attribute(*a);
         }
 
-        // If we don't have exclusive access, we'd need to populate `self.overlay` with
-        // whatever we didn't overwrite and then shim it into `destination`. That merge
-        // isn't implemented because a shared destination cache does not currently occur
-        // (the `Conn` holds the only other `Arc`, and we've dropped ours). Return a typed
-        // error rather than panicking if that ever changes.
-        // TODO: implement the merge, then `destination.inner = Arc::new(self.overlay)`.
-        bail!(DbErrorKind::NotYetImplemented(
-            "merging an attribute cache into a shared destination cache".to_string()
-        ))
+        // Now replace each attribute's entry with `overlay`.
+        dest.absorb(self.overlay);
+        Ok(())
     }
 }
 
@@ -2005,6 +1984,10 @@ impl<'a> InProgressCacheTransactWatcher<'a> {
 }
 
 impl TransactWatcher for InProgressCacheTransactWatcher<'_> {
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
     fn datom(&mut self, op: OpType, e: Entid, a: Entid, v: &TypedValue) {
         if !self.active {
             return;

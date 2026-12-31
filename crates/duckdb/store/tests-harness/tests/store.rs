@@ -1065,3 +1065,122 @@ fn move_a_unique_value_in_one_transaction() {
     .expect("move");
     assert_eq!(holders("Jane"), vec![vec![c_.to_string()]]);
 }
+
+/// A tempid can't take an identity value released in the same transaction, and an upserting
+/// tempid keeps its other identity values, as on SQLite (crates/sqlite/mentat/tests/unique_move.rs).
+/// Both lost the value.
+#[test]
+fn identity_values_are_never_dropped() {
+    let c = Connection::open_in_memory().unwrap();
+    let s = seeded(&c);
+    s.transact(
+        "[{:db/ident :person/mail :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}]",
+    )
+    .unwrap();
+    let alice = |s: &DuckStore| q(s, r#"[:find ?e :where [?e :person/name "Alice"]]"#);
+    let before = alice(&s);
+    let e = &before[0][0];
+    for (tx, kind) in [
+        (
+            format!(
+                r#"[[:db/retract {e} :person/name "Alice"] {{:person/name "Alice" :person/age 1}}]"#
+            ),
+            "AddRetractConflict",
+        ),
+        (
+            format!(r#"[[:db/retractEntity {e}] {{:db/id "x" :person/name "Alice"}}]"#),
+            "AddRetractConflict",
+        ),
+        (
+            format!(r#"[[:db/add {e} :person/name "Al"] {{:person/name "Alice" :person/age 1}}]"#),
+            "CardinalityOneAddConflict",
+        ),
+    ] {
+        let err = s.transact(&tx).expect_err(&tx).to_string();
+        assert!(err.contains(kind), "{tx}: {err}");
+        assert_eq!(alice(&s), before, "{tx}");
+    }
+    s.transact(r#"[{:person/name "Alice" :person/mail "a@x"}]"#)
+        .unwrap();
+    assert_eq!(
+        q(&s, r#"[:find ?e :where [?e :person/mail "a@x"]]"#),
+        before
+    );
+}
+
+/// Tempids that assert one identity value are one entity, also when only one of them names an
+/// entity that exists, as on SQLite (crates/sqlite/mentat/tests/unique_move.rs).
+#[test]
+fn tempids_that_share_a_new_identity_value_are_one_entity() {
+    let c = Connection::open_in_memory().unwrap();
+    let s = seeded(&c);
+    s.transact(
+        "[{:db/ident :person/mail :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}]",
+    )
+    .unwrap();
+    let r = s
+        .transact(
+            r#"[{:db/id "y" :person/mail "a@x" :person/age 7}
+                {:db/id "x" :person/name "Alice" :person/mail "a@x"}]"#,
+        )
+        .unwrap();
+    let alice = q(&s, r#"[:find ?e :where [?e :person/name "Alice"] [?e :person/age 7]]"#);
+    assert_eq!(alice, vec![vec![r.tempids["y"].to_string()]]);
+    assert_eq!(r.tempids["x"], r.tempids["y"]);
+}
+
+/// One transaction can look up identity values of several types.
+#[test]
+fn identity_values_of_several_types() {
+    let c = Connection::open_in_memory().unwrap();
+    let s = seeded(&c);
+    s.transact(
+        r#"[{:db/ident :i/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity :db/index true}
+            {:db/ident :i/k :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity :db/index true}
+            {:db/ident :i/d :db/valueType :db.type/double :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity :db/index true}
+            {:db/ident :i/u :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one
+             :db/unique :db.unique/identity :db/index true}
+            {:db/ident :i/r :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}]"#,
+    )
+    .unwrap();
+    let all = r#"{:db/id "x" :person/name "Alice" :i/n 3 :i/k :k/a :i/d 3.0
+                  :i/u #uuid "11111111-1111-4111-8111-111111111111"}"#;
+    let x = s.transact(&format!("[{all}]")).unwrap().tempids["x"];
+    assert_eq!(s.transact(&format!("[{all}]")).unwrap().tempids["x"], x);
+    let r = s
+        .transact(
+            r#"[{:db/id "a" :i/n 3 :i/r [:person/name "Alice"]} {:db/id "b" :i/d 3.0}
+                {:db/id "c" :i/k :k/a} [:db/add [:i/n 3] :person/age 5]
+                {:db/id "d" :i/u #uuid "11111111-1111-4111-8111-111111111111"}
+                {:db/id "new" :i/n 4 :i/d 4.0}]"#,
+        )
+        .unwrap();
+    assert_eq!(["a", "b", "c", "d"].map(|t| r.tempids[t]), [x; 4]);
+    assert_ne!(r.tempids["new"], x);
+}
+
+/// A transaction that fails after its datoms are written (a unique attribute needs :db/index)
+/// leaves nothing, and its id goes to the next one.
+#[test]
+fn a_failed_transact_leaves_nothing_behind() {
+    let c = Connection::open_in_memory().unwrap();
+    let s = seeded(&c);
+    let ages = |s: &DuckStore| q(s, "[:find ?e ?a :where [?e :person/age ?a]]");
+    let (before, last) = (ages(&s), s.last_tx().unwrap());
+    s.transact(
+        r#"[{:person/name "Alice" :person/age 99}
+            {:db/ident :bad/one :db/unique :db.unique/value :db/valueType :db.type/string
+             :db/cardinality :db.cardinality/one}]"#,
+    )
+    .expect_err("invalid attribute");
+    assert_eq!((ages(&s), s.last_tx().unwrap()), (before, last));
+    let next = s
+        .transact(r#"[{:person/name "Alice" :person/age 31}]"#)
+        .unwrap();
+    assert_eq!(next.tx_id, last + 1);
+}

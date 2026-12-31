@@ -10,21 +10,17 @@
 
 #![allow(dead_code)]
 
-use db_traits::errors::ResultExt;
+use db_traits::errors::SqlResultExt;
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::iter::once;
 use std::ops::Range;
 use std::path::Path;
 
-use itertools;
-use itertools::Itertools;
 use rusqlite;
 use rusqlite::limits::Limit;
 use rusqlite::params_from_iter;
 use rusqlite::types::{ToSql, ToSqlOutput};
-use rusqlite::TransactionBehavior;
+use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::bootstrap;
 use crate::repeat_values;
@@ -36,7 +32,7 @@ use crate::entids;
 
 use core_traits::{attribute, Attribute, AttributeBitFlags, Entid, TypedValue, ValueType};
 
-use mentat_core::{AttributeMap, FromMicros, HasSchema, IdentMap, Schema, ToMicros, ValueRc};
+use mentat_core::{AttributeMap, FromMicros, HasSchema, IdentMap, SQLValueType, Schema, ToMicros};
 
 use db_traits::errors::{DbErrorKind, Result};
 
@@ -91,7 +87,6 @@ fn make_connection(
     conn.execute_batch(&format!(
         "
         {}
-        PRAGMA journal_mode=wal;
         PRAGMA wal_autocheckpoint=32;
         PRAGMA journal_size_limit=3145728;
         PRAGMA foreign_keys=ON;
@@ -103,7 +98,131 @@ fn make_connection(
         mmap_size()
     ))?;
 
+    // This changes the file, so not one that `ensure_current_version` will refuse.
+    let wal = match why_not_a_store(&conn) {
+        Ok(None) => use_wal(&conn),
+        r => r.map(|_| ()),
+    };
+    wal.map_err(explain_read_only)?;
     Ok(conn)
+}
+
+/// SQLite says "attempt to write a readonly database" of a store that is only being read, when it
+/// can't create the `-shm` file that WAL mode needs beside it.
+fn explain_read_only(e: rusqlite::Error) -> rusqlite::Error {
+    match e {
+        rusqlite::Error::SqliteFailure(code, message)
+            if code.code == rusqlite::ErrorCode::ReadOnly =>
+        {
+            let message = format!(
+                "{}: a store can only be opened, even to read it, where files can be created \
+                 beside it: make its directory writable, or copy the store to one that is",
+                message.unwrap_or_else(|| code.to_string())
+            );
+            rusqlite::Error::SqliteFailure(code, Some(message))
+        }
+        e => e,
+    }
+}
+
+/// Put the file in WAL mode. Two connections that switch a new file at once get "database is
+/// locked" without waiting (SQLite sees a deadlock), so try again for as long as rusqlite's
+/// default busy timeout.
+fn use_wal(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    let give_up = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match conn.query_row("PRAGMA journal_mode=wal", [], |_| Ok(())) {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && std::time::Instant::now() < give_up =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Why this file can't be opened as a store, if it holds something else: another application's
+/// database, or a store in a layout this version doesn't read. `None` for a store and for an
+/// empty file, which is about to become one.
+fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    // One statement, so one snapshot: another connection may be creating the store right now.
+    let mut version = 0;
+    let mut application: i32 = 0;
+    let mut tables: HashSet<String> = HashSet::new();
+    let mut views: Vec<String> = vec![];
+    let mut stmt = conn.prepare(
+        "SELECT v.user_version, a.application_id, t.type = 'table', t.name
+         FROM pragma_user_version AS v, pragma_application_id AS a LEFT JOIN sqlite_master AS t
+         ON t.type IN ('table', 'view') AND t.name NOT GLOB 'sqlite_*'",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        version = row.get(0)?;
+        application = row.get(1)?;
+        match (row.get(2)?, row.get::<_, Option<String>>(3)?) {
+            (Some(true), Some(name)) => {
+                tables.insert(name);
+            }
+            (_, name) => views.extend(name),
+        }
+    }
+    let has = |name: &str| tables.contains(name);
+    let path = conn.path().unwrap_or_default();
+    let has_names = has("datoms") && has("timelined_transactions");
+    let has_store = has_names
+        && conn.query_row(
+            "SELECT count(*) = 12 FROM
+                 (SELECT 1 FROM pragma_table_info('datoms')
+                   WHERE name IN ('e', 'a', 'v', 'tx', 'value_type_tag')
+                  UNION ALL
+                  SELECT 1 FROM pragma_table_info('timelined_transactions')
+                   WHERE name IN ('e', 'a', 'v', 'tx', 'added', 'value_type_tag', 'timeline'))",
+            [],
+            |row| row.get(0),
+        )?;
+    Ok(if version == 0 && has_store {
+        // SQLite's `.dump` leaves user_version out.
+        Some(format!(
+            "{path} has mentat's tables but no store version (PRAGMA user_version), as a store \
+             restored from an SQL dump does: set it to the version of the store that was dumped"
+        ))
+    } else if version == 0 {
+        let sign = if let Some(table) = tables.iter().min() {
+            Some(format!("it has a table \"{table}\""))
+        } else if let Some(view) = views.iter().min() {
+            Some(format!("it has a view \"{view}\""))
+        } else {
+            (application != 0).then(|| format!("application_id {application}"))
+        };
+        sign.map(|sign| {
+            format!(
+                "{path} is another application's database ({sign}), and mentat \
+                 doesn't add a store to one: give the store a file of its own"
+            )
+        })
+    } else if !has("datoms") || (has_names && !has_store) {
+        Some(format!(
+            "{path} is another application's database (user_version {version}, no mentat tables)"
+        ))
+    } else if version < 0 {
+        Some(format!(
+            "{path} has user_version {version}, which no mentat store has"
+        ))
+    } else if version > CURRENT_VERSION {
+        Some(format!(
+            "{path} was written by a newer mentat (store version {version}; this one reads up to \
+             {CURRENT_VERSION})"
+        ))
+    } else if !has_store {
+        Some(format!(
+            "{path} was written by Mozilla Mentat 0.10 or older, whose layout this version can't \
+             read or upgrade"
+        ))
+    } else {
+        None
+    })
 }
 
 /// WAL size (bytes) past which a writer tries to restart the log after commit:
@@ -224,7 +343,7 @@ pub const CURRENT_VERSION: i32 = 3;
 
 /// MIN_SQLITE_VERSION should be changed when there's a new minimum version of sqlite required
 /// for the project to work.
-const MIN_SQLITE_VERSION: i32 = 3_008_000;
+const MIN_SQLITE_VERSION: i32 = 3_009_000;
 
 const TRUE: &bool = &true;
 const FALSE: &bool = &false;
@@ -361,7 +480,7 @@ fn set_user_version(conn: &rusqlite::Connection, version: i32) -> Result<()> {
         &format!("PRAGMA user_version = {}", version),
         rusqlite::params![],
     )
-    .context(DbErrorKind::CouldNotSetVersionPragma)?;
+    .sql_context(DbErrorKind::CouldNotSetVersionPragma)?;
     Ok(())
 }
 
@@ -372,30 +491,40 @@ fn set_user_version(conn: &rusqlite::Connection, version: i32) -> Result<()> {
 fn get_user_version(conn: &rusqlite::Connection) -> Result<i32> {
     let v = conn
         .query_row("PRAGMA user_version", rusqlite::params![], |row| row.get(0))
-        .context(DbErrorKind::CouldNotGetVersionPragma)?;
+        .sql_context(DbErrorKind::CouldNotGetVersionPragma)?;
     Ok(v)
 }
 
-/// Do just enough work that either `create_current_version` or sync can populate the DB.
-pub fn create_empty_current_version(
-    conn: &mut rusqlite::Connection,
-) -> Result<(rusqlite::Transaction<'_>, DB)> {
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-
+/// The tables of a new store, for `create_current_version` to populate.
+fn create_tables(tx: &rusqlite::Transaction<'_>) -> Result<DB> {
     for statement in V1_STATEMENTS
         .iter()
         .chain(V2_STATEMENTS.iter())
         .chain(V3_STATEMENTS.iter())
+        .chain(FULLTEXT_HASHES.iter())
     {
         tx.execute(statement, rusqlite::params![])?;
     }
 
-    set_user_version(&tx, CURRENT_VERSION)?;
+    set_user_version(tx, CURRENT_VERSION)?;
 
     let bootstrap_schema = bootstrap::bootstrap_schema();
     let bootstrap_partition_map = bootstrap::bootstrap_partition_map();
 
-    Ok((tx, DB::new(bootstrap_partition_map, bootstrap_schema)))
+    Ok(DB::new(bootstrap_partition_map, bootstrap_schema))
+}
+
+/// Do just enough work that either `create_current_version` or sync can populate the DB.
+#[deprecated(
+    since = "1.23.0",
+    note = "use `create_current_version`, which also handles two connections creating a store at once"
+)]
+pub fn create_empty_current_version(
+    conn: &mut rusqlite::Connection,
+) -> Result<(rusqlite::Transaction<'_>, DB)> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    let db = create_tables(&tx)?;
+    Ok((tx, db))
 }
 
 /// Creates a partition map view for the main timeline based on partitions
@@ -428,7 +557,12 @@ fn create_current_partition_view(conn: &rusqlite::Connection) -> Result<()> {
 
 // TODO: rename "SQL" functions to align with "datoms" functions.
 pub fn create_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
-    let (tx, mut db) = create_empty_current_version(conn)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+    // Another connection may have created the store while this one waited for the lock.
+    if get_user_version(&tx)? != 0 {
+        return read_db(&tx);
+    }
+    let mut db = create_tables(&tx)?;
 
     // TODO: think more carefully about allocating new parts and bit-masking part ranges.
     // TODO: install these using bootstrap assertions.  It's tricky because the part ranges are implicit.
@@ -484,6 +618,9 @@ pub fn ensure_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
         panic!("Mentat requires at least sqlite {}", MIN_SQLITE_VERSION);
     }
 
+    if let Some(why) = why_not_a_store(conn)? {
+        bail!(DbErrorKind::NotAStore(why));
+    }
     let user_version = get_user_version(conn)?;
     match user_version {
         0 => create_current_version(conn),
@@ -491,7 +628,8 @@ pub fn ensure_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
             upgrade(conn)?;
             read_db(conn)
         }
-        CURRENT_VERSION => {
+        // CURRENT_VERSION: `why_not_a_store` refuses a newer one.
+        _ => {
             // Cheap when nothing is stale; best effort (a reader may lack the
             // write lock, e.g. while another connection is writing).
             if let Err(e) = refresh_value_index_stats(conn) {
@@ -499,12 +637,6 @@ pub fn ensure_current_version(conn: &mut rusqlite::Connection) -> Result<DB> {
             }
             read_db(conn)
         }
-
-        // TODO: support updating an existing store.
-        v => bail!(DbErrorKind::NotYetImplemented(format!(
-            "Opening databases with Mentat version: {}",
-            v
-        ))),
     }
 }
 
@@ -745,13 +877,6 @@ impl TypedSQLValue for TypedValue {
                         value_type_tag
                     )),
                 };
-                if u.is_nil() {
-                    // Rather than exposing Uuid's ParseError…
-                    bail!(DbErrorKind::BadSQLValuePair(
-                        SqlValue::Blob(x),
-                        value_type_tag
-                    ));
-                }
                 Ok(TypedValue::Uuid(u))
             }
             (13, SqlValue::Text(x)) => crate::to_keyword(&x).map(|k| k.into()),
@@ -1028,11 +1153,14 @@ pub trait MentatStoring {
     /// as the writes that allocated them.
     fn write_partition_map(&self, partition_map: &PartitionMap) -> Result<()>;
 
-    /// Metadata-related [e a v added] datoms committed in transaction `tx_id`.
+    /// Not called since 1.23.0: the transactor reads `resolved_metadata_assertions`. Here so that
+    /// a store that implements it still compiles.
     fn committed_metadata_assertions(
         &self,
-        tx_id: Entid,
-    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>>;
+        _tx_id: Entid,
+    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
+        self.resolved_metadata_assertions()
+    }
 
     /// Update the idents/schema materialized views (and per-attribute storage
     /// flags) after a transaction changed the schema.
@@ -1063,11 +1191,22 @@ pub trait MentatStoring {
         Ok(None)
     }
 
-    /// After `materialize_mentat_transaction`: the retractions in the last transaction that
-    /// matched no datom, as `(e, a, v)`. The transactor leaves them out of what it tells the
-    /// attribute caches and transaction observers (#362).
+    /// After `materialize_mentat_transaction`: the datoms the last transaction asserted and
+    /// retracted, as `(e, a, v, added)`, which the transactor tells the attribute caches and
+    /// transaction observers.
     ///
-    /// The default reports none, so every retraction is passed on, as before 1.18.0.
+    /// The default (for a store written before 1.23.0) reports `None`: they are then told every
+    /// term of the transaction, whether it changed anything or not.
+    #[allow(clippy::type_complexity)]
+    fn changed_datoms(&self) -> Result<Option<Vec<(Entid, Entid, TypedValue, bool)>>> {
+        Ok(None)
+    }
+
+    /// The retractions of the last materialized transaction that matched no datom.
+    #[deprecated(
+        since = "1.23.0",
+        note = "use `changed_datoms`, which has what did change"
+    )]
     fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
         Ok(Vec::new())
     }
@@ -1107,12 +1246,6 @@ impl MentatStoring for rusqlite::Transaction<'_> {
     fn write_partition_map(&self, partition_map: &PartitionMap) -> Result<()> {
         MentatStoring::write_partition_map(&**self, partition_map)
     }
-    fn committed_metadata_assertions(
-        &self,
-        tx_id: Entid,
-    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
-        MentatStoring::committed_metadata_assertions(&**self, tx_id)
-    }
     fn update_metadata(
         &self,
         old_schema: &Schema,
@@ -1133,6 +1266,11 @@ impl MentatStoring for rusqlite::Transaction<'_> {
     fn transaction_datom_counts(&self, tx_id: Entid) -> Result<Option<(usize, usize)>> {
         (**self).transaction_datom_counts(tx_id)
     }
+    fn changed_datoms(&self) -> Result<Option<Vec<(Entid, Entid, TypedValue, bool)>>> {
+        (**self).changed_datoms()
+    }
+
+    #[allow(deprecated)]
     fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
         (**self).unmatched_retractions()
     }
@@ -1164,7 +1302,7 @@ fn search(conn: &rusqlite::Connection) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(s)?;
     stmt.execute(rusqlite::params![])
-        .context(DbErrorKind::CouldNotSearch)?;
+        .sql_context(DbErrorKind::CouldNotSearch)?;
     Ok(())
 }
 
@@ -1188,7 +1326,7 @@ fn insert_transaction(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(s)?;
     stmt.execute([&tx])
-        .context(DbErrorKind::TxInsertFailedToAddMissingDatoms)?;
+        .sql_context(DbErrorKind::TxInsertFailedToAddMissingDatoms)?;
 
     let s = r#"
       INSERT INTO timelined_transactions (e, a, v, tx, added, value_type_tag)
@@ -1200,7 +1338,7 @@ fn insert_transaction(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(s)?;
     stmt.execute([&tx])
-        .context(DbErrorKind::TxInsertFailedToRetractDatoms)?;
+        .sql_context(DbErrorKind::TxInsertFailedToRetractDatoms)?;
 
     Ok(())
 }
@@ -1223,7 +1361,7 @@ fn update_datoms(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(s)?;
     stmt.execute(rusqlite::params![])
-        .context(DbErrorKind::DatomsUpdateFailedToRetract)?;
+        .sql_context(DbErrorKind::DatomsUpdateFailedToRetract)?;
 
     // Insert datoms that were added and not already present. We also must expand our bitfield into
     // flags.  Since Mentat follows Datomic and treats its input as a set, it is okay to transact
@@ -1249,129 +1387,412 @@ fn update_datoms(conn: &rusqlite::Connection, tx: Entid) -> Result<()> {
 
     let mut stmt = conn.prepare_cached(&s)?;
     stmt.execute([&tx])
-        .context(DbErrorKind::DatomsUpdateFailedToAdd)?;
+        .sql_context(DbErrorKind::DatomsUpdateFailedToAdd)?;
     Ok(())
 }
 
 /// The statement `resolve_avs` runs for `count` pairs, bound as
 /// (search_id, a, v, value_type_tag) per pair.
 ///
-/// The two arms are `all_datoms` split on index_fulltext, as the view is.
-/// Through the view, `d.v = t.v` couldn't seek on the fulltext arm, and with
-/// many pairs SQLite drove the join from datoms: both O(store) per statement.
-/// CROSS JOIN fixes the order so `t` drives. Arm 1: one idx_datoms_avet
-/// (a, value_type_tag, v) seek per pair. Arm 2: fulltext datoms, whose `v` is a
-/// fulltext_values rowid. FTS4 can't seek `text = ?`, so arm 2 scans
-/// fulltext_values once per statement, and only if some pair's attribute is
-/// :db/fulltext (the gate `g`; set at install and never altered, so the schema
-/// table is authoritative); then one datoms seek per matching text. `+f.rowid`
-/// drops the INTEGER affinity that would otherwise stop that seek from using `v`.
-// shortcut: a batch with any fulltext pair scans all of fulltext_values; index
-// the text if fulltext identity lookups at scale matter.
+/// `v` is the value as `datoms` holds it: for a fulltext value, the docid of its text.  Through the
+/// `all_datoms` view, and with many pairs, SQLite drove the join from datoms: O(store) per
+/// statement.  CROSS JOIN fixes the order: one idx_datoms_avet (a, value_type_tag, v) seek per pair.
 fn resolve_avs_sql(count: usize) -> String {
     format!(
         "WITH t(search_id, a, v, value_type_tag) AS (VALUES {values}) \
          SELECT t.search_id, d.e FROM t CROSS JOIN datoms AS d \
-         WHERE d.index_avet IS NOT 0 AND d.index_fulltext IS 0 \
-           AND d.a = t.a AND d.value_type_tag = t.value_type_tag AND d.v = t.v \
-         UNION ALL \
-         SELECT t.search_id, d.e \
-         FROM (SELECT 1 FROM t CROSS JOIN schema AS s WHERE s.e = t.a AND s.a = {ft} AND s.v = 1 LIMIT 1) AS g \
-           CROSS JOIN fulltext_values AS f CROSS JOIN t CROSS JOIN schema AS s CROSS JOIN datoms AS d \
-         WHERE t.v = f.text AND s.e = t.a AND s.a = {ft} AND s.v = 1 \
-           AND d.index_avet IS NOT 0 AND d.index_fulltext IS NOT 0 \
-           AND d.a = t.a AND d.value_type_tag = t.value_type_tag AND d.v = +f.rowid",
-        values = repeat_values(4, count),
-        ft = entids::DB_FULLTEXT
+         WHERE d.index_avet IS NOT 0 \
+           AND d.a = t.a AND d.value_type_tag = t.value_type_tag AND d.v = t.v",
+        values = repeat_values(4, count)
     )
+}
+
+/// A fulltext value is stored once, and found by its text.  FTS4 can only look a text up by its
+/// words, so this table has a hash of each: `docid` is the one in `fulltext_values`, and `hash` is
+/// `text_hash`.  (An index on the text itself would be as large as the texts, and one on a part of
+/// it would find too many where that part is the same, as in URLs.)
+///
+/// The table is only a shortcut, and `fulltext_docids` doesn't rely on it: a store that was made or
+/// written by a version before 1.23.0 has texts without a hash, and someone can change or remove
+/// texts by hand, whose docids an older version then gives to others.
+///
+/// Docids only grow, so the hashes are made in that order, and `extend_fulltext_hashes` goes on
+/// after the highest one.  The index has a part for every 65,536 docids: hashes are in no order, so
+/// in one large index the next few thousand would each go to another page, and a commit would write
+/// most of it.
+const FULLTEXT_HASHES: [&str; 2] = [
+    "CREATE TABLE IF NOT EXISTS main.fulltext_hashes
+         (docid INTEGER PRIMARY KEY, hash INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS main.idx_fulltext_hashes ON fulltext_hashes (docid >> 16, hash)",
+];
+
+/// 64-bit FNV-1a.  Stores hold these, so it can't change.
+fn text_hash(text: &[u8]) -> i64 {
+    text.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &byte| {
+        (h ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    }) as i64
+}
+
+/// The highest docid `fulltext_hashes` covers (`None` if there is no such table), and the highest
+/// of any text.
+fn fulltext_extent(conn: &rusqlite::Connection) -> rusqlite::Result<(Option<i64>, i64)> {
+    let max = |table: &str| -> rusqlite::Result<i64> {
+        conn.prepare_cached(&format!("SELECT ifnull(max(docid), 0) FROM main.{table}"))?
+            .query_row([], |row| row.get(0))
+    };
+    // This also makes SQLite notice that another connection has created the other table.
+    let last = max("fulltext_values_content")?;
+    let covered = if conn.table_exists(Some("main"), "fulltext_hashes")? {
+        Some(max("fulltext_hashes")?)
+    } else {
+        None
+    };
+    Ok((covered, last))
+}
+
+/// Whether the last hash is that of its text.  It isn't if someone has removed the last texts and
+/// an older version has given their docids to others.
+fn last_hash_is_right(conn: &rusqlite::Connection, covered: i64) -> rusqlite::Result<bool> {
+    let right = conn
+        .prepare_cached(
+            "SELECT h.hash, f.c0text
+             FROM main.fulltext_hashes AS h CROSS JOIN main.fulltext_values_content AS f
+             WHERE h.docid = ? AND f.docid = h.docid",
+        )?
+        .query_row([covered], |row| {
+            Ok(row.get::<_, i64>(0)? == text_hash(row.get_ref(1)?.as_bytes()?))
+        })
+        .optional()?;
+    Ok(right == Some(true))
+}
+
+/// Spend up to 50 ms on covering more texts with `fulltext_hashes`, which is created if need be.
+///
+/// Call it before a write transaction, not in one: it commits on its own, so that running out of
+/// disk space here doesn't cost the caller a transaction.  The time limit is for a store with
+/// millions of texts, whose other writers wait meanwhile: the next transactions do the rest.
+///
+/// With `check`, the table is made anew if its last hash is wrong.  That is worth it once per
+/// connection, but not before every transaction: the last text can be a long one.
+pub fn extend_fulltext_hashes(conn: &rusqlite::Connection, check: bool) -> rusqlite::Result<()> {
+    extend_hashes(conn, check, free_disk_space)
+}
+
+fn extend_hashes(
+    conn: &rusqlite::Connection,
+    check: bool,
+    free_disk_space: fn(&str) -> Option<u64>,
+) -> rusqlite::Result<()> {
+    if !conn.is_autocommit() {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let (covered, last) = fulltext_extent(&tx)?;
+    let covered = match covered {
+        Some(covered) if covered > 0 && (!check || last_hash_is_right(&tx, covered)?) => covered,
+        _ => 0,
+    };
+    if covered >= last {
+        return Ok(());
+    }
+    // Hashes for 50 ms take some 5 MiB (in the WAL, and then in the store), and the last space on
+    // a disk belongs to the caller's data.
+    if free_disk_space(conn.path().unwrap_or_default()).is_some_and(|free| free < 16 << 20) {
+        let full = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL);
+        return Err(rusqlite::Error::SqliteFailure(full, None));
+    }
+    // A transaction that has read doesn't wait for another connection's write to end: SQLite
+    // says "busy" at once, and the next transaction can do this.
+    match hash_more_texts(&tx, covered).and_then(|()| tx.commit()) {
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => Ok(()),
+        r => r,
+    }
+}
+
+/// The bytes this process can still write where the file `path` is, if the system tells.
+#[cfg(unix)]
+fn free_disk_space(path: &str) -> Option<u64> {
+    let path = std::ffi::CString::new(path).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // Safety: `path` ends in NUL, and statvfs fills in `stat` when it returns 0.
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    // The types of the fields differ between systems.
+    #[allow(clippy::unnecessary_cast)]
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+fn free_disk_space(_path: &str) -> Option<u64> {
+    None
+}
+
+fn hash_more_texts(conn: &rusqlite::Connection, covered: i64) -> rusqlite::Result<()> {
+    let start = std::time::Instant::now();
+    for statement in FULLTEXT_HASHES {
+        conn.execute(statement, [])?;
+    }
+    if covered == 0 {
+        conn.execute("DELETE FROM main.fulltext_hashes", [])?;
+    }
+    let mut texts = conn.prepare(
+        "SELECT docid, c0text FROM main.fulltext_values_content WHERE docid > ? ORDER BY docid",
+    )?;
+    let mut rows = texts.query([covered])?;
+    while let Some(row) = rows.next()? {
+        insert_fulltext_hash(conn, row.get(0)?, row.get_ref(1)?.as_bytes()?)?;
+        if start.elapsed() > std::time::Duration::from_millis(50) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn insert_fulltext_hash(
+    conn: &rusqlite::Connection,
+    docid: i64,
+    text: &[u8],
+) -> rusqlite::Result<()> {
+    conn.prepare_cached("INSERT OR REPLACE INTO main.fulltext_hashes (docid, hash) VALUES (?, ?)")?
+        .execute([docid, text_hash(text)])?;
+    Ok(())
+}
+
+/// The docids of those `texts` that `fulltext_values` has.
+///
+/// A text that is missing here gets stored, and the values of datoms are docids.  If it was there
+/// after all, equal values would be different ones from then on, also for a unique attribute.  So
+/// a text that has no hash is looked for among the texts themselves.
+fn fulltext_docids<'a>(
+    conn: &rusqlite::Connection,
+    texts: impl Iterator<Item = &'a str>,
+) -> rusqlite::Result<HashMap<&'a str, i64>> {
+    let mut wanted: HashSet<&'a str> = texts.collect();
+    let mut found = HashMap::with_capacity(wanted.len());
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+    let (covered, last) = fulltext_extent(conn)?;
+    let parts: Vec<i64> = match covered {
+        None => vec![],
+        Some(_) => conn
+            .prepare_cached(
+                "WITH RECURSIVE parts(part) AS (
+                    SELECT min(docid >> 16) FROM main.fulltext_hashes
+                    UNION ALL
+                    SELECT (SELECT min(docid >> 16) FROM main.fulltext_hashes
+                            WHERE docid >> 16 > part) FROM parts WHERE part IS NOT NULL)
+                 SELECT part FROM parts WHERE part IS NOT NULL",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?,
+    };
+    // Looking a text up in a part of the index takes about as long as reading ten in order.
+    if !parts.is_empty() && ((wanted.len() * parts.len()) as i64) < last / 10 {
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.docid FROM main.fulltext_hashes AS h CROSS JOIN main.fulltext_values_content AS f
+             WHERE h.docid >> 16 = ? AND h.hash = ? AND f.docid = h.docid AND f.c0text = ?",
+        )?;
+        for text in &wanted {
+            let hash = text_hash(text.as_bytes());
+            for part in &parts {
+                let docid = stmt
+                    .query_row(rusqlite::params![part, hash, text], |row| row.get(0))
+                    .optional()?;
+                if let Some(docid) = docid {
+                    found.insert(*text, docid);
+                    break;
+                }
+            }
+        }
+        wanted.retain(|text| !found.contains_key(text));
+    }
+
+    // Search for each until that has taken as long as reading all texts does.
+    let start = std::time::Instant::now();
+    let reading = std::time::Duration::from_nanos((last as u64).saturating_mul(50));
+    let queries = wanted
+        .iter()
+        .map(|text| Some((*text, fulltext_query(text)?)));
+    let queries: Option<Vec<(&str, String)>> = queries.collect();
+    let mut stmt = conn
+        .prepare_cached("SELECT rowid FROM main.fulltext_values WHERE text MATCH ? AND text = ?")?;
+    for (text, query) in queries.unwrap_or_default() {
+        if start.elapsed() > reading {
+            break;
+        }
+        wanted.remove(text);
+        if let Some(docid) = stmt
+            .query_row([&query, text], |row| row.get(0))
+            .optional()?
+        {
+            found.insert(text, docid);
+        }
+    }
+
+    // Read all texts once, however many are wanted.
+    if !wanted.is_empty() {
+        let mut stmt =
+            conn.prepare_cached("SELECT docid, c0text FROM main.fulltext_values_content")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let text = std::str::from_utf8(row.get_ref(1)?.as_bytes()?);
+            if let Some(text) = text.ok().and_then(|text| wanted.take(text)) {
+                found.insert(text, row.get(0)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Letters and digits, apart from ASCII ones, that make a word for SQLite's unicode61 tokenizer:
+/// those of the most used scripts.  It has its own table, of Unicode 6.1.
+const WORD_CHARS: [std::ops::RangeInclusive<char>; 14] = [
+    'À'..='Ö',
+    'Ø'..='ö',
+    'ø'..='ȳ',
+    'Σ'..='ϵ',
+    'Ѐ'..='ҁ',
+    'Ҋ'..='ԣ',
+    'א'..='ת',
+    'ؠ'..='ي',
+    'ऄ'..='ह',
+    'ก'..='ะ',
+    'ぁ'..='ゖ',
+    'ァ'..='ヺ',
+    '一'..='龥',
+    '가'..='힣',
+];
+
+/// An FTS4 query that finds this text, or `None` if it may have no words.
+fn fulltext_query(text: &str) -> Option<String> {
+    // The tokenizer stops at a NUL.
+    let text = text.split('\0').next().unwrap_or_default();
+    // Another character may end a word too.  Then the part between two ASCII ones is a phrase.
+    let is_word = |c: char| c.is_ascii_alphanumeric() || WORD_CHARS.iter().any(|r| r.contains(&c));
+    // The start of a very long one, as in Chinese, is rare enough.
+    let mut words: Vec<(&str, bool)> = text
+        .split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
+        .map(|word| match word.char_indices().nth(40) {
+            Some((end, _)) => (&word[..end], true),
+            None => (word, false),
+        })
+        .filter(|(word, _)| word.contains(is_word))
+        .collect();
+    // The longest ones are the rarest.
+    words.sort_unstable_by_key(|(word, cut)| (std::cmp::Reverse(word.len()), *word, *cut));
+    words.dedup();
+    words.truncate(16);
+    let phrases = words.iter().map(|(word, cut)| match cut {
+        true => format!("\"{word}*\""),
+        false => format!("\"{word}\""),
+    });
+    (!words.is_empty()).then(|| phrases.collect::<Vec<_>>().join(" "))
+}
+
+/// (e0, a0, v0, value_type_tag0, added0, flags0)
+type SearchRow<'a> = (Entid, Entid, ToSqlOutput<'a>, i32, bool, u8);
+
+fn insert_searches<'a>(
+    conn: &rusqlite::Connection,
+    rows: impl Iterator<Item = Result<SearchRow<'a>>>,
+    search_type: SearchType,
+    context: DbErrorKind,
+) -> Result<()> {
+    let bindings_per_statement = 6;
+    let max_vars = conn
+        .limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
+        .expect("SQLITE_LIMIT_VARIABLE_NUMBER") as usize;
+    let table = match search_type {
+        SearchType::Exact => "exact_searches",
+        // This will err for duplicates within the tx.
+        SearchType::Inexact => "inexact_searches",
+    };
+    let rows: Vec<SearchRow> = rows.collect::<Result<_>>()?;
+    for block in rows.chunks(max_vars / bindings_per_statement) {
+        let mut params: Vec<&dyn ToSql> = Vec::with_capacity(block.len() * bindings_per_statement);
+        for (e, a, value, value_type_tag, added, flags) in block {
+            params.extend([e as &dyn ToSql, a, value, value_type_tag, added, flags]);
+        }
+        let values = repeat_values(bindings_per_statement, block.len());
+        // TODO: consider ensuring we inserted the expected number of rows.
+        conn.prepare_cached(&format!(
+            "INSERT INTO temp.{table} (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {values}"
+        ))?
+        .execute(params_from_iter(&params))
+        .sql_context(context.clone())?;
+    }
+    Ok(())
 }
 
 impl MentatStoring for rusqlite::Connection {
     fn resolve_avs<'a>(&self, avs: &'a [&'a AVPair]) -> Result<AVMap<'a>> {
-        // Start search_id's at some identifiable number.
-        let initial_search_id = 2000;
-        let bindings_per_statement = 4;
-
-        // We map [a v] -> numeric search_id -> e, and then we use the search_id lookups to finally
-        // produce the map [a v] -> e.
-        //
         // Resolve each distinct (a, v) once. AVMap keys compare by value, so the map is unchanged.
         let mut seen: HashSet<&AVPair> = HashSet::with_capacity(avs.len());
         let avs: Vec<&'a AVPair> = avs.iter().copied().filter(|av| seen.insert(av)).collect();
+
+        // :db/fulltext is set when an attribute is installed and never altered.
+        let mut fulltext: HashMap<Entid, bool> = HashMap::new();
+        for (a, v) in &avs {
+            if matches!(v, TypedValue::String(_)) && !fulltext.contains_key(a) {
+                let is_fulltext = self
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM schema WHERE e = ? AND a = ? AND v = 1)",
+                    )?
+                    .query_row([*a, entids::DB_FULLTEXT], |row| row.get(0))?;
+                fulltext.insert(*a, is_fulltext);
+            }
+        }
+        let fulltext_value = |(a, v): &'a AVPair| match v {
+            TypedValue::String(text) if fulltext[a] => Some(text.as_str()),
+            _ => None,
+        };
+        let docids = fulltext_docids(self, avs.iter().filter_map(|av| fulltext_value(av)))?;
+
+        // Search for (search_id, a, v, value_type_tag), where the search_id is the index in `avs`.
+        let mut searches: Vec<(i64, Entid, ToSqlOutput<'a>, i32)> = Vec::with_capacity(avs.len());
+        for (i, &av) in avs.iter().enumerate() {
+            let (mut value, value_type_tag) = av.1.to_sql_value_pair();
+            if let Some(text) = fulltext_value(av) {
+                let Some(&docid) = docids.get(text) else {
+                    continue;
+                };
+                value = docid.into();
+            }
+            searches.push((i as i64, av.0, value, value_type_tag));
+        }
+
+        let bindings_per_statement = 4;
         let max_vars = self
             .limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
             .expect("SQLITE_LIMIT_VARIABLE_NUMBER") as usize;
-        let chunks: itertools::IntoChunks<_> = avs
-            .iter()
-            .enumerate()
-            .chunks(max_vars / bindings_per_statement);
-
-        // We'd like to `flat_map` here, but it's not obvious how to `flat_map` across `Result`.
-        // Alternatively, this is a `fold`, and it might be wise to express it as such.
-        let results: Result<Vec<Vec<_>>> = chunks
-            .into_iter()
-            .map(|chunk| -> Result<Vec<_>> {
-                let mut count = 0;
-
-                // We must keep these computed values somewhere to reference them later, so we can't
-                // combine this `map` and the subsequent `flat_map`.
-                let block: Vec<(i64, i64, ToSqlOutput<'a>, i32)> = chunk
-                    .map(|(index, &&(a, ref v))| {
-                        count += 1;
-                        let search_id: i64 = initial_search_id + index as i64;
-                        let (value, value_type_tag) = v.to_sql_value_pair();
-                        (search_id, a, value, value_type_tag)
-                    })
-                    .collect();
-
-                // `params` reference computed values in `block`.
-                let params: Vec<&dyn ToSql> = block
-                    .iter()
-                    .flat_map(|(searchid, a, value, value_type_tag)| {
-                        // Avoid inner heap allocation.
-                        once(searchid as &dyn ToSql).chain(once(a as &dyn ToSql).chain(
-                            once(value as &dyn ToSql).chain(once(value_type_tag as &dyn ToSql)),
-                        ))
-                    })
-                    .collect();
-
-                assert!(
-                    bindings_per_statement * count <= max_vars,
-                    "Too many values: {} * {} > {}",
-                    bindings_per_statement,
-                    count,
-                    max_vars
-                );
-
-                let run = |stmt: &mut rusqlite::Statement| -> Result<Vec<(i64, Entid)>> {
-                    stmt.query_and_then(params_from_iter(&params), |row| -> Result<(i64, Entid)> {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })?
-                    .collect()
-                };
-                // Cached like the search inserts: callers batch at a steady size, and a
-                // 500-pair statement costs more to prepare than to run. Not above 1000
-                // pairs: rusqlite's cache holds 16 statements, and these reach ~4 MB each.
-                let sql = resolve_avs_sql(count);
-                if count <= 1000 {
-                    run(&mut *self.prepare_cached(&sql)?)
-                } else {
-                    run(&mut self.prepare(&sql)?)
-                }
-            })
-            .collect::<Result<Vec<Vec<(i64, Entid)>>>>();
-
-        // Flatten.
-        let results: Vec<(i64, Entid)> = results?.as_slice().concat();
-
-        // Create map [a v] -> e.
-        let m: HashMap<&'a AVPair, Entid> = results
-            .into_iter()
-            .map(|(search_id, entid)| {
-                let index: usize = (search_id - initial_search_id) as usize;
-                (avs[index], entid)
-            })
-            .collect();
+        let mut m: AVMap<'a> = HashMap::with_capacity(searches.len());
+        for block in searches.chunks(max_vars / bindings_per_statement) {
+            let params = block
+                .iter()
+                .flat_map(|(i, a, value, tag)| [i as &dyn ToSql, a, value, tag]);
+            // Cached like the search inserts: callers batch at a steady size, and a
+            // 500-pair statement costs more to prepare than to run. Not above 1000
+            // pairs: rusqlite's cache holds 16 statements, and these reach ~4 MB each.
+            let sql = resolve_avs_sql(block.len());
+            let mut cached;
+            let mut uncached;
+            let stmt: &mut rusqlite::Statement = if block.len() <= 1000 {
+                cached = self.prepare_cached(&sql)?;
+                &mut cached
+            } else {
+                uncached = self.prepare(&sql)?;
+                &mut uncached
+            };
+            let mut rows = stmt.query(params_from_iter(params))?;
+            while let Some(row) = rows.next()? {
+                m.insert(avs[row.get::<_, i64>(0)? as usize], row.get(1)?);
+            }
+        }
         Ok(m)
     }
 
@@ -1431,7 +1852,7 @@ impl MentatStoring for rusqlite::Connection {
         for statement in &statements {
             let mut stmt = self.prepare_cached(statement)?;
             stmt.execute(rusqlite::params![])
-                .context(DbErrorKind::FailedToCreateTempTables)?;
+                .sql_context(DbErrorKind::FailedToCreateTempTables)?;
         }
 
         Ok(())
@@ -1446,195 +1867,68 @@ impl MentatStoring for rusqlite::Connection {
         entities: &'a [ReducedEntity<'a>],
         search_type: SearchType,
     ) -> Result<()> {
-        let bindings_per_statement = 6;
-
-        let max_vars = self
-            .limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
-            .expect("SQLITE_LIMIT_VARIABLE_NUMBER") as usize;
-        let chunks: itertools::IntoChunks<_> =
-            entities.iter().chunks(max_vars / bindings_per_statement);
-
-        // We'd like to flat_map here, but it's not obvious how to flat_map across Result.
-        let results: Result<Vec<()>> = chunks.into_iter().map(|chunk| -> Result<()> {
-            let mut count = 0;
-
-            // We must keep these computed values somewhere to reference them later, so we can't
-            // combine this map and the subsequent flat_map.
-            // (e0, a0, v0, value_type_tag0, added0, flags0)
-            #[allow(clippy::type_complexity)]
-            let block: Result<Vec<(i64 /* e */,
-                                   i64 /* a */,
-                                   ToSqlOutput<'a> /* value */,
-                                   i32 /* value_type_tag */,
-                                   bool, /* added0 */
-                                   u8 /* flags0 */)>> = chunk.map(|&(e, a, attribute, ref typed_value, added)| {
-                count += 1;
-
-                // Now we can represent the typed value as an SQL value.
-                let (value, value_type_tag): (ToSqlOutput, i32) = typed_value.to_sql_value_pair();
-
-                Ok((e, a, value, value_type_tag, added, attribute.flags()))
-            }).collect();
-            let block = block?;
-
-            // `params` reference computed values in `block`.
-            let params: Vec<&dyn ToSql> = block.iter().flat_map(|&(ref e, ref a, ref value, ref value_type_tag, added, ref flags)| {
-                // Avoid inner heap allocation.
-                // TODO: extract some finite length iterator to make this less indented!
-                once(e as &dyn ToSql)
-                    .chain(once(a as &dyn ToSql)
-                           .chain(once(value as &dyn ToSql)
-                                  .chain(once(value_type_tag as &dyn ToSql)
-                                         .chain(once(to_bool_ref(added) as &dyn ToSql)
-                                                .chain(once(flags as &dyn ToSql))))))
-            }).collect();
-
-            // TODO: cache this for selected values of count.
-            assert!(bindings_per_statement * count <= max_vars, "Too many values: {} * {} > {}", bindings_per_statement, count, max_vars);
-            let values: String = repeat_values(bindings_per_statement, count);
-            let s: String = if search_type == SearchType::Exact {
-                format!("INSERT INTO temp.exact_searches (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {}", values)
-            } else {
-                // This will err for duplicates within the tx.
-                format!("INSERT INTO temp.inexact_searches (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {}", values)
-            };
-
-            // TODO: consider ensuring we inserted the expected number of rows.
-            let mut stmt = self.prepare_cached(s.as_str())?;
-            stmt.execute(params_from_iter(&params))
-                .context(DbErrorKind::NonFtsInsertionIntoTempSearchTableFailed)
-                .map(|_c| ())
-        }).collect::<Result<Vec<()>>>();
-
-        results.map(|_| ())
+        let rows = entities.iter().map(|(e, a, attribute, value, added)| {
+            let (value, value_type_tag) = value.to_sql_value_pair();
+            Ok((*e, *a, value, value_type_tag, *added, attribute.flags()))
+        });
+        insert_searches(
+            self,
+            rows,
+            search_type,
+            DbErrorKind::NonFtsInsertionIntoTempSearchTableFailed,
+        )
     }
 
-    /// Insert search rows into temporary search tables.
-    ///
-    /// Eventually, the details of this approach will be captured in
-    /// https://github.com/mozilla/mentat/wiki/Transacting:-entity-to-SQL-translation.
+    /// The same for fulltext values, which datoms hold as the rowid of their text.
     fn insert_fts_searches<'a>(
         &self,
         entities: &'a [ReducedEntity<'a>],
         search_type: SearchType,
     ) -> Result<()> {
-        let max_vars = self
-            .limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)
-            .expect("SQLITE_LIMIT_VARIABLE_NUMBER") as usize;
-        let bindings_per_statement = 6;
-
-        let mut outer_searchid = 2000;
-
-        let chunks: itertools::IntoChunks<_> =
-            entities.iter().chunks(max_vars / bindings_per_statement);
-
-        // From string to (searchid, value_type_tag).
-        let mut seen: HashMap<ValueRc<String>, (i64, i32)> = HashMap::with_capacity(entities.len());
-
-        // We'd like to flat_map here, but it's not obvious how to flat_map across Result.
-        let results: Result<Vec<()>> = chunks.into_iter().map(|chunk| -> Result<()> {
-            let mut datom_count = 0;
-            let mut string_count = 0;
-
-            // We must keep these computed values somewhere to reference them later, so we can't
-            // combine this map and the subsequent flat_map.
-            // (e0, a0, v0, value_type_tag0, added0, flags0)
-            #[allow(clippy::type_complexity)]
-            let block: Result<Vec<(i64 /* e */,
-                                   i64 /* a */,
-                                   Option<ToSqlOutput<'a>> /* value */,
-                                   i32 /* value_type_tag */,
-                                   bool /* added0 */,
-                                   u8 /* flags0 */,
-                                   i64 /* searchid */)>> = chunk.map(|&(e, a, attribute, ref typed_value, added)| {
-                match typed_value {
-                    TypedValue::String(ref rc) => {
-                        datom_count += 1;
-                        let entry = seen.entry(rc.clone());
-                        match entry {
-                            Entry::Occupied(entry) => {
-                                let &(searchid, value_type_tag) = entry.get();
-                                Ok((e, a, None, value_type_tag, added, attribute.flags(), searchid))
-                            },
-                            Entry::Vacant(entry) => {
-                                outer_searchid += 1;
-                                string_count += 1;
-
-                                // Now we can represent the typed value as an SQL value.
-                                let (value, value_type_tag): (ToSqlOutput, i32) = typed_value.to_sql_value_pair();
-                                entry.insert((outer_searchid, value_type_tag));
-
-                                Ok((e, a, Some(value), value_type_tag, added, attribute.flags(), outer_searchid))
-                            }
-                        }
-                    },
-                    _ => {
-                        bail!(DbErrorKind::WrongTypeValueForFtsAssertion);
-                    },
+        let texts: Vec<&str> = entities
+            .iter()
+            .map(|(_, _, _, value, _)| match value {
+                TypedValue::String(text) => Ok(text.as_str()),
+                _ => bail!(DbErrorKind::WrongTypeValueForFtsAssertion),
+            })
+            .collect::<Result<_>>()?;
+        let mut docids = fulltext_docids(self, texts.iter().copied())?;
+        // `extend_fulltext_hashes` goes on after the last hash, so there can't be one after a gap.
+        let (covered, last) = fulltext_extent(self)?;
+        let no_gap = covered.is_some_and(|covered| covered >= last);
+        for text in &texts {
+            if !docids.contains_key(text) {
+                self.prepare_cached("INSERT INTO fulltext_values (text) VALUES (?)")?
+                    .execute([text])
+                    .sql_context(DbErrorKind::FtsInsertionFailed)?;
+                let docid = self.last_insert_rowid();
+                if no_gap {
+                    insert_fulltext_hash(self, docid, text.as_bytes())
+                        .sql_context(DbErrorKind::FtsInsertionFailed)?;
                 }
-
-
-            }).collect();
-            let block = block?;
-
-            // First, insert all fulltext string values.
-            // `fts_params` reference computed values in `block`.
-            let fts_params: Vec<&dyn ToSql> =
-                block.iter()
-                     .filter(|&&(ref _e, ref _a, ref value, ref _value_type_tag, _added, ref _flags, ref _searchid)| {
-                         value.is_some()
-                     })
-                     .flat_map(|&(ref _e, ref _a, ref value, ref _value_type_tag, _added, ref _flags, ref searchid)| {
-                         // Avoid inner heap allocation.
-                         once(value as &dyn ToSql)
-                             .chain(once(searchid as &dyn ToSql))
-                     }).collect();
-
-            // TODO: make this maximally efficient. It's not terribly inefficient right now.
-            let fts_values: String = repeat_values(2, string_count);
-            let fts_s: String = format!("INSERT INTO fulltext_values_view (text, searchid) VALUES {}", fts_values);
-
-            // TODO: consider ensuring we inserted the expected number of rows.
-            let mut stmt = self.prepare_cached(fts_s.as_str())?;
-            stmt.execute(params_from_iter(&fts_params)).context(DbErrorKind::FtsInsertionFailed)?;
-
-            // Second, insert searches.
-            // `params` reference computed values in `block`.
-            let params: Vec<&dyn ToSql> = block.iter().flat_map(|&(ref e, ref a, ref _value, ref value_type_tag, added, ref flags, ref searchid)| {
-                // Avoid inner heap allocation.
-                // TODO: extract some finite length iterator to make this less indented!
-                once(e as &dyn ToSql)
-                    .chain(once(a as &dyn ToSql)
-                           .chain(once(searchid as &dyn ToSql)
-                                  .chain(once(value_type_tag as &dyn ToSql)
-                                         .chain(once(to_bool_ref(added) as &dyn ToSql)
-                                                .chain(once(flags as &dyn ToSql))))))
-            }).collect();
-
-            // TODO: cache this for selected values of count.
-            assert!(bindings_per_statement * datom_count <= max_vars, "Too many values: {} * {} > {}", bindings_per_statement, datom_count, max_vars);
-            let inner = "(?, ?, (SELECT rowid FROM fulltext_values WHERE searchid = ?), ?, ?, ?)".to_string();
-            // Like "(?, ?, (SELECT rowid FROM fulltext_values WHERE searchid = ?), ?, ?, ?), (?, ?, (SELECT rowid FROM fulltext_values WHERE searchid = ?), ?, ?, ?)".
-            let fts_values: String = std::iter::repeat_n(inner, datom_count).join(", ");
-            let s: String = if search_type == SearchType::Exact {
-                format!("INSERT INTO temp.exact_searches (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {}", fts_values)
-            } else {
-                format!("INSERT INTO temp.inexact_searches (e0, a0, v0, value_type_tag0, added0, flags0) VALUES {}", fts_values)
-            };
-
-            // TODO: consider ensuring we inserted the expected number of rows.
-            let mut stmt = self.prepare_cached(s.as_str())?;
-            stmt.execute(params_from_iter(&params)).context(DbErrorKind::FtsInsertionIntoTempSearchTableFailed)
-                .map(|_c| ())
-        }).collect::<Result<Vec<()>>>();
-
-        // Finally, clean up temporary searchids.
-        let mut stmt = self.prepare_cached(
-            "UPDATE fulltext_values SET searchid = NULL WHERE searchid IS NOT NULL",
-        )?;
-        stmt.execute(rusqlite::params![])
-            .context(DbErrorKind::FtsFailedToDropSearchIds)?;
-        results.map(|_| ())
+                docids.insert(text, docid);
+            }
+        }
+        let rows = entities
+            .iter()
+            .zip(&texts)
+            .map(|((e, a, attribute, _, added), text)| {
+                let value_type_tag = ValueType::String.value_type_tag();
+                Ok((
+                    *e,
+                    *a,
+                    docids[text].into(),
+                    value_type_tag,
+                    *added,
+                    attribute.flags(),
+                ))
+            });
+        insert_searches(
+            self,
+            rows,
+            search_type,
+            DbErrorKind::FtsInsertionIntoTempSearchTableFailed,
+        )
     }
 
     fn commit_mentat_transaction(&self, tx_id: Entid) -> Result<()> {
@@ -1682,13 +1976,6 @@ impl MentatStoring for rusqlite::Connection {
         write_partition_map(self, partition_map)
     }
 
-    fn committed_metadata_assertions(
-        &self,
-        tx_id: Entid,
-    ) -> Result<Vec<(Entid, Entid, TypedValue, bool)>> {
-        committed_metadata_assertions(self, tx_id)
-    }
-
     fn update_metadata(
         &self,
         old_schema: &Schema,
@@ -1699,8 +1986,9 @@ impl MentatStoring for rusqlite::Connection {
     }
 
     fn current_values(&self, e: Entid, a: Entid) -> Result<Vec<TypedValue>> {
+        // all_datoms, as in `entity_datoms`.
         let mut stmt =
-            self.prepare("SELECT v, value_type_tag FROM datoms WHERE e = ? AND a = ?")?;
+            self.prepare("SELECT v, value_type_tag FROM all_datoms WHERE e = ? AND a = ?")?;
         let rows: Result<Vec<TypedValue>> = stmt
             .query_and_then(rusqlite::params![e, a], |row| {
                 TypedValue::from_sql_value_pair(row.get(0)?, row.get(1)?)
@@ -1752,6 +2040,34 @@ impl MentatStoring for rusqlite::Connection {
         Ok(Some((a as usize, r as usize)))
     }
 
+    fn changed_datoms(&self) -> Result<Option<Vec<(Entid, Entid, TypedValue, bool)>>> {
+        // The same conditions `insert_transaction` uses to write the log.  A fulltext value is a
+        // fulltext_values rowid; report the text.
+        let ft = format!(
+            "s.flags0 & {} IS NOT 0",
+            AttributeBitFlags::IndexFulltext as u8
+        );
+        let s = format!(
+            r#"
+            SELECT s.e0, s.a0, CASE WHEN {ft} THEN f.text ELSE s.v0 END, s.value_type_tag0, 1
+            FROM temp.search_results AS s LEFT JOIN fulltext_values AS f ON {ft} AND f.rowid = s.v0
+            WHERE s.added0 IS 1 AND (s.rid IS NULL OR s.v0 IS NOT s.v)
+
+            UNION ALL
+
+            SELECT DISTINCT s.e0, s.a0, CASE WHEN {ft} THEN f.text ELSE s.v END,
+                            s.value_type_tag0, 0
+            FROM temp.search_results AS s LEFT JOIN fulltext_values AS f ON {ft} AND f.rowid = s.v
+            WHERE s.rid IS NOT NULL AND
+                  (s.added0 IS 0 OR (s.search_type IS ':db.cardinality/one' AND s.v0 IS NOT s.v))"#
+        );
+        self.prepare_cached(&s)?
+            .query_and_then([], row_to_transaction_assertion)?
+            .collect::<Result<_>>()
+            .map(Some)
+    }
+
+    #[allow(deprecated)]
     fn unmatched_retractions(&self) -> Result<Vec<(Entid, Entid, TypedValue)>> {
         // A fulltext search value is a fulltext_values rowid; report the text.
         let s = format!(
@@ -1763,21 +2079,17 @@ impl MentatStoring for rusqlite::Connection {
             WHERE s.added0 IS 0 AND s.rid IS NULL"#,
             ft = AttributeBitFlags::IndexFulltext as u8
         );
-        let mut stmt = self.prepare_cached(&s)?;
-        let rows: Result<Vec<_>> = stmt
-            .query_and_then([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    TypedValue::from_sql_value_pair(row.get(2)?, row.get(3)?)?,
-                ))
-            })?
-            .collect();
-        rows
+        self.prepare_cached(&s)?
+            .query_and_then([], row_to_datom_assertion)?
+            .collect()
     }
 }
 
-/// Extract metadata-related [e a typed_value added] datoms committed in the given transaction.
+/// Metadata-related [e a v added] datoms committed in transaction `tx_id`.
+#[deprecated(
+    since = "1.23.0",
+    note = "use `MentatStoring::resolved_metadata_assertions`, or query the log"
+)]
 pub fn committed_metadata_assertions(
     conn: &rusqlite::Connection,
     tx_id: Entid,
@@ -1790,12 +2102,9 @@ pub fn committed_metadata_assertions(
         ORDER BY e, a, v, value_type_tag, added"#,
         entids::METADATA_SQL_LIST.as_str()
     );
-
-    let mut stmt = conn.prepare_cached(&sql_stmt)?;
-    let m: Result<Vec<_>> = stmt
+    conn.prepare_cached(&sql_stmt)?
         .query_and_then([&tx_id as &dyn ToSql], row_to_transaction_assertion)?
-        .collect();
-    m
+        .collect()
 }
 
 /// Takes a row, produces a transaction quadruple.
@@ -1833,20 +2142,14 @@ pub fn update_metadata(
     // transactions).  This might generalize nicely as we expand the set of materialized views.
     // TODO: consider doing this in fewer SQLite execute() invocations.
     // TODO: use concat! to avoid creating String instances.
-    if !metadata_report.idents_altered.is_empty() {
-        // Idents is the materialized view of the [entid :db/ident ident] slice of datoms.
-        conn.execute(
-            "DELETE FROM idents".to_string().as_str(),
-            rusqlite::params![],
-        )?;
-        conn.execute(
-            format!(
-                "INSERT INTO idents SELECT e, a, v, value_type_tag FROM datoms WHERE a IN {}",
-                entids::IDENTS_SQL_LIST.as_str()
-            )
-            .as_str(),
-            rusqlite::params![],
-        )?;
+    // Idents is the materialized view of the [entid :db/ident ident] slice of datoms.
+    for e in metadata_report.idents_altered.keys() {
+        conn.prepare_cached("DELETE FROM idents WHERE e = ?")?
+            .execute([e])?;
+        conn.prepare_cached(
+            "INSERT INTO idents SELECT e, a, v, value_type_tag FROM datoms WHERE e = ? AND a = ?",
+        )?
+        .execute([e, &entids::DB_IDENT])?;
     }
 
     // Populate the materialized view directly from datoms.
@@ -2553,11 +2856,8 @@ mod tests {
         );
     }
 
-    /// `resolve_avs` must stay O(pairs x log store), plus one fulltext_values
-    /// scan when a pair is :db/fulltext: both arms seek datoms on v, arm 2
-    /// never scans the datoms of an attribute, and scans fulltext_values once,
-    /// behind the gate, seeking `t` per text. Checked at 100k datoms for 1 and
-    /// 500 pairs, with and without statistics.
+    /// `resolve_avs` must stay O(pairs x log store): it seeks a datom by its value for each pair.
+    /// Checked at 100k datoms for 1 and 500 pairs, with and without statistics.
     #[test]
     fn test_resolve_avs_plan() {
         let mut conn = TestConn::default();
@@ -2597,43 +2897,19 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
             let plan = plan.join("\n");
-            // Arm 1 seeks on v. Arm 2 scans fulltext_values once, inside the
-            // gate's loop (empty unless a pair is :db/fulltext), then seeks t
-            // by text and datoms on v.
             let lines: Vec<&str> = plan.lines().collect();
-            let pos = |p: &str| {
+            let d: Vec<&&str> = lines.iter().filter(|l| l.contains(" d ")).collect();
+            assert_eq!(
+                d,
+                [&"SEARCH d USING INDEX idx_datoms_avet (a=? AND value_type_tag=? AND v=?)"],
+                "{count} pairs:\n{plan}"
+            );
+            // Only the pairs themselves are scanned.
+            assert!(
                 lines
                     .iter()
-                    .position(|l| l.starts_with(p))
-                    .unwrap_or_else(|| panic!("no {p:?} ({count} pairs):\n{plan}"))
-            };
-            assert!(
-                lines.contains(
-                    &"SEARCH d USING INDEX idx_datoms_avet (a=? AND value_type_tag=? AND v=?)"
-                ),
-                "{count} pairs:\n{plan}"
-            );
-            let d: Vec<&&str> = lines.iter().filter(|l| l.contains(" d ")).collect();
-            assert_eq!(d.len(), 2, "{count} pairs:\n{plan}");
-            assert!(
-                d.iter()
-                    .all(|l| l.starts_with("SEARCH d ") && l.contains("v=?")),
-                "{count} pairs:\n{plan}"
-            );
-            let f = pos("SCAN f ");
-            assert_eq!(
-                lines.iter().filter(|l| l.starts_with("SCAN f ")).count(),
-                1,
-                "{count} pairs:\n{plan}"
-            );
-            assert!(
-                pos("CO-ROUTINE g") < pos("SEARCH s ") && pos("SCAN g") < f,
-                "{count} pairs:\n{plan}"
-            );
-            let after_f = &lines[f + 1..];
-            assert!(
-                after_f.contains(&"SEARCH t USING AUTOMATIC COVERING INDEX (v=?)")
-                    && !after_f.iter().any(|l| l.starts_with("SCAN ")),
+                    .filter(|l| l.starts_with("SCAN "))
+                    .all(|l| *l == "SCAN t" || l.contains("CONSTANT ROW")),
                 "{count} pairs:\n{plan}"
             );
         }
@@ -2760,6 +3036,39 @@ mod tests {
             "[[:db/add 101 :db/valueType :db.type/long]
                                  [:db/add 101 :db/cardinality :db.cardinality/many]]",
             Err("bad schema assertion: incomplete schema attribute definition (entity 101): missing :db/ident. A schema attribute requires :db/ident, :db/valueType, and :db/cardinality.")
+        );
+    }
+
+    /// What 1.23.0 deprecated still works.
+    #[test]
+    #[allow(deprecated)]
+    fn test_deprecated_functions() {
+        let mut conn = new_connection("").unwrap();
+        {
+            let (tx, db) = create_empty_current_version(&mut conn).unwrap();
+            assert_eq!(get_user_version(&tx).unwrap(), CURRENT_VERSION);
+            assert!(has_table(&tx, "datoms").unwrap());
+            assert!(db.partition_map.contains_key(":db.part/tx"));
+        }
+        assert_eq!(get_user_version(&conn).unwrap(), 0);
+
+        let mut conn = TestConn::default();
+        assert_transact!(
+            conn,
+            "[{:db/id 100 :db/ident :test/n :db/valueType :db.type/long
+               :db/cardinality :db.cardinality/one}]"
+        );
+        let committed = committed_metadata_assertions(&conn.sqlite, conn.last_tx_id()).unwrap();
+        assert_eq!(committed.len(), 3);
+        assert!(committed.iter().all(|&(e, _, _, added)| e == 100 && added));
+        assert_transact!(conn, "[[:db/add 101 :test/n 1]]");
+        assert_transact!(
+            conn,
+            "[[:db/retract 101 :test/n 1] [:db/retract 101 :test/n 2]]"
+        );
+        assert_eq!(
+            conn.sqlite.unmatched_retractions().unwrap(),
+            [(101, 100, TypedValue::Long(2))]
         );
     }
 
@@ -4408,5 +4717,252 @@ mod tests {
             new_connection_with_key("", "hunter2").expect("Failed to create encrypted connection");
         // Run a basic test as a sanity check.
         run_test_add(TestConn::with_sqlite(sqlite));
+    }
+
+    /// A store with a fulltext attribute, :t/id, that is unique, and a :t/n, and these texts, which
+    /// have hashes only if `hashed`.
+    fn store_with_texts(texts: &[&str], hashed: bool) -> TestConn {
+        let mut conn = TestConn::default();
+        assert_transact!(
+            conn,
+            "[{:db/ident :t/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/unique :db.unique/identity :db/index true :db/fulltext true}
+              {:db/ident :t/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]"
+        );
+        let entities: String = texts
+            .iter()
+            .map(|t| format!("{{:t/id {t:?} :t/n 1}}"))
+            .collect();
+        conn.transact(format!("[{entities}]")).expect("texts");
+        if !hashed {
+            let drop = "DROP TABLE fulltext_hashes";
+            conn.sqlite.execute_batch(drop).expect("a 1.22.0 store");
+        }
+        conn
+    }
+
+    fn one<T: rusqlite::types::FromSql>(conn: &TestConn, sql: &str) -> T {
+        conn.sqlite.query_row(sql, [], |row| row.get(0)).expect(sql)
+    }
+
+    /// Stores hold hashes, so these can't change.
+    #[test]
+    fn text_hash_values() {
+        for (text, hash) in [
+            ("", -3_750_763_034_362_895_579),
+            ("a", -5_808_556_873_153_909_620),
+            ("foobar", -8_821_353_812_377_114_648),
+            ("é", 775_207_407_765_167_617),
+            ("日本語", -1_252_314_375_984_451_705),
+            ("x\0y", -4_728_866_360_655_976_172),
+            (&"a".repeat(1000), 4_360_425_977_657_714_541),
+        ] {
+            assert_eq!(text_hash(text.as_bytes()), hash, "{text:?}");
+        }
+    }
+
+    /// Two texts with one hash are two values.
+    #[test]
+    fn texts_with_the_same_hash() {
+        let (a, b) = ("2th34d5kdllrl", "ogdpsperz3uzg");
+        assert_eq!(text_hash(a.as_bytes()), text_hash(b.as_bytes()));
+        // There are enough texts for a look at the hashes to pay.
+        let others: Vec<String> = (0..50).map(|i| format!("other {i}")).collect();
+        let mut texts: Vec<&str> = others.iter().map(String::as_str).collect();
+        texts.push(a);
+        let mut conn = store_with_texts(&texts, true);
+        for _ in 0..2 {
+            conn.transact(format!("[{{:t/id {b:?} :t/n 2}}]")).unwrap();
+        }
+        let docids = fulltext_docids(&conn.sqlite, [a, b].into_iter()).unwrap();
+        assert_eq!((docids[a], docids[b]), (51, 52));
+        let entities =
+            "SELECT count(DISTINCT e) FROM datoms WHERE v IN (51, 52) AND index_fulltext";
+        assert_eq!(one::<i64>(&conn, entities), 2);
+    }
+
+    /// Whatever is wrong with the hashes, a text is stored once and an identity value has one
+    /// entity: someone changed texts by hand, and an older version wrote the store.
+    #[test]
+    fn wrong_hashes_do_no_harm() {
+        let texts: Vec<String> = (0..50).map(|i| format!("text {i}")).collect();
+        let texts: Vec<&str> = texts.iter().map(String::as_str).chain(["-", "é"]).collect();
+        let again: String = texts
+            .iter()
+            .chain(&["new"])
+            .map(|t| format!("{{:t/id {t:?} :t/n 2}}"))
+            .collect();
+        let last = "(SELECT max(docid) FROM fulltext_hashes)";
+        for (what, sql) in [
+            ("as they are", String::new()),
+            ("no table", "DROP TABLE fulltext_hashes".to_string()),
+            ("no rows", "DELETE FROM fulltext_hashes".to_string()),
+            (
+                "only the last is right",
+                format!("UPDATE fulltext_hashes SET hash = docid WHERE docid < {last}"),
+            ),
+            (
+                "only the last is there",
+                format!("DELETE FROM fulltext_hashes WHERE docid < {last}"),
+            ),
+            (
+                "the last is wrong",
+                format!("UPDATE fulltext_hashes SET hash = 1 WHERE docid = {last}"),
+            ),
+            (
+                "of texts that are gone",
+                format!(
+                    "INSERT INTO fulltext_hashes VALUES (1000000, 1), ({}, 2)",
+                    1_i64 << 40
+                ),
+            ),
+            (
+                "the texts of two have changed places",
+                "UPDATE fulltext_values SET text = 'x' WHERE rowid = 7;
+                 UPDATE fulltext_values SET text = 'text 6' WHERE rowid = 9;
+                 UPDATE fulltext_values SET text = 'text 8' WHERE rowid = 7"
+                    .to_string(),
+            ),
+        ] {
+            let mut conn = store_with_texts(&texts, true);
+            conn.sqlite.execute_batch(&sql).expect(what);
+            // One at a time, so that reading all texts doesn't pay, and all of them in one.
+            for text in &texts {
+                conn.transact(format!("[{{:t/id {text:?} :t/n 3}}]"))
+                    .unwrap();
+            }
+            conn.transact(format!("[{again}]")).expect(what);
+            let stored: i64 = one(&conn, "SELECT count(*) FROM fulltext_values");
+            assert_eq!(stored, texts.len() as i64 + 1, "{what}");
+            let entities = "SELECT count(DISTINCT e) FROM datoms WHERE index_fulltext";
+            assert_eq!(one::<i64>(&conn, entities), stored, "{what}");
+        }
+    }
+
+    /// The table is made anew if its last row is wrong, as after an older version has given the
+    /// docids of removed texts to others: a lookup would find none of those.  A row without a text
+    /// would keep new texts from getting a hash.
+    #[test]
+    fn stale_hashes_are_replaced() {
+        let conn = store_with_texts(&["a", "b", "c", "d", "e"], true);
+        conn.sqlite
+            .execute_batch(
+                "DELETE FROM fulltext_values WHERE rowid > 2;
+                 INSERT INTO fulltext_values (text) VALUES ('x'), ('y');",
+            )
+            .unwrap();
+        extend_fulltext_hashes(&conn.sqlite, true).unwrap();
+        let mut stmt = conn
+            .sqlite
+            .prepare("SELECT hash FROM fulltext_hashes ORDER BY docid")
+            .unwrap();
+        let hashes = stmt.query_map([], |row| row.get(0)).unwrap();
+        let hashes: Vec<i64> = hashes.collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            hashes,
+            ["a", "b", "x", "y"].map(|t| text_hash(t.as_bytes()))
+        );
+    }
+
+    /// A text that is stored while others before it have no hash gets none either, or those would
+    /// never get one.
+    #[test]
+    fn hashes_have_no_gap() {
+        let mut conn = store_with_texts(&["a", "b", "c"], true);
+        let hashes = "SELECT count(*) FROM fulltext_hashes";
+        conn.sqlite
+            .execute_batch("INSERT INTO fulltext_values (text) VALUES ('from 1.22.0')")
+            .unwrap();
+        assert_transact!(conn, "[{:t/id \"d\"}]");
+        assert_eq!(one::<i64>(&conn, hashes), 3);
+        extend_fulltext_hashes(&conn.sqlite, true).unwrap();
+        assert_eq!(one::<i64>(&conn, hashes), 5);
+        // Without a gap it does.
+        assert_transact!(conn, "[{:t/id \"e\"}]");
+        assert_eq!(one::<i64>(&conn, hashes), 6);
+    }
+
+    /// The last 16 MiB on a disk are for the caller's data.
+    #[test]
+    fn hashing_needs_free_space() {
+        let conn = store_with_texts(&["a", "b"], false);
+        let tables = "SELECT count(*) FROM sqlite_master WHERE name = 'fulltext_hashes'";
+        let e = extend_hashes(&conn.sqlite, false, |_| Some((16 << 20) - 1)).unwrap_err();
+        assert_eq!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        assert_eq!(one::<i64>(&conn, tables), 0);
+        extend_hashes(&conn.sqlite, false, |_| Some(16 << 20)).unwrap();
+        assert_eq!(one::<i64>(&conn, tables), 1);
+        #[cfg(unix)]
+        assert!(free_disk_space(".").is_some_and(|free| free > 0));
+        assert_eq!(free_disk_space("no/such/file"), None);
+    }
+
+    /// Every text is found by its query, or has none.
+    #[test]
+    fn fulltext_queries_find_their_text() {
+        let conn = TestConn::default();
+        let texts = [
+            "a",
+            "A b",
+            "é",
+            "e\u{301}",
+            "straße",
+            "ΣΑΣ",
+            "слово",
+            "עברית",
+            "عربي",
+            "हिन्दी",
+            "ภาษาไทย",
+            "ひらがな",
+            "カタカナ",
+            "日本語",
+            "한국어",
+            "a\0b",
+            "x\"y",
+            "NOT",
+            "a OR b",
+            "near/2",
+            "a*",
+            "-a",
+            "text:x",
+            "a…b",
+            "…a…",
+            "ⓐ x",
+            "1",
+            "https://example.org/a?b=c",
+            "a\u{fffe}b",
+            "https://example.org/a_word_that_is_longer_than_forty_characters_is_searched_by_its_start",
+            "averylongwordwithoutanyseparatorinitthatislongerthanfortycharacters1",
+            "これは四十文字より長い日本語の文章で、句読点はＡＳＣＩＩではないので、一つの句として検索されます。終わり",
+        ];
+        let long = "word ".repeat(1000) + "end";
+        let late = "…".repeat(45) + "a b";
+        let store = "INSERT INTO fulltext_values (text) VALUES (?)";
+        let find = "SELECT text FROM fulltext_values WHERE text MATCH ? AND text = ?";
+        for text in texts.into_iter().chain([long.as_str(), late.as_str()]) {
+            conn.sqlite.execute(store, [text]).unwrap();
+            let query = fulltext_query(text).unwrap_or_else(|| panic!("{text:?} has words"));
+            let found: String = conn
+                .sqlite
+                .query_row(find, [query.as_str(), text], |row| row.get(0))
+                .unwrap_or_else(|e| panic!("{text:?} by {query}: {e}"));
+            assert_eq!(found, text);
+        }
+        for text in ["", " ", "-", "…", "🎉", "\0a", "ⓐ", "١"] {
+            assert_eq!(fulltext_query(text), None, "{text:?}");
+        }
+        // Looking for a phrase of thousands of words would take longer than reading all texts.
+        let query = fulltext_query(&"字".repeat(10_000)).expect("a query");
+        assert!(query.len() < 200, "{} bytes", query.len());
+        // Each of these characters makes a word on its own.
+        let words = "CREATE VIRTUAL TABLE temp.words USING
+                     fts3tokenize('unicode61', 'remove_diacritics=0')";
+        conn.sqlite.execute_batch(words).unwrap();
+        let count = "SELECT count(*) FROM temp.words WHERE input = ?";
+        let mut count = conn.sqlite.prepare(count).unwrap();
+        for c in WORD_CHARS.into_iter().flatten().step_by(7) {
+            let n: i64 = count.query_row([c.to_string()], |row| row.get(0)).unwrap();
+            assert_eq!(n, 1, "{c:?}");
+        }
     }
 }

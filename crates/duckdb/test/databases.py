@@ -155,6 +155,21 @@ CHECKS = {
         assert counts["imports"] > 0 and counts["queries"] > 0, counts
         print(f"churn: {counts}")
     """,
+    # The way to open and close a file many times in one process (README, #378).
+    "an attached file is closed by DETACH": """
+        import subprocess
+        c, path = connect(), os.path.join(TMP, "attached.duckdb")
+        for i in range(3):
+            c.execute(f"ATTACH '{path}' AS f")
+            c.execute("SELECT edn_t('f.default', ?)", [SCHEMA]).fetchall()
+            c.execute("SELECT edn_t('f.default', ?)", ['[{:p/name "n%d"}]' % i]).fetchall()
+            assert len(names(c, "f.default")) == i + 1, names(c, "f.default")
+            c.execute("DETACH f")
+            # Another process can lock the file, and so can this one.
+            subprocess.run([sys.executable, "-c", "import duckdb, sys; duckdb.connect(sys.argv[1])", path],
+                           check=True, timeout=30)
+            duckdb.connect(path).close()
+    """,
     # The store tells a missing store by DuckDB's error text; with
     # errors_as_json on, DuckDB 1.5.6 handed the pool JSON errors, and no
     # new store could be made nor a 'db.name' store used.

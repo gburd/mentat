@@ -218,3 +218,107 @@ fn test_seattle_script_fixture() {
     );
     assert!(stdout.contains("Wallingford"), "{stdout}");
 }
+
+/// Run the binary with `args`; stdin is empty.
+fn run(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_mentat_cli"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run mentat_cli");
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn test_startup_options() {
+    let db = Db::new();
+    let p = db.path();
+    let import = db.0.path().join("import.edn");
+    std::fs::write(&import, r#"[{:person/name "Eve"}]"#).unwrap();
+    let import = import.to_str().unwrap();
+    let names = "[:find [?n ...] :where [_ :person/name ?n]]";
+    // Long, short and `=` forms; the database is opened first wherever it stands.
+    let (code, out, err) = run(&[
+        "--transact",
+        r#"[{:person/name "Carol"}]"#,
+        r#"--transact=[{:person/name "Dave"}]"#,
+        "--import",
+        import,
+        "-d",
+        &p,
+        "--query",
+        names,
+    ]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    for n in ["Alice", "Carol", "Dave", "Eve"] {
+        assert!(out.contains(&format!("{n:?}")), "{n}: {out}");
+    }
+    let (code, out, err) = run(&["-d", &p, "-t", r#"[{:person/name "Finn"}]"#, "-q", names]);
+    assert!(code == Some(0) && out.contains("\"Finn\""), "{out}{err}");
+    let (code, _, err) = run(&["-d", &p, "--query", "[:find ?x :where [?e :person/name _]]"]);
+    assert_eq!(code, Some(1), "{err}");
+}
+
+/// A file name without -d was ignored: the commands ran on an empty database in memory.
+#[test]
+fn test_an_argument_without_an_option_is_an_error() {
+    let d = Db::new();
+    let path = d.path();
+    let query = "[:find ?n :where [_ :person/name ?n]]";
+    for args in [[&path, "-q", query], ["-q", query, &path]] {
+        let (code, out, err) = run(&args);
+        assert_eq!(code, Some(1), "{args:?}: {out}");
+        assert!(
+            err.contains("unexpected argument") && err.contains("-d"),
+            "{err}"
+        );
+    }
+}
+
+// Nothing runs against the in-memory store that a failed open leaves in place.
+#[test]
+fn test_failed_open_stops() {
+    let d = tempfile::tempdir().unwrap();
+    let missing = d.path().join("no/such/dir.db");
+    let missing = missing.to_str().unwrap();
+    let tx = r#"[{:db/ident :a/b}]"#;
+    let open = format!(".open {missing}");
+    let transact = format!(".t {tx}");
+    for args in [
+        &["-d", missing, "--transact", tx][..],
+        &["-d", missing, "-e", &transact],
+        &["-e", &open, "-e", &transact],
+    ] {
+        let (code, out, err) = run(args);
+        assert_eq!(code, Some(1), "{args:?}: {out}{err}");
+        assert!(!out.contains("TxReport"), "{args:?}: {out}");
+        assert!(err.contains("unable to open"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn test_failed_commands_exit_non_zero() {
+    let db = Db::new();
+    for cmd in [
+        ".cache :no/such both",
+        ".cache nokeyword both",
+        ".help nosuch",
+        ".open_encrypted x.db key",
+        ".explain_query [:find ?x :where [?e :person/name _]]",
+        ".query_prepared [:find ?x :where [?e :person/name _]]",
+        ".import /no/such/file",
+    ] {
+        let (ok, out, err) = cli(&db.path(), &[cmd], None);
+        assert!(!ok && !err.is_empty(), "{cmd}: {out}{err}");
+    }
+    // Input that can't be read to its end.
+    let script = db.0.path().join("latin1.script");
+    std::fs::write(&script, b".help\n.t [{:person/name \"caf\xe9\"}]\n.help\n").unwrap();
+    let (code, _, err) = run(&["-d", &db.path(), "-f", script.to_str().unwrap()]);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("Error reading input"), "{err}");
+}

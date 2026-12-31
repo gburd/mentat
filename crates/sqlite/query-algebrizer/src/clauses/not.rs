@@ -33,6 +33,10 @@ impl ConjoiningClauses {
                 template.value_bindings.insert(v.clone(), val);
             } else if self.column_bindings.contains_key(v) {
                 let col = self.column_bindings.get(v).unwrap()[0].clone();
+                // If the type is known, the enclosing query checks it.
+                if self.known_type(v).is_none() && self.untyped_columns.contains(&col) {
+                    template.untyped_columns.push(col.clone());
+                }
                 template.column_bindings.insert(v.clone(), vec![col]);
             } else {
                 bail!(AlgebrizerError::UnboundVariable(v.name()));
@@ -57,12 +61,6 @@ impl ConjoiningClauses {
 
         template.process_required_types()?;
         if template.is_known_empty() {
-            return Ok(());
-        }
-
-        // If we don't impose any constraints on the output, we might as well
-        // not exist.
-        if template.wheres.is_empty() {
             return Ok(());
         }
 

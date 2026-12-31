@@ -98,9 +98,21 @@ unique value, in either order, or by retracting the old holder:
 [[:db/retractEntity S] {:db/id C :person/handle "jdoe"}]
 ```
 
+The new holder must be an explicit entid. A tempid that names the value
+upserts into the old holder, so the transaction would assert and retract one
+datom, or give the holder two values: it fails with a cardinality conflict.
+(Before 1.23.0 the embedded engine and DuckDB accepted it and dropped the
+assertion, so the value was left on no entity.)
+
 Two explicit entities asserting one new unique value in one transaction is
 a conflict too; two tempids asserting one `:db.unique/identity` value are
-one entity.
+one entity. If one of them upserts, through that value or another, both are
+the entity it names (since 1.23.0 on the embedded engine and DuckDB; before
+that the value was dropped):
+
+```clojure
+[{:person/handle "jdoe" :person/email "j@x"} {:person/email "j@x" :person/age 7}]
+```
 
 ### Re-asserting and renaming an ident
 
@@ -127,9 +139,11 @@ a write that uses it fails with `ident-not-found`, and a query that uses it
 as a constant matches nothing. Move readers and writers to the new ident
 when you rename.
 
-An ident another entity holds can't be asserted on a second entity in the
-same transaction that retracts it; retract it in one transaction, then
-assert it on the other.
+On the embedded engine and DuckDB one transaction can move an ident to
+another entity, by retracting it from the first and asserting it on the
+second by entid (since 1.23.0; before that both lost it). On pg_mentat that
+is an error: retract the ident in one transaction, then assert it on the
+other.
 
 ### The transaction tempid "datomic.tx"
 

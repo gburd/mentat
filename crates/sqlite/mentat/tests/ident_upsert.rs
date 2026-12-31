@@ -126,3 +126,41 @@ fn rename_ident() {
         .get_entid(&Keyword::namespaced("r", "old"))
         .is_none());
 }
+
+/// #421: one transaction can move an ident to another entity, and swap two.
+#[test]
+fn move_an_ident_in_one_transaction() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("idents.db");
+    let path = path.to_str().unwrap();
+    let mut s = Store::open(path).expect("opened");
+    let r = s
+        .transact(
+            r#"[{:db/id "a" :db/ident :i/x} {:db/id "b" :db/doc "b"} {:db/id "c" :db/ident :i/y}]"#,
+        )
+        .expect("idents");
+    let (a, b, c) = (r.tempids["a"], r.tempids["b"], r.tempids["c"]);
+    let ident = |s: &Store, n: &str| {
+        let schema = s.current_schema().unwrap();
+        schema.get_entid(&Keyword::namespaced("i", n)).map(|e| e.0)
+    };
+    // To an entity with no ident, then to an entity that had another one, both ways round.
+    s.transact(&format!(
+        "[[:db/retract {a} :db/ident :i/x] [:db/add {b} :db/ident :i/x]]"
+    ))
+    .expect("move");
+    assert_eq!(ident(&s, "x"), Some(b));
+    s.transact(&format!(
+        "[[:db/retract {b} :db/ident :i/x] [:db/add {a} :db/ident :i/x]]"
+    ))
+    .expect("move back");
+    assert_eq!(ident(&s, "x"), Some(a));
+    s.transact(&format!(
+        "[[:db/add {a} :db/ident :i/y] [:db/add {c} :db/ident :i/x]]"
+    ))
+    .expect("swap");
+    assert_eq!((ident(&s, "x"), ident(&s, "y")), (Some(c), Some(a)));
+    drop(s);
+    let s = Store::open(path).expect("reopened");
+    assert_eq!((ident(&s, "x"), ident(&s, "y")), (Some(c), Some(a)));
+}

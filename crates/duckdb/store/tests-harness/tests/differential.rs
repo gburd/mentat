@@ -238,6 +238,7 @@ fn duckdb_matches_sqlite() {
         .iter()
         .copied()
         .chain(pulls.copied())
+        .chain(FULLTEXT[..3].iter().copied())
         .collect();
     // And both bounds: since the previous tx, as of this one.
     for (i, &t) in tx_ids.iter().enumerate() {

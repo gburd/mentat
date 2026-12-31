@@ -46,6 +46,10 @@ pub enum MentatError {
     #[error("invalid argument name: '{0}'")]
     InvalidArgumentName(String),
 
+    /// A query variable couldn't be bound to the value given (`QueryBuilder::bind_failed`).
+    #[error("invalid query binding: {0}")]
+    InvalidBinding(String),
+
     /// Bad JSON query options (`mentat::options_from_json`).
     #[error("query options: {0}")]
     BadQueryOptions(String),
@@ -69,6 +73,10 @@ pub enum MentatError {
 
     #[error("Lost the transact() race!")]
     UnexpectedLostTransactRace,
+
+    /// SQLite ended the transaction on an earlier error (a full disk, an I/O error, an interrupt).
+    #[error("an earlier error rolled back this transaction; nothing in it was saved")]
+    TransactionRolledBack,
 
     #[error("missing core attribute {0}")]
     MissingCoreVocabulary(edn::query::Keyword),

@@ -178,8 +178,8 @@ All four functions are registered with `SQLITE_UTF8 | SQLITE_DIRECTONLY`:
   columns in an untrusted schema. Such a call fails with "unsafe use of edn_q".
 - Each function body runs under `std::panic::catch_unwind`. An error or a panic
   becomes `sqlite3_result_error`, so a Rust panic never unwinds into C.
-- A `db_path` that names the host's own `main` database file is rejected. See
-  the next section.
+- A `db_path` that names the host's own `main` database file is rejected, also as
+  a `file:` URI or through a link. See the next section.
 
 ## Two SQLites: why this design
 

@@ -46,7 +46,7 @@
 //! keep everything straight.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::iter::once;
 
 use crate::db;
@@ -71,7 +71,7 @@ use crate::metadata;
 use crate::schema::SchemaBuilding;
 use crate::tx_checking;
 use crate::types::{AVMap, AVPair, PartitionMap, TransactableValue};
-use crate::upsert_resolution::{FinalPopulations, Generation};
+use crate::upsert_resolution::{FinalPopulations, Generation, OneEntity};
 use crate::watcher::TransactWatcher;
 use edn::entities as entmod;
 use edn::entities::{AttributePlace, BuiltinTxFn, Entity, OpType, TempId, ValuePlace, TX_TEMPID};
@@ -221,6 +221,7 @@ where
     pub(crate) fn resolve_temp_id_avs(
         &self,
         temp_id_avs: &[(TempIdHandle, AVPair)],
+        holders: &mut HashMap<AVPair, Option<Entid>>,
     ) -> Result<TempIdMap> {
         if temp_id_avs.is_empty() {
             return Ok(TempIdMap::default());
@@ -236,6 +237,8 @@ where
         let av_map: AVMap = self.store.resolve_avs(&av_pairs[..])?;
 
         debug!("looked up avs {:?}", av_map);
+        let holder = |av: &AVPair| (av.clone(), av_map.get(av).copied());
+        holders.extend(av_pairs.iter().copied().map(holder));
 
         // Map id->entid.
         let mut tempids: TempIdMap = TempIdMap::default();
@@ -458,42 +461,48 @@ where
     /// resulting database. Upsert has already moved a tempid that names a held
     /// :db.unique/identity value onto its holder, so what is left is an explicit entid, the
     /// transaction entity (#414), or a :db.unique/value assertion: none of them upserts.
-    fn check_unique_values(&self, trie: &AEVTrie) -> Result<()> {
+    ///
+    /// `holders` has the values that upserting has looked for in the store, and who holds them.
+    ///
+    /// Drops the values that their entity holds already, as every tempid does that has upserted:
+    /// the check is what tells, and writing them again would cost as much as writing new ones.
+    fn check_unique_values(
+        &self,
+        trie: &mut AEVTrie,
+        mut holders: HashMap<AVPair, Option<Entid>>,
+    ) -> Result<()> {
         let mut held: Vec<(AVPair, &Attribute, Entid)> = vec![];
-        for ((a, attribute), evs) in trie {
+        for ((a, attribute), evs) in trie.iter() {
             if attribute.unique.is_none() {
                 continue;
             }
+            let mut asserted: HashMap<&TypedValue, Entid> = HashMap::new();
             for (&e, ars) in evs {
                 for v in &ars.add {
-                    if let Some((&other, _)) =
-                        evs.iter().find(|(&o, ars)| o != e && ars.add.contains(v))
-                    {
+                    if let Some(other) = asserted.insert(v, e) {
                         bail!(self.unique_conflict(*a, attribute, v, other, e));
                     }
                     held.push(((*a, v.clone()), attribute, e));
                 }
             }
         }
-        if held.is_empty() {
-            return Ok(());
+        let others: Vec<&AVPair> = held
+            .iter()
+            .map(|(av, ..)| av)
+            .filter(|av| !holders.contains_key(av))
+            .collect();
+        for (&av, &e) in self.store.resolve_avs(&others)?.iter() {
+            holders.insert(av.clone(), Some(e));
         }
-        // One value type per resolve_avs call: DuckDB's VALUES list can't mix
-        // types in one column.
-        let mut holders = HashMap::new();
-        let mut by_type: BTreeMap<ValueType, Vec<&AVPair>> = BTreeMap::new();
-        for (av, _, _) in &held {
-            by_type.entry(av.1.value_type()).or_default().push(av);
-        }
-        for avs in by_type.values() {
-            for (&av, &e) in self.store.resolve_avs(&avs[..])?.iter() {
-                holders.insert(av, e);
-            }
-        }
+        let mut present = vec![];
         for (av @ (a, v), attribute, e) in &held {
-            let Some(&holder) = holders.get(av) else {
+            let Some(&Some(holder)) = holders.get(av) else {
                 continue;
             };
+            if holder == *e {
+                present.push(((*a, *attribute), *e, v));
+                continue;
+            }
             let released = trie
                 .get(&(*a, *attribute))
                 .and_then(|evs| evs.get(&holder))
@@ -501,8 +510,13 @@ where
                     o.retract.contains(v)
                         || (!attribute.multival && !o.add.is_empty() && !o.add.contains(v))
                 });
-            if holder != *e && !released {
+            if !released {
                 bail!(self.unique_conflict(*a, attribute, v, holder, *e));
+            }
+        }
+        for (key, e, v) in present {
+            if let Some(ars) = trie.get_mut(&key).and_then(|evs| evs.get_mut(&e)) {
+                ars.add.remove(v);
             }
         }
         Ok(())
@@ -1212,7 +1226,10 @@ where
         // Now we can collect upsert populations.
         let (mut generation, inert_terms) = Generation::from(terms, self.schema)?;
 
-        // And evolve them forward.
+        // And evolve them forward, with every tempid that has upserted so far.
+        let mut upserted = TempIdMap::default();
+        let mut holders = HashMap::new();
+        let mut same = OneEntity::new(generation.asserted_identities());
         while generation.can_evolve() {
             debug!("generation {:?}", generation);
 
@@ -1220,24 +1237,23 @@ where
             debug!("trying to resolve avs {:?}", tempid_avs);
 
             // Evolve further.
-            let temp_id_map: TempIdMap = self.resolve_temp_id_avs(&tempid_avs[..])?;
+            let mut temp_id_map: TempIdMap =
+                self.resolve_temp_id_avs(&tempid_avs[..], &mut holders)?;
 
             debug!("resolved avs for tempids {:?}", temp_id_map);
-
-            generation = generation.evolve_one_step(&temp_id_map);
 
             // Errors.  BTree* since we want deterministic results.
             let mut conflicting_upserts: BTreeMap<TempId, BTreeSet<KnownEntid>> =
                 BTreeMap::default();
 
             // Report each tempid that resolves via upsert.
-            for (tempid, entid) in temp_id_map {
+            for (tempid, &entid) in &temp_id_map {
                 // Since `UpsertEV` instances always transition to `UpsertE` instances, it might be
                 // that a tempid resolves in two generations, and those resolutions might conflict.
-                if let Some(previous) = tempids.insert((*tempid).clone(), entid) {
+                if let Some(previous) = tempids.insert((**tempid).clone(), entid) {
                     if entid != previous {
                         conflicting_upserts
-                            .entry((*tempid).clone())
+                            .entry((**tempid).clone())
                             .or_insert_with(|| once(previous).collect::<BTreeSet<_>>())
                             .insert(entid);
                     }
@@ -1252,16 +1268,26 @@ where
                 ));
             }
 
+            // The others that are one entity with a tempid that upserted.  If two that did are one,
+            // they assert a unique value on two entities, which `check_unique_values` reports.
+            for (tempid, entid) in same.resolve(&temp_id_map) {
+                tempids.insert((*tempid).clone(), entid);
+                temp_id_map.insert(tempid, entid);
+            }
+
             debug!("tempids {:?}", tempids);
+
+            generation.evolve_one_step(&temp_id_map, &upserted);
+            upserted.extend(temp_id_map);
         }
 
-        generation.allocate_unresolved_upserts()?;
+        generation.allocate_unresolved_upserts(&upserted);
 
         debug!("final generation {:?}", generation);
 
         // Allocate entids for tempids that didn't upsert.  BTreeMap so this is deterministic.
         let unresolved_temp_ids: BTreeMap<TempIdHandle, usize> =
-            generation.temp_ids_in_allocations(self.schema)?;
+            generation.temp_ids_in_allocations(&same)?;
 
         debug!("unresolved tempids {:?}", unresolved_temp_ids);
 
@@ -1311,6 +1337,7 @@ where
 
         let tx_instant;
         let datom_counts;
+        let changes: Vec<(Entid, Entid, TypedValue, bool)>;
         {
             // TODO: Don't use this block to scope borrowing the schema; instead, extract a helper function.
 
@@ -1338,6 +1365,15 @@ where
                 ));
             }
 
+            if let Some((e, a)) = tx_checking::not_a_number(&aev_trie) {
+                bail!(DbErrorKind::NotANumber(
+                    e,
+                    self.schema
+                        .get_ident(a)
+                        .map_or_else(|| a.to_string(), |k| k.to_string())
+                ));
+            }
+
             let errors = tx_checking::cardinality_conflicts(&aev_trie);
             if !errors.is_empty() {
                 bail!(DbErrorKind::SchemaConstraintViolation(
@@ -1345,7 +1381,7 @@ where
                 ));
             }
 
-            self.check_unique_values(&aev_trie)?;
+            self.check_unique_values(&mut aev_trie, holders)?;
 
             // Pipeline stage 4: final terms (after rewriting) -> DB insertions.
             // Collect into non_fts_*.
@@ -1411,41 +1447,27 @@ where
             }
             datom_counts = self.store.transaction_datom_counts(self.tx_id)?;
 
-            // The watchers (attribute caches, observers) see what the transaction did: a
-            // retraction that matched no datom is left out (#362).
-            let has_retractions = [&non_fts_one, &non_fts_many, &fts_one, &fts_many]
-                .iter()
-                .any(|q| q.iter().any(|r| !r.4));
-            let unmatched: HashSet<(Entid, Entid, TypedValue)> = if has_retractions {
-                self.store.unmatched_retractions()?.into_iter().collect()
+            // What to tell the watchers (attribute caches, observers): the datoms the transaction
+            // asserted and retracted, not its terms.  An assertion of a live datom and a
+            // retraction of an absent one change nothing (#362, #377), and a new value of a
+            // cardinality-one attribute also retracts the old one.
+            changes = if !self.watcher.is_active() {
+                vec![]
+            } else if let Some(changed) = self.store.changed_datoms()? {
+                changed
             } else {
-                HashSet::new()
+                [non_fts_one, non_fts_many, fts_one, fts_many]
+                    .into_iter()
+                    .flatten()
+                    .map(|(e, a, _, v, added)| (e, a, v, added))
+                    .collect()
             };
-            for (e, a, _, v, added) in non_fts_one
-                .iter()
-                .chain(&non_fts_many)
-                .chain(&fts_one)
-                .chain(&fts_many)
-            {
-                if *added {
-                    self.watcher.datom(OpType::Add, *e, *a, v);
-                } else if unmatched.is_empty() || !unmatched.contains(&(*e, *a, v.clone())) {
-                    self.watcher.datom(OpType::Retract, *e, *a, v);
-                }
-            }
         }
-
-        self.watcher.done(&self.tx_id, self.schema)?;
 
         if tx_might_update_metadata {
             // Extract changes to metadata from the store.
-            let metadata_assertions = match action {
-                TransactorAction::Materialize => self.store.resolved_metadata_assertions()?,
-                TransactorAction::MaterializeAndCommit => {
-                    self.store.committed_metadata_assertions(self.tx_id)?
-                }
-            };
-            let mut new_schema = (*self.schema_for_mutation).clone(); // Clone the underlying Schema for modification.
+            let metadata_assertions = self.store.resolved_metadata_assertions()?;
+            let mut new_schema = (*self.schema_for_mutation).clone();
             let metadata_report = metadata::update_schema_from_entid_quadruples(
                 &mut new_schema,
                 metadata_assertions,
@@ -1456,15 +1478,21 @@ where
             // regular transactor code paths, updating the schema and materialized views uniformly.
             // But, belt-and-braces: handle it gracefully.
             if new_schema != *self.schema_for_mutation {
-                let old_schema = (*self.schema_for_mutation).clone(); // Clone the original Schema for comparison.
-                *self.schema_for_mutation.to_mut() = new_schema; // Store the new Schema.
                 self.store.update_metadata(
-                    &old_schema,
                     &self.schema_for_mutation,
+                    &new_schema,
                     &metadata_report,
                 )?;
+                self.schema_for_mutation = Cow::Owned(new_schema);
             }
         }
+
+        // Last, so that a transaction that fails tells the watchers nothing.
+        for (e, a, v, added) in &changes {
+            let op = if *added { OpType::Add } else { OpType::Retract };
+            self.watcher.datom(op, *e, *a, v);
+        }
+        self.watcher.done(&self.tx_id, self.schema)?;
 
         Ok(TxReport::new(
             self.tx_id,

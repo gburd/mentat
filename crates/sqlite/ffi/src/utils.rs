@@ -14,13 +14,19 @@ pub mod strings {
 
     use mentat::Keyword;
 
+    /// The text of a C string argument. Panics if it is null or not valid UTF-8, which
+    /// `catch_panic` reports to the caller: an empty string in its place would be a wrong value,
+    /// or, as a path, an in-memory store.
+    ///
     /// # Safety
     ///
-    /// This function TODO
+    /// `cchar` must be null or point to a NUL-terminated string that outlives the result.
     pub unsafe fn c_char_to_string(cchar: *const c_char) -> &'static str {
-        assert!(!cchar.is_null());
+        assert!(!cchar.is_null(), "Unexpected null pointer: string argument");
         let c_str = CStr::from_ptr(cchar);
-        c_str.to_str().unwrap_or("")
+        c_str.to_str().unwrap_or_else(|e| {
+            panic!("string argument {c_str:?} is not valid UTF-8: {e}");
+        })
     }
 
     pub fn string_to_c_char<T>(r_string: T) -> *mut c_char
@@ -30,11 +36,15 @@ pub mod strings {
         CString::new(r_string.into()).unwrap().into_raw()
     }
 
+    /// The keyword `:namespace/name` (the colon is optional). Panics if there isn't exactly one
+    /// slash with something on both sides.
     pub fn kw_from_string(keyword_string: &'static str) -> Keyword {
-        // TODO: validate. The input might not be a keyword!
-        let attr_name = keyword_string.trim_start_matches(':');
-        let parts: Vec<&str> = attr_name.split('/').collect();
-        Keyword::namespaced(parts[0], parts[1])
+        match keyword_string.trim_start_matches(':').split_once('/') {
+            Some((ns, name)) if !ns.is_empty() && !name.is_empty() && !name.contains('/') => {
+                Keyword::namespaced(ns, name)
+            }
+            _ => panic!("expected a keyword :namespace/name, got {keyword_string:?}"),
+        }
     }
 }
 

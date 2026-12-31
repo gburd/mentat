@@ -13,9 +13,9 @@
 //! This module implements the upsert resolution algorithm described at
 //! https://github.com/mozilla/mentat/wiki/Transacting:-upsert-resolution-algorithm.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use petgraph::unionfind;
+use indexmap::{IndexMap, IndexSet};
 
 use crate::internal_types::{
     Population, TempIdHandle, TempIdMap, Term, TermWithTempIds, TermWithoutTempIds, TypedValueOr,
@@ -25,7 +25,7 @@ use db_traits::errors::{DbErrorKind, Result};
 
 use mentat_core::util::Either::*;
 
-use core_traits::{attribute, Attribute, Entid, TypedValue};
+use core_traits::{attribute, Attribute, Entid, KnownEntid, TypedValue};
 
 use crate::schema::SchemaBuilding;
 use edn::entities::OpType;
@@ -39,41 +39,191 @@ struct UpsertE(TempIdHandle, Entid, TypedValue);
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialOrd, PartialEq)]
 struct UpsertEV(TempIdHandle, Entid, TempIdHandle);
 
+/// An identity value that a tempid asserts: [:db/add TEMPID a v], where v can be a tempid too.
+pub(crate) type AssertedIdentity = (TempIdHandle, Entid, TypedValueOr<TempIdHandle>);
+
+/// Which tempids are one entity: those that assert the same identity value.
+///
+/// Two values that are tempids are the same if those are one entity, so joining two tempids can
+/// join others.  Every step looks only at the values it changes, because a list that is linked by
+/// identity refs takes as many steps as it has links.
+pub(crate) struct OneEntity {
+    asserted: Vec<AssertedIdentity>,
+    tempids: IndexSet<TempIdHandle>,
+    group_of: Vec<usize>,
+    groups: Vec<TempIdGroup>,
+    /// A tempid that asserts the value.
+    holders: HashMap<(Entid, IdentityValue), usize>,
+}
+
+/// Tempids, by their index, that are one entity.
+#[derive(Default)]
+struct TempIdGroup {
+    tempids: Vec<usize>,
+    /// The rows of `asserted` whose value is one of the tempids.
+    values: Vec<usize>,
+    /// The entity, once one of the tempids has resolved.
+    entid: Option<KnownEntid>,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+enum IdentityValue {
+    Entity(Entid),
+    Group(usize),
+    Other(TypedValue),
+}
+
+impl OneEntity {
+    pub(crate) fn new(asserted: Vec<AssertedIdentity>) -> OneEntity {
+        let mut tempids = IndexSet::with_capacity(asserted.len());
+        let mut groups: Vec<TempIdGroup> = Vec::with_capacity(asserted.len());
+        let mut index = |t: &TempIdHandle, groups: &mut Vec<TempIdGroup>| {
+            let (t, new) = tempids.insert_full(t.clone());
+            if new {
+                groups.push(TempIdGroup {
+                    tempids: vec![t],
+                    ..Default::default()
+                });
+            }
+            t
+        };
+        for (row, (t, _, v)) in asserted.iter().enumerate() {
+            index(t, &mut groups);
+            if let Right(v) = v {
+                let v = index(v, &mut groups);
+                groups[v].values.push(row);
+            }
+        }
+        let mut one_entity = OneEntity {
+            group_of: (0..groups.len()).collect(),
+            holders: HashMap::with_capacity(asserted.len()),
+            asserted,
+            tempids,
+            groups,
+        };
+        one_entity.join((0..one_entity.asserted.len()).collect(), &mut vec![]);
+        one_entity
+    }
+
+    fn index(&self, t: &TempIdHandle) -> usize {
+        self.tempids.get_index_of(t).expect("every tempid")
+    }
+
+    /// These tempids have resolved.  Returns the others that are the same entities.  If two that
+    /// have are one, the others are either.
+    pub(crate) fn resolve(&mut self, resolved: &TempIdMap) -> Vec<(TempIdHandle, KnownEntid)> {
+        let mut resolved_here: Vec<_> = resolved.iter().map(|(t, &e)| (self.index(t), e)).collect();
+        resolved_here.sort_unstable();
+        let (mut rows, mut others) = (vec![], vec![]);
+        for (t, e) in resolved_here {
+            self.set_entid(self.group_of[t], e, &mut rows, &mut others);
+        }
+        self.join(rows, &mut others);
+        let others = others
+            .into_iter()
+            .map(|(t, e)| (self.tempids[t].clone(), e));
+        others.filter(|(t, _)| !resolved.contains_key(t)).collect()
+    }
+
+    /// The tempids of the group are this entity, and the values that are one of them have to be
+    /// looked at again.
+    fn set_entid(
+        &mut self,
+        group: usize,
+        entid: KnownEntid,
+        rows: &mut Vec<usize>,
+        resolved: &mut Vec<(usize, KnownEntid)>,
+    ) {
+        let group = &mut self.groups[group];
+        if group.entid.is_none() {
+            group.entid = Some(entid);
+            resolved.extend(group.tempids.iter().map(|&t| (t, entid)));
+            rows.extend(&group.values);
+        }
+    }
+
+    /// Join the tempids that assert the values in these rows with others that assert the same.
+    /// Adds those that resolve by that to `resolved`.
+    fn join(&mut self, mut rows: Vec<usize>, resolved: &mut Vec<(usize, KnownEntid)>) {
+        while let Some(row) = rows.pop() {
+            let (t, a, v) = &self.asserted[row];
+            let value = match v {
+                Left(TypedValue::Ref(e)) => IdentityValue::Entity(*e),
+                Left(v) => IdentityValue::Other(v.clone()),
+                Right(v) => {
+                    let group = self.group_of[self.index(v)];
+                    match self.groups[group].entid {
+                        Some(e) => IdentityValue::Entity(e.0),
+                        None => IdentityValue::Group(group),
+                    }
+                }
+            };
+            let t = self.index(t);
+            let holder = *self.holders.entry((*a, value)).or_insert(t);
+            let (mut from, mut to) = (self.group_of[t], self.group_of[holder]);
+            if from == to {
+                continue;
+            }
+            for (group, other) in [(from, to), (to, from)] {
+                if let Some(e) = self.groups[other].entid {
+                    self.set_entid(group, e, &mut rows, resolved);
+                }
+            }
+            // Moving the smaller one keeps this fast for a group that grows by one at a time.
+            if self.groups[from].tempids.len() > self.groups[to].tempids.len() {
+                std::mem::swap(&mut from, &mut to);
+            }
+            let moved = std::mem::take(&mut self.groups[from]);
+            for &t in &moved.tempids {
+                self.group_of[t] = to;
+            }
+            rows.extend(&moved.values);
+            self.groups[to].tempids.extend(moved.tempids);
+            self.groups[to].values.extend(moved.values);
+        }
+    }
+
+    /// One of the tempids that are one entity with `t`, the same for all of them.
+    pub(crate) fn one_of<'t>(&'t self, t: &'t TempIdHandle) -> &'t TempIdHandle {
+        match self.tempids.get_index_of(t) {
+            Some(i) => &self.tempids[self.groups[self.group_of[i]].tempids[0]],
+            None => t,
+        }
+    }
+}
+
 /// A generation collects entities into populations at a single evolutionary step in the upsert
 /// resolution evolution process.
 ///
 /// The upsert resolution process is only concerned with [:db/add ...] entities until the final
 /// entid allocations.  That's why we separate into special simple and complex upsert types
 /// immediately, and then collect the more general term types for final resolution.
-#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialOrd, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Generation {
     /// "Simple upserts" that look like [:db/add TEMPID a v], where a is :db.unique/identity.
     upserts_e: Vec<UpsertE>,
 
-    /// "Complex upserts" that look like [:db/add TEMPID a OTHERID], where a is :db.unique/identity
-    upserts_ev: Vec<UpsertEV>,
+    /// "Complex upserts" that look like [:db/add TEMPID a OTHERID], where a is
+    /// :db.unique/identity, by OTHERID.
+    upserts_ev: IndexMap<TempIdHandle, Vec<UpsertEV>>,
 
     /// Entities that look like:
     /// - [:db/add TEMPID b OTHERID].  b may be :db.unique/identity if it has failed to upsert.
     /// - [:db/add TEMPID b v].  b may be :db.unique/identity if it has failed to upsert.
     /// - [:db/add e b OTHERID].
+    ///
+    /// Some of these tempids may have resolved: `allocate_unresolved_upserts` replaces them, once.
     allocations: Vec<TermWithTempIds>,
 
-    /// Entities that upserted and no longer reference tempids.  These assertions are guaranteed to
-    /// be in the store.
-    upserted: Vec<TermWithoutTempIds>,
-
-    /// Entities that resolved due to other upserts and no longer reference tempids.  These
-    /// assertions may or may not be in the store.
+    /// Entities that upserted, or resolved due to other upserts, and no longer reference tempids.
+    /// These assertions may or may not be in the store: a tempid that upserts through one identity
+    /// attribute can assert another, and the transaction can retract the value it upserted on.
     resolved: Vec<TermWithoutTempIds>,
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialOrd, PartialEq)]
 pub(crate) struct FinalPopulations {
-    /// Upserts that upserted.
-    pub upserted: Vec<TermWithoutTempIds>,
-
-    /// Allocations that resolved due to other upserts.
+    /// Upserts that upserted, and allocations that resolved due to other upserts.
     pub resolved: Vec<TermWithoutTempIds>,
 
     /// Allocations that required new entid allocations.
@@ -99,7 +249,8 @@ impl Generation {
             match term {
                 Term::AddOrRetract(op, Right(e), a, Right(v)) => {
                     if op == OpType::Add && is_unique(a)? {
-                        generation.upserts_ev.push(UpsertEV(e, a, v));
+                        let upserts = generation.upserts_ev.entry(v.clone()).or_default();
+                        upserts.push(UpsertEV(e, a, v));
                     } else {
                         generation
                             .allocations
@@ -138,92 +289,34 @@ impl Generation {
     }
 
     /// Evolve this generation one step further by rewriting the existing :db/add entities using the
-    /// given temporary IDs.
+    /// tempids that resolved in this step, and in `earlier` ones: an `UpsertEV` can turn into an
+    /// `UpsertE` of a tempid that resolved before.
     ///
-    /// TODO: Considering doing this in place; the function already consumes `self`.
-    pub(crate) fn evolve_one_step(self, temp_id_map: &TempIdMap) -> Generation {
-        // We'll iterate our own allocations to resolve more things, but terms that have already
-        // resolved stay resolved.
-        let mut next = Generation {
-            resolved: self.resolved,
-            ..Default::default()
-        };
-
-        for UpsertE(t, a, v) in self.upserts_e {
-            match temp_id_map.get(&*t) {
-                Some(&n) => next.upserted.push(Term::AddOrRetract(OpType::Add, n, a, v)),
+    /// The cost is that of the terms that change: there can be as many steps as terms.
+    pub(crate) fn evolve_one_step(&mut self, step: &TempIdMap, earlier: &TempIdMap) {
+        for UpsertE(t, a, v) in std::mem::take(&mut self.upserts_e) {
+            match step.get(&*t).or_else(|| earlier.get(&*t)) {
+                Some(&n) => self.resolved.push(Term::AddOrRetract(OpType::Add, n, a, v)),
                 None => {
-                    next.allocations
+                    self.allocations
                         .push(Term::AddOrRetract(OpType::Add, Right(t), a, Left(v)))
                 }
             }
         }
 
-        for UpsertEV(t1, a, t2) in self.upserts_ev {
-            match (temp_id_map.get(&*t1), temp_id_map.get(&*t2)) {
-                (Some(_), Some(&n2)) => {
-                    // Even though we can resolve entirely, it's possible that the remaining upsert
-                    // could conflict.  Moving straight to resolved doesn't give us a chance to
-                    // search the store for the conflict.
-                    next.upserts_e.push(UpsertE(t1, a, TypedValue::Ref(n2.0)))
+        for (t2, &n2) in step {
+            for UpsertEV(t1, a, t2) in self.upserts_ev.swap_remove(t2).unwrap_or_default() {
+                if earlier.contains_key(&*t1) {
+                    self.allocations
+                        .push(Term::AddOrRetract(OpType::Add, Right(t1), a, Right(t2)))
+                } else {
+                    // Even though we may be able to resolve entirely, it's possible that the
+                    // remaining upsert could conflict.  Moving straight to resolved doesn't give
+                    // us a chance to search the store for the conflict.
+                    self.upserts_e.push(UpsertE(t1, a, TypedValue::Ref(n2.0)))
                 }
-                (None, Some(&n2)) => next.upserts_e.push(UpsertE(t1, a, TypedValue::Ref(n2.0))),
-                (Some(&n1), None) => {
-                    next.allocations
-                        .push(Term::AddOrRetract(OpType::Add, Left(n1), a, Right(t2)))
-                }
-                (None, None) => next.upserts_ev.push(UpsertEV(t1, a, t2)),
             }
         }
-
-        // There's no particular need to separate resolved from allocations right here and right
-        // now, although it is convenient.
-        for term in self.allocations {
-            // TODO: find an expression that destructures less?  I still expect this to be efficient
-            // but it's a little verbose.
-            match term {
-                Term::AddOrRetract(op, Right(t1), a, Right(t2)) => {
-                    match (temp_id_map.get(&*t1), temp_id_map.get(&*t2)) {
-                        (Some(&n1), Some(&n2)) => {
-                            next.resolved
-                                .push(Term::AddOrRetract(op, n1, a, TypedValue::Ref(n2.0)))
-                        }
-                        (None, Some(&n2)) => next.allocations.push(Term::AddOrRetract(
-                            op,
-                            Right(t1),
-                            a,
-                            Left(TypedValue::Ref(n2.0)),
-                        )),
-                        (Some(&n1), None) => {
-                            next.allocations
-                                .push(Term::AddOrRetract(op, Left(n1), a, Right(t2)))
-                        }
-                        (None, None) => {
-                            next.allocations
-                                .push(Term::AddOrRetract(op, Right(t1), a, Right(t2)))
-                        }
-                    }
-                }
-                Term::AddOrRetract(op, Right(t), a, Left(v)) => match temp_id_map.get(&*t) {
-                    Some(&n) => next.resolved.push(Term::AddOrRetract(op, n, a, v)),
-                    None => next
-                        .allocations
-                        .push(Term::AddOrRetract(op, Right(t), a, Left(v))),
-                },
-                Term::AddOrRetract(op, Left(e), a, Right(t)) => match temp_id_map.get(&*t) {
-                    Some(&n) => {
-                        next.resolved
-                            .push(Term::AddOrRetract(op, e, a, TypedValue::Ref(n.0)))
-                    }
-                    None => next
-                        .allocations
-                        .push(Term::AddOrRetract(op, Left(e), a, Right(t))),
-                },
-                Term::AddOrRetract(_, Left(_), _, Left(_)) => unreachable!(),
-            }
-        }
-
-        next
     }
 
     // Collect id->[a v] pairs that might upsert at this evolutionary step.
@@ -238,18 +331,73 @@ impl Generation {
         temp_id_avs
     }
 
-    /// Evolve potential upserts that haven't resolved into allocations.
-    pub(crate) fn allocate_unresolved_upserts(&mut self) -> Result<()> {
-        let mut upserts_ev = vec![];
-        ::std::mem::swap(&mut self.upserts_ev, &mut upserts_ev);
+    /// The identity values that tempids assert, before any evolution.
+    pub(crate) fn asserted_identities(&self) -> Vec<AssertedIdentity> {
+        let upserts_e = self.upserts_e.iter();
+        let upserts_ev = self.upserts_ev.values().flatten();
+        upserts_e
+            .map(|UpsertE(t, a, v)| (t.clone(), *a, Left(v.clone())))
+            .chain(upserts_ev.map(|UpsertEV(t, a, v)| (t.clone(), *a, Right(v.clone()))))
+            .collect()
+    }
 
+    /// Evolve potential upserts that haven't resolved into allocations, and replace the tempids that
+    /// have resolved, in any step, in all allocations.
+    pub(crate) fn allocate_unresolved_upserts(&mut self, upserted: &TempIdMap) {
+        let unresolved = std::mem::take(&mut self.upserts_ev);
         self.allocations.extend(
-            upserts_ev.into_iter().map(|UpsertEV(t1, a, t2)| {
-                Term::AddOrRetract(OpType::Add, Right(t1), a, Right(t2))
-            }),
+            unresolved
+                .into_values()
+                .flatten()
+                .map(|UpsertEV(t1, a, t2)| {
+                    Term::AddOrRetract(OpType::Add, Right(t1), a, Right(t2))
+                }),
         );
 
-        Ok(())
+        for term in std::mem::take(&mut self.allocations) {
+            // TODO: find an expression that destructures less?  I still expect this to be efficient
+            // but it's a little verbose.
+            match term {
+                Term::AddOrRetract(op, Right(t1), a, Right(t2)) => {
+                    match (upserted.get(&*t1), upserted.get(&*t2)) {
+                        (Some(&n1), Some(&n2)) => {
+                            self.resolved
+                                .push(Term::AddOrRetract(op, n1, a, TypedValue::Ref(n2.0)))
+                        }
+                        (None, Some(&n2)) => self.allocations.push(Term::AddOrRetract(
+                            op,
+                            Right(t1),
+                            a,
+                            Left(TypedValue::Ref(n2.0)),
+                        )),
+                        (Some(&n1), None) => {
+                            self.allocations
+                                .push(Term::AddOrRetract(op, Left(n1), a, Right(t2)))
+                        }
+                        (None, None) => {
+                            self.allocations
+                                .push(Term::AddOrRetract(op, Right(t1), a, Right(t2)))
+                        }
+                    }
+                }
+                Term::AddOrRetract(op, Right(t), a, Left(v)) => match upserted.get(&*t) {
+                    Some(&n) => self.resolved.push(Term::AddOrRetract(op, n, a, v)),
+                    None => self
+                        .allocations
+                        .push(Term::AddOrRetract(op, Right(t), a, Left(v))),
+                },
+                Term::AddOrRetract(op, Left(e), a, Right(t)) => match upserted.get(&*t) {
+                    Some(&n) => {
+                        self.resolved
+                            .push(Term::AddOrRetract(op, e, a, TypedValue::Ref(n.0)))
+                    }
+                    None => self
+                        .allocations
+                        .push(Term::AddOrRetract(op, Left(e), a, Right(t))),
+                },
+                Term::AddOrRetract(_, Left(_), _, Left(_)) => unreachable!(),
+            }
+        }
     }
 
     /// After evolution is complete, yield the set of tempids that require entid allocation.
@@ -258,7 +406,7 @@ impl Generation {
     /// of contiguous integer labels.
     pub(crate) fn temp_ids_in_allocations(
         &self,
-        schema: &Schema,
+        same: &OneEntity,
     ) -> Result<BTreeMap<TempIdHandle, usize>> {
         assert!(self.upserts_e.is_empty(), "All upserts should have been upserted, resolved, or moved to the allocated population!");
         assert!(self.upserts_ev.is_empty(), "All upserts should have been upserted, resolved, or moved to the allocated population!");
@@ -266,33 +414,17 @@ impl Generation {
         let mut temp_ids: BTreeSet<TempIdHandle> = BTreeSet::default();
         // Tempids in entity position: each is the entity of a datom this transaction asserts.
         let mut entity_temp_ids: BTreeSet<TempIdHandle> = BTreeSet::default();
-        let mut tempid_avs: BTreeMap<(Entid, TypedValueOr<TempIdHandle>), Vec<TempIdHandle>> =
-            BTreeMap::default();
 
         for term in self.allocations.iter() {
             match term {
-                Term::AddOrRetract(OpType::Add, Right(ref t1), a, Right(ref t2)) => {
+                Term::AddOrRetract(OpType::Add, Right(ref t1), _, Right(ref t2)) => {
                     temp_ids.insert(t1.clone());
                     temp_ids.insert(t2.clone());
                     entity_temp_ids.insert(t1.clone());
-                    let attribute: &Attribute = schema.require_attribute_for_entid(*a)?;
-                    if attribute.unique == Some(attribute::Unique::Identity) {
-                        tempid_avs
-                            .entry((*a, Right(t2.clone())))
-                            .or_default()
-                            .push(t1.clone());
-                    }
                 }
-                Term::AddOrRetract(OpType::Add, Right(ref t), a, ref x @ Left(_)) => {
+                Term::AddOrRetract(OpType::Add, Right(ref t), _, Left(_)) => {
                     temp_ids.insert(t.clone());
                     entity_temp_ids.insert(t.clone());
-                    let attribute: &Attribute = schema.require_attribute_for_entid(*a)?;
-                    if attribute.unique == Some(attribute::Unique::Identity) {
-                        tempid_avs
-                            .entry((*a, x.clone()))
-                            .or_default()
-                            .push(t.clone());
-                    }
                 }
                 Term::AddOrRetract(OpType::Add, Left(_), _, Right(ref t)) => {
                     temp_ids.insert(t.clone());
@@ -311,48 +443,18 @@ impl Generation {
             bail!(DbErrorKind::TempIdNotAnEntity((**t).clone()));
         }
 
-        // Now we union-find all the known tempids.  Two tempids are unioned if they both appear as
-        // the entity of an `[a v]` upsert, including when the value column `v` is itself a tempid.
-        let mut uf = unionfind::UnionFind::new(temp_ids.len());
-
-        // The union-find implementation from petgraph operates on contiguous indices, so we need to
-        // maintain the map from our tempids to indices ourselves.
-        let temp_ids: BTreeMap<TempIdHandle, usize> = temp_ids
-            .into_iter()
-            .enumerate()
-            .map(|(i, tempid)| (tempid, i))
-            .collect();
-
-        debug!(
-            "need to label tempids aggregated using tempid_avs {:?}",
-            tempid_avs
-        );
-
-        for vs in tempid_avs.values() {
-            if let Some(&first_index) = vs.first().and_then(|first| temp_ids.get(first)) {
-                for tempid in vs {
-                    temp_ids.get(tempid).map(|&i| uf.union(first_index, i));
-                }
-            }
-        }
-
-        debug!("union-find aggregation {:?}", uf.clone().into_labeling());
-
-        // Now that we have aggregated tempids, we need to label them using the smallest number of
-        // contiguous labels possible.
+        // Label the tempids with the smallest number of contiguous labels possible.
         let mut tempid_map: BTreeMap<TempIdHandle, usize> = BTreeMap::default();
 
-        let mut dense_labels: indexmap::IndexSet<usize> = indexmap::IndexSet::default();
+        let mut dense_labels: indexmap::IndexSet<TempIdHandle> = indexmap::IndexSet::default();
 
         // We want to produce results that are as deterministic as possible, so we allocate labels
         // for tempids in sorted order.  This has the effect of making "a" allocate before "b",
         // which is pleasant for testing.
-        for (tempid, tempid_index) in temp_ids {
-            let rep = uf.find_mut(tempid_index);
-            dense_labels.insert(rep);
-            dense_labels
-                .get_full(&rep)
-                .map(|(dense_index, _)| tempid_map.insert(tempid.clone(), dense_index));
+        for tempid in temp_ids {
+            let rep = same.one_of(&tempid).clone();
+            let (dense_index, _) = dense_labels.insert_full(rep);
+            tempid_map.insert(tempid, dense_index);
         }
 
         debug!(
@@ -374,7 +476,6 @@ impl Generation {
         assert!(self.upserts_ev.is_empty());
 
         let mut populations = FinalPopulations {
-            upserted: self.upserted,
             resolved: self.resolved,
             ..Default::default()
         };

@@ -31,7 +31,7 @@ mod where_fn_desugar;
 
 use core_traits::{Entid, TypedValue, ValueType};
 
-use mentat_core::{parse_query, CachedAttributes, Schema};
+use mentat_core::{parse_query, CachedAttributes, SQLValueTypeSet, Schema};
 
 use mentat_core::counter::RcCounter;
 
@@ -194,7 +194,7 @@ impl AlgebraicQuery {
     /// Return true if every variable in the find spec is fully bound to a single value,
     /// and evaluating the query doesn't require running SQL.
     pub fn is_fully_unit_bound(&self) -> bool {
-        self.cc.wheres.is_empty() && self.is_fully_bound()
+        self.cc.wheres.is_empty() && self.cc.from.is_empty() && self.is_fully_bound()
     }
 
     /// Return a set of the input variables mentioned in the `:in` clause that have not yet been
@@ -238,13 +238,16 @@ fn validate_and_simplify_order(
                     continue;
                 }
 
-                // Fail if the var isn't bound by the query.
+                // Fail if the var isn't bound by the query, unless there is nothing to order.
+                if cc.is_known_empty() {
+                    continue;
+                }
                 if !cc.column_bindings.contains_key(&var) {
                     bail!(AlgebrizerError::UnboundVariable(var.name()))
                 }
 
                 // Otherwise, determine if we also need to order by type…
-                if cc.known_type(&var).is_none() {
+                if !cc.known_type_set(&var).has_unique_type_tag() {
                     order_bys.push(OrderBy(
                         direction.clone(),
                         VariableColumn::VariableTypeTag(var.clone()),

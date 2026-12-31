@@ -8,7 +8,7 @@
 // CONDITIONS OF ANY KIND, either express or implied. See the License for the
 // specific language governing permissions and limitations under the License.
 
-use core_traits::{TypedValue, ValueType, ValueTypeSet};
+use core_traits::{ValueType, ValueTypeSet};
 
 use mentat_core::{SQLTypeAffinity, SQLValueType, SQLValueTypeSet, Schema, ValueTypeTag};
 
@@ -35,12 +35,14 @@ use mentat_query_sql::{
     Projection, SelectQuery, TableList, TableOrSubquery, Values,
 };
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+
+use query_projector_traits::errors::ProjectorError;
 
 use super::Result;
 
 trait ToConstraint {
-    fn to_constraint(self) -> Constraint;
+    fn to_constraint(self) -> Result<Constraint>;
 }
 
 trait ToColumn {
@@ -54,23 +56,29 @@ impl ToColumn for QualifiedAlias {
 }
 
 impl ToConstraint for ColumnIntersection {
-    fn to_constraint(self) -> Constraint {
-        Constraint::And {
-            constraints: self.into_iter().map(|x| x.to_constraint()).collect(),
-        }
+    fn to_constraint(self) -> Result<Constraint> {
+        Ok(Constraint::And {
+            constraints: self
+                .into_iter()
+                .map(|x| x.to_constraint())
+                .collect::<Result<_>>()?,
+        })
     }
 }
 
 impl ToConstraint for ColumnAlternation {
-    fn to_constraint(self) -> Constraint {
-        Constraint::Or {
-            constraints: self.into_iter().map(|x| x.to_constraint()).collect(),
-        }
+    fn to_constraint(self) -> Result<Constraint> {
+        Ok(Constraint::Or {
+            constraints: self
+                .into_iter()
+                .map(|x| x.to_constraint())
+                .collect::<Result<_>>()?,
+        })
     }
 }
 
 impl ToConstraint for ColumnConstraintOrAlternation {
-    fn to_constraint(self) -> Constraint {
+    fn to_constraint(self) -> Result<Constraint> {
         use self::ColumnConstraintOrAlternation::*;
         match self {
             Alternation(alt) => alt.to_constraint(),
@@ -86,36 +94,38 @@ fn affinity_count(tag: i32) -> usize {
         .count()
 }
 
-#[allow(clippy::ptr_arg)]
 fn type_constraint(
-    table: &TableAlias,
+    value: &QualifiedAlias,
+    type_tag: &QualifiedAlias,
     tag: i32,
-    to_check: Option<Vec<SQLTypeAffinity>>,
+    affinities: Vec<SQLTypeAffinity>,
 ) -> Constraint {
-    let type_column = QualifiedAlias::new(table.clone(), DatomsColumn::ValueTypeTag).to_column();
-    let check_type_tag = Constraint::equal(type_column, ColumnOrExpression::Integer(tag));
-    if let Some(affinities) = to_check {
-        let check_affinities = Constraint::Or {
-            constraints: affinities
-                .into_iter()
-                .map(|affinity| Constraint::TypeCheck {
-                    value: QualifiedAlias::new(table.clone(), DatomsColumn::Value).to_column(),
-                    affinity,
-                })
-                .collect(),
-        };
-        Constraint::And {
-            constraints: vec![check_type_tag, check_affinities],
-        }
-    } else {
-        check_type_tag
+    let check_type_tag = Constraint::equal(
+        type_tag.clone().to_column(),
+        ColumnOrExpression::Integer(tag),
+    );
+    // The tag is enough, unless it also stands for a type that isn't wanted.
+    if affinities.is_empty() || affinities.len() == affinity_count(tag) {
+        return check_type_tag;
+    }
+    let check_affinities = Constraint::Or {
+        constraints: affinities
+            .into_iter()
+            .map(|affinity| Constraint::TypeCheck {
+                value: value.clone().to_column(),
+                affinity,
+            })
+            .collect(),
+    };
+    Constraint::And {
+        constraints: vec![check_type_tag, check_affinities],
     }
 }
 
 // Returns a map of tags to a vector of all the possible affinities that those tags can represent
 // given the types in `value_types`.
-fn possible_affinities(value_types: ValueTypeSet) -> HashMap<ValueTypeTag, Vec<SQLTypeAffinity>> {
-    let mut result = HashMap::with_capacity(value_types.len());
+fn possible_affinities(value_types: ValueTypeSet) -> BTreeMap<ValueTypeTag, Vec<SQLTypeAffinity>> {
+    let mut result = BTreeMap::new();
     for ty in value_types {
         let (tag, affinity_to_check) = ty.sql_representation();
         let affinities = result.entry(tag).or_insert_with(Vec::new);
@@ -127,9 +137,9 @@ fn possible_affinities(value_types: ValueTypeSet) -> HashMap<ValueTypeTag, Vec<S
 }
 
 impl ToConstraint for ColumnConstraint {
-    fn to_constraint(self) -> Constraint {
+    fn to_constraint(self) -> Result<Constraint> {
         use self::ColumnConstraint::*;
-        match self {
+        Ok(match self {
             Equals(qa, QueryValue::Entid(entid)) => {
                 Constraint::equal(qa.to_column(), ColumnOrExpression::Entid(entid))
             }
@@ -138,40 +148,24 @@ impl ToConstraint for ColumnConstraint {
                 Constraint::equal(qa.to_column(), ColumnOrExpression::Value(tv))
             }
 
-            Equals(left, QueryValue::Column(right)) => {
-                Constraint::equal(left.to_column(), right.to_column())
+            #[allow(deprecated)]
+            Equals(qa, QueryValue::PrimitiveLong(value)) => {
+                let mut value_types = ValueTypeSet::of_numeric_and_instant_types();
+                value_types.insert(ValueType::Ref);
+                Constraint::And {
+                    constraints: vec![
+                        Constraint::equal(qa.clone().to_column(), ColumnOrExpression::Long(value)),
+                        HasTypes {
+                            value: qa,
+                            value_types,
+                        }
+                        .to_constraint()?,
+                    ],
+                }
             }
 
-            Equals(qa, QueryValue::PrimitiveLong(value)) => {
-                let tag_alias = qa
-                    .for_associated_type_tag()
-                    .expect("an associated type tag alias");
-                let value_column = qa.to_column();
-
-                // A bare long in a query might match a ref, an instant, a long (obviously), or a
-                // double. If it's negative, it can't match a ref, but that's OK -- it won't!
-                //
-                // However, '1' and '0' are used to represent booleans, so we exclude booleans when
-                // the value is in their range. And a fulltext datom in `datoms` holds the rowid of
-                // its text in `fulltext_values` under the string tag, so we always exclude strings:
-                // no real string equals an integer (#145).
-                let mut constraints = vec![
-                    Constraint::equal(
-                        value_column,
-                        ColumnOrExpression::Value(TypedValue::Long(value)),
-                    ),
-                    Constraint::not_equal(
-                        tag_alias.clone().to_column(),
-                        ColumnOrExpression::Integer(ValueType::String.value_type_tag()),
-                    ),
-                ];
-                if ValueType::Boolean.accommodates_integer(value) {
-                    constraints.push(Constraint::not_equal(
-                        tag_alias.to_column(),
-                        ColumnOrExpression::Integer(ValueType::Boolean.value_type_tag()),
-                    ));
-                }
-                Constraint::And { constraints }
+            Equals(left, QueryValue::Column(right)) => {
+                Constraint::equal(left.to_column(), right.to_column())
             }
 
             Inequality {
@@ -196,44 +190,32 @@ impl ToConstraint for ColumnConstraint {
                 pattern: pattern.into(),
             },
 
-            Matches(left, right) => Constraint::Infix {
-                op: Op("MATCH"),
-                left: ColumnOrExpression::Column(left),
-                right: right.into(),
+            Matches { text, value, query } => Constraint::Matches {
+                text: text.to_column(),
+                value: value.to_column(),
+                query: query.into(),
             },
-            HasTypes {
-                value: table,
-                value_types,
-                check_value,
-            } => {
-                let constraints = if check_value {
-                    possible_affinities(value_types)
+            HasTypes { value, value_types } => {
+                let tag = value
+                    .type_tag()
+                    .ok_or_else(|| ProjectorError::NoTypeAvailable(format!("{value:?}")))?;
+                Constraint::Or {
+                    constraints: possible_affinities(value_types)
                         .into_iter()
-                        .map(|(tag, affinities)| {
-                            let to_check = if affinities.is_empty()
-                                || affinities.len() == affinity_count(tag)
-                            {
-                                None
-                            } else {
-                                Some(affinities)
-                            };
-                            type_constraint(&table, tag, to_check)
-                        })
-                        .collect()
-                } else {
-                    value_types
-                        .into_iter()
-                        .map(|vt| type_constraint(&table, vt.value_type_tag(), None))
-                        .collect()
-                };
-                Constraint::Or { constraints }
+                        .map(|(t, affinities)| type_constraint(&value, &tag, t, affinities))
+                        .collect(),
+                }
+            }
+
+            SameStorageClass(left, right) => {
+                Constraint::SameStorageClass(left.to_column(), right.to_column())
             }
 
             NotExists(computed_table) => {
-                let subquery = table_for_computed(computed_table, TableAlias::new());
+                let subquery = table_for_computed(computed_table, TableAlias::new())?;
                 Constraint::NotExists { subquery }
             }
-        }
+        })
     }
 }
 
@@ -266,8 +248,8 @@ impl<T> ConsumableVec<T> {
     }
 }
 
-fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> TableOrSubquery {
-    match computed {
+fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> Result<TableOrSubquery> {
+    Ok(match computed {
         ComputedTable::Union {
             projection,
             type_extraction,
@@ -275,15 +257,17 @@ fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> TableOrSubq
         } => {
             // The projection list for each CC must have the same shape and the same names.
             // The values we project might be fixed or they might be columns.
-            // A variable the arms bind to longs and doubles also projects its storage
-            // class, so the UNION keeps 5 and 5.0 apart (#391).
+            // A variable the arms bind to longs or doubles also projects its storage class, so
+            // the UNION keeps 5 and 5.0 apart (#391).  One of them is enough: an arm's column can
+            // hold values that the variable can't, and only the enclosing query drops those.
             let mixed: Vec<Variable> = projection
                 .iter()
                 .filter(|var| {
                     let types = arms.iter().fold(ValueTypeSet::none(), |t, cc| {
                         t.union(cc.known_type_set(var))
                     });
-                    holds_longs_and_doubles(types)
+                    type_extraction.contains(var)
+                        && (types.contains(ValueType::Long) || types.contains(ValueType::Double))
                 })
                 .cloned()
                 .collect();
@@ -292,40 +276,43 @@ fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> TableOrSubq
                     .map(|cc| {
                         // We're going to end up with the variables being projected and also some
                         // type tag columns.
-                        let mut columns: Vec<ProjectedColumn> = Vec::with_capacity(projection.len() + type_extraction.len());
+                        let mut columns: Vec<ProjectedColumn> =
+                            Vec::with_capacity(projection.len() + type_extraction.len());
 
                         // For each variable, find out which column it maps to within this arm, and
                         // project it as the variable name.
                         // E.g., SELECT datoms03.v AS `?x`.
                         for var in projection.iter() {
-                            // TODO: chain results out.
-                            let (projected_column, type_set) = projected_column_for_var(var, &cc).expect("every var to be bound");
-                            let class = mixed.contains(var).then(|| ProjectedColumn(
-                                ColumnOrExpression::TypeOf(Box::new(projected_column.0.clone())),
-                                storage_class_name(var),
-                            ));
+                            let (projected_column, type_set) = projected_column_for_var(var, &cc)?;
+                            let class = mixed.contains(var).then(|| {
+                                ProjectedColumn(
+                                    ColumnOrExpression::TypeOf(Box::new(
+                                        projected_column.0.clone(),
+                                    )),
+                                    storage_class_name(var),
+                                )
+                            });
                             columns.push(projected_column);
 
                             // Similarly, project type tags if they're not known conclusively in the
                             // outer query.
                             // Assumption: we'll never need to project a tag without projecting the value of a variable.
                             if type_extraction.contains(var) {
-                                let expression =
-                                    if let Some(tag) = type_set.unique_type_tag() {
-                                        // If we know the type for sure, just project the constant.
-                                        // SELECT datoms03.v AS `?x`, 10 AS `?x_value_type_tag`
-                                        ColumnOrExpression::Integer(tag)
-                                    } else {
-                                        // Otherwise, we'll have an established type binding! This'll be
-                                        // either a datoms table or, recursively, a subquery. Project
-                                        // this:
-                                        // SELECT datoms03.v AS `?x`,
-                                        //        datoms03.value_type_tag AS `?x_value_type_tag`
-                                        let extract = cc.extracted_types
-                                                        .get(var)
-                                                        .expect("Expected variable to have a known type, or an extracted type");
-                                        ColumnOrExpression::Column(extract.clone())
-                                    };
+                                let expression = if let Some(tag) = type_set.unique_type_tag() {
+                                    // If we know the type for sure, just project the constant.
+                                    // SELECT datoms03.v AS `?x`, 10 AS `?x_value_type_tag`
+                                    ColumnOrExpression::Integer(tag)
+                                } else {
+                                    // Otherwise, we'll have an established type binding! This'll be
+                                    // either a datoms table or, recursively, a subquery. Project
+                                    // this:
+                                    // SELECT datoms03.v AS `?x`,
+                                    //        datoms03.value_type_tag AS `?x_value_type_tag`
+                                    let extract = cc.extracted_types.get(var).ok_or_else(|| {
+                                        ProjectorError::NoTypeAvailableForVariable(var.name())
+                                    })?;
+                                    ColumnOrExpression::Column(extract.clone())
+                                };
                                 let type_column = VariableColumn::VariableTypeTag(var.clone());
                                 let proj = ProjectedColumn(expression, type_column.column_name());
                                 columns.push(proj);
@@ -335,31 +322,26 @@ fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> TableOrSubq
 
                         // Each arm simply turns into a subquery.
                         // The SQL translation will stuff "UNION" between each arm.
-                        let projection = Projection::Columns(columns);
+                        // Arms that share no variable with the query only have to match something.
+                        let projection = if columns.is_empty() {
+                            Projection::One
+                        } else {
+                            Projection::Columns(columns)
+                        };
                         cc_to_select_query(projection, cc, false, vec![], None, Limit::Unlimited)
-                  }).collect(),
-                alias)
+                    })
+                    .collect::<Result<_>>()?,
+                alias,
+            )
         }
         ComputedTable::Subquery(subquery) => {
-            TableOrSubquery::Subquery(Box::new(cc_to_exists(*subquery)))
+            TableOrSubquery::Subquery(Box::new(cc_to_exists(*subquery)?))
         }
         ComputedTable::NamedValues { names, values } => {
             // We assume column homogeneity, so we won't have any type tag columns.
             TableOrSubquery::Values(Values::Named(names, values), alias)
         }
-    }
-}
-
-fn empty_query() -> SelectQuery {
-    SelectQuery {
-        distinct: false,
-        projection: Projection::One,
-        from: FromClause::Nothing,
-        group_by: vec![],
-        constraints: vec![],
-        order: vec![],
-        limit: Limit::Unlimited,
-    }
+    })
 }
 
 /// Returns a `SelectQuery` that queries for the provided `cc`. Note that this _always_ returns a
@@ -372,7 +354,7 @@ fn cc_to_select_query(
     group_by: Vec<GroupBy>,
     order: Option<Vec<OrderBy>>,
     limit: Limit,
-) -> SelectQuery {
+) -> Result<SelectQuery> {
     let from = if cc.from.is_empty() {
         FromClause::Nothing
     } else {
@@ -389,10 +371,10 @@ fn cc_to_select_query(
                 let comp = computed.take_dangerously(i);
                 table_for_computed(comp, alias)
             }
-            _ => TableOrSubquery::Table(source_alias),
+            _ => Ok(TableOrSubquery::Table(source_alias)),
         });
 
-        FromClause::TableList(TableList(tables.collect()))
+        FromClause::TableList(TableList(tables.collect::<Result<_>>()?))
     };
 
     let order = order.map_or(vec![], |vec| vec.into_iter().collect());
@@ -401,26 +383,25 @@ fn cc_to_select_query(
     } else {
         limit
     };
-    SelectQuery {
+    Ok(SelectQuery {
         distinct,
         projection,
         from,
         group_by,
-        constraints: cc.wheres.into_iter().map(|c| c.to_constraint()).collect(),
+        constraints: cc
+            .wheres
+            .into_iter()
+            .map(|c| c.to_constraint())
+            .collect::<Result<_>>()?,
         order,
         limit,
-    }
+    })
 }
 
 /// Return a query that projects `1` if the `cc` matches the store, and returns no results
 /// if it doesn't.
-pub fn cc_to_exists(cc: ConjoiningClauses) -> SelectQuery {
-    if cc.is_known_empty() {
-        // In this case we can produce a very simple query that returns no results.
-        empty_query()
-    } else {
-        cc_to_select_query(Projection::One, cc, false, vec![], None, Limit::Unlimited)
-    }
+pub fn cc_to_exists(cc: ConjoiningClauses) -> Result<SelectQuery> {
+    cc_to_select_query(Projection::One, cc, false, vec![], None, Limit::Unlimited)
 }
 
 /// Take a query and wrap it as a subquery of a new query with the provided projection list.
@@ -628,7 +609,7 @@ fn count_distinct(
 pub fn query_to_select(schema: &Schema, query: AlgebraicQuery) -> Result<ProjectedSelect> {
     // TODO: we can't pass `query.limit` here if we aggregate during projection.
     // SQL-based aggregation -- `SELECT SUM(datoms00.e)` -- is fine.
-    query_projection(schema, &query).map(|e| match e {
+    Ok(match query_projection(schema, &query)? {
         Either::Left(constant) => ProjectedSelect::Constant(constant),
         Either::Right(CombinedProjection {
             sql_projection,
@@ -659,7 +640,7 @@ pub fn query_to_select(schema: &Schema, query: AlgebraicQuery) -> Result<Project
                             group_by_cols,
                             query.order,
                             query.limit,
-                        );
+                        )?;
                         Box::new(re_project(inner, sql_projection, inner_distinct))
                         // outer
                     }
@@ -670,7 +651,7 @@ pub fn query_to_select(schema: &Schema, query: AlgebraicQuery) -> Result<Project
                         group_by_cols,
                         query.order,
                         query.limit,
-                    )),
+                    )?),
                 },
                 projector: datalog_projector,
             }

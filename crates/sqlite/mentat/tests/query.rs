@@ -2621,3 +2621,23 @@ fn test_aggregates_over_no_rows_are_nil() {
         ])
     );
 }
+
+/// The deprecated `QueryOutput::empty_factory` still gives the output of a query without rows.
+#[test]
+#[allow(deprecated)]
+fn test_empty_factory() {
+    let store = Store::open("").expect("opened");
+    for q in [
+        r#"[:find ?e :where [?e :db/doc "nothing"]]"#,
+        r#"[:find ?e . :where [?e :db/doc "nothing"]]"#,
+        r#"[:find [?e ...] :where [?e :db/doc "nothing"]]"#,
+        r#"[:find (count ?e) . :where [?e :db/doc "nothing"]]"#,
+    ] {
+        let out = store.q_once(q, None).expect(q);
+        assert_eq!(
+            mentat::QueryOutput::empty_factory(&out.spec)(),
+            out.results,
+            "{q}"
+        );
+    }
+}

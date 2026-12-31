@@ -28,12 +28,11 @@ impl ConjoiningClauses {
     fn require_types_for_comparison(&mut self, var: &Variable, types: ValueTypeSet) {
         let check = !self.known_type_set(var).is_subset(types);
         self.narrow_types_for_var(var.clone(), types);
-        if let (true, Some(qa)) = (check, self.extracted_types.get(var)) {
-            let value = qa.0.clone();
+        let tag = self.extracted_types.get(var);
+        if let (true, Some(value)) = (check, tag.and_then(|tag| tag.tagged_value())) {
             self.wheres.add_intersection(ColumnConstraint::HasTypes {
                 value,
                 value_types: types,
-                check_value: true,
             });
         }
     }

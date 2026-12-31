@@ -200,6 +200,18 @@ fn lookup_attribute(schema: &Schema, attribute: &Keyword) -> Result<KnownEntid> 
         .ok_or_else(|| MentatError::UnknownAttribute(attribute.name().into()))
 }
 
+/// The values of an attribute that is cached forward. The cache keeps cardinality-one and
+/// cardinality-many attributes apart, and answers nothing when asked for the wrong kind.
+fn cached_values(known: Known, entity: Entid, attribute: Entid) -> Vec<TypedValue> {
+    match known.get_value_for_entid(known.schema, attribute, entity) {
+        Some(value) => vec![value.clone()],
+        None => known
+            .get_values_for_entid(known.schema, attribute, entity)
+            .cloned()
+            .unwrap_or_default(),
+    }
+}
+
 /// Return a single value for the provided entity and attribute.
 /// If the attribute is multi-valued, an arbitrary value is returned.
 /// If no value is present for that entity, `None` is returned.
@@ -219,9 +231,7 @@ where
     let attrid = attribute.into();
 
     if known.is_attribute_cached_forward(attrid) {
-        Ok(known
-            .get_value_for_entid(known.schema, attrid, entid)
-            .cloned())
+        Ok(cached_values(known, entid, attrid).into_iter().next())
     } else {
         fetch_values(sqlite, known, entid, attrid, true)
             .into_scalar_result()
@@ -244,10 +254,7 @@ where
     let attrid = attribute.into();
 
     if known.is_attribute_cached_forward(attrid) {
-        Ok(known
-            .get_values_for_entid(known.schema, attrid, entid)
-            .cloned()
-            .unwrap_or_else(Vec::new))
+        Ok(cached_values(known, entid, attrid))
     } else {
         fetch_values(sqlite, known, entid, attrid, false)
             .into_coll_result()

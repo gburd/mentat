@@ -1203,15 +1203,11 @@ impl OrJoin {
         match &self.unify_vars {
             UnifyVars::Implicit => true,
             UnifyVars::Explicit(ref vars) => {
-                // We know that the join list must be a subset of the vars in the pattern, or
-                // it would have failed validation. That allows us to simply compare counts here.
-                // TODO: in debug mode, do a full intersection, and verify that our count check
-                // returns the same results.
                 // Use the cached list if we have one.
                 if let Some(ref mentioned) = self.mentioned_vars {
-                    vars.len() == mentioned.len()
+                    mentioned.is_subset(vars)
                 } else {
-                    vars.len() == self.collect_mentioned_variables().len()
+                    self.collect_mentioned_variables().is_subset(vars)
                 }
             }
         }
@@ -1231,6 +1227,15 @@ impl ContainsVariables for WhereClause {
     fn accumulate_mentioned_variables(&self, acc: &mut BTreeSet<Variable>) {
         use self::WhereClause::*;
         match self {
+            // The other variables of an `or-join` or `not-join` are local to it.
+            OrJoin(self::OrJoin {
+                unify_vars: UnifyVars::Explicit(ref vars),
+                ..
+            }) => acc.extend(vars.iter().cloned()),
+            NotJoin(self::NotJoin {
+                unify_vars: UnifyVars::Explicit(ref vars),
+                ..
+            }) => acc.extend(vars.iter().cloned()),
             OrJoin(ref o) => o.accumulate_mentioned_variables(acc),
             Pred(ref p) => p.accumulate_mentioned_variables(acc),
             Pattern(ref p) => p.accumulate_mentioned_variables(acc),

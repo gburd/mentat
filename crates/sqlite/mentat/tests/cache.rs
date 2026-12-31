@@ -9,7 +9,10 @@
 // specific language governing permissions and limitations under the License.
 
 //extern crate mentat;
-use mentat::{self, kw, Binding, Entid, HasSchema, Queryable, Schema, Store, TypedValue};
+use mentat::{
+    self, kw, Binding, CacheAction, CacheDirection, Entid, HasSchema, Queryable, Schema, Store,
+    TypedValue,
+};
 use mentat_core::{self, CachedAttributes};
 
 use std::collections::BTreeSet;
@@ -358,4 +361,190 @@ fn test_fetch_attribute_values_for_entid() {
             TypedValue::typed_string("two")
         ]
     );
+}
+
+/// The cache answers as the store does after a transaction: a value retracted or replaced earlier
+/// in the same `InProgress`, a replaced unique value (#377), and an attribute whose cardinality
+/// changed.
+#[test]
+fn test_cache_follows_transactions() {
+    let mut store = Store::open("").expect("opened");
+    store
+        .transact(
+            "[{:db/ident :c/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+              {:db/ident :c/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/unique :db.unique/identity :db/index true}]",
+        )
+        .expect("schema");
+    let a = store
+        .transact(r#"[{:db/id "a" :c/n 1 :c/id "A"}]"#)
+        .expect("a")
+        .tempids["a"];
+    store.cache(&kw!(:c/n), CacheDirection::Both).unwrap();
+    store.cache(&kw!(:c/id), CacheDirection::Both).unwrap();
+    fn values(q: &impl Queryable, query: &str) -> usize {
+        q.q_once(query, None)
+            .expect(query)
+            .into_rel()
+            .unwrap()
+            .row_count()
+    }
+    let live = format!("[:find ?v :where [{a} :c/n ?v]]");
+
+    let mut ip = store.begin_transaction().unwrap();
+    ip.transact(format!("[[:db/retract {a} :c/n 1]]")).unwrap();
+    assert_eq!(values(&ip, &live), 0);
+    ip.commit().unwrap();
+    assert_eq!(values(&store, &live), 0);
+
+    // A caller that still holds the cache doesn't stop the commit.
+    let held = store.conn().current_cache();
+    store
+        .transact(&format!(
+            r#"[[:db/add {a} :c/id "B"] [:db/add {a} :c/n 1]]"#
+        ))
+        .unwrap();
+    drop(held);
+    assert_eq!(values(&store, r#"[:find ?e :where [?e :c/id "A"]]"#), 0);
+    assert_eq!(values(&store, r#"[:find ?e :where [?e :c/id "B"]]"#), 1);
+
+    store
+        .transact("[[:db/add :c/n :db/cardinality :db.cardinality/many]]")
+        .unwrap();
+    assert_eq!(values(&store, &live), 1);
+    store.transact(&format!("[[:db/add {a} :c/n 2]]")).unwrap();
+    assert_eq!(values(&store, &live), 2);
+}
+
+/// A cached attribute whose uniqueness or cardinality changes is read again, and the values it had
+/// before don't come back, in an `InProgress` or after it.
+#[test]
+fn test_cache_follows_schema_changes() {
+    let mut store = Store::open("").expect("opened");
+    store
+        .transact(
+            "[{:db/ident :c/s :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/index true}]",
+        )
+        .expect("schema");
+    let a = store
+        .transact(r#"[{:db/id "a" :c/s "x"}]"#)
+        .expect("a")
+        .tempids["a"];
+    store.cache(&kw!(:c/s), CacheDirection::Both).unwrap();
+    fn found(q: &impl Queryable) -> usize {
+        let query = r#"[:find ?e :where [?e :c/s "x"]]"#;
+        let rows = q.q_once(query, None).expect(query).into_rel();
+        rows.unwrap().row_count()
+    }
+    store
+        .transact("[[:db/add :c/s :db/unique :db.unique/value]]")
+        .unwrap();
+    assert_eq!(found(&store), 1);
+
+    let mut ip = store.begin_transaction().unwrap();
+    ip.transact(format!(r#"[[:db/retract {a} :c/s "x"]]"#))
+        .unwrap();
+    ip.transact("[[:db/add :c/s :db/cardinality :db.cardinality/many]]")
+        .unwrap();
+    assert_eq!(found(&ip), 0);
+    ip.commit().unwrap();
+    assert_eq!(found(&store), 0);
+}
+
+/// An attribute that is cached again in the `InProgress` that stopped caching it is read again.  The
+/// values from before came back, although transactions had changed them meanwhile.
+#[test]
+fn test_cache_an_attribute_again() {
+    for (change, want) in [
+        ("[[:db/retract EID :c/n 1]]", 0),
+        ("[[:db/add EID :c/n 2]]", 0),
+        ("[[:db/add \"b\" :c/n 1]]", 2),
+    ] {
+        let mut store = Store::open("").expect("opened");
+        store
+            .transact("[{:db/ident :c/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]")
+            .expect("schema");
+        let a = store
+            .transact(r#"[{:db/id "a" :c/n 1}]"#)
+            .expect("a")
+            .tempids["a"];
+        fn found(q: &impl Queryable, query: &str) -> usize {
+            let rows = q.q_once(query, None).expect(query).into_rel();
+            rows.unwrap().row_count()
+        }
+        let by_entity = format!("[:find ?v :where [{a} :c/n ?v]]");
+        store.cache(&kw!(:c/n), CacheDirection::Both).unwrap();
+        let mut ip = store.begin_transaction().unwrap();
+        ip.cache(&kw!(:c/n), CacheDirection::Both, CacheAction::Deregister)
+            .unwrap();
+        ip.transact(change.replace("EID", &a.to_string())).unwrap();
+        let uncached = found(&ip, &by_entity);
+        ip.cache(&kw!(:c/n), CacheDirection::Both, CacheAction::Register)
+            .unwrap();
+        let by_value = "[:find ?e :where [?e :c/n 1]]";
+        assert_eq!(found(&ip, &by_entity), uncached, "{change}");
+        assert_eq!(found(&ip, by_value), want, "{change}");
+        ip.commit().unwrap();
+        assert_eq!(found(&store, &by_entity), uncached, "{change}, after it");
+        assert_eq!(found(&store, by_value), want, "{change}, after it");
+    }
+}
+
+/// A forward-cached attribute with several values: a pattern on it answers with all of them.
+#[test]
+fn test_pattern_on_a_cached_cardinality_many_attribute() {
+    let mut store = Store::open("").expect("opened");
+    store
+        .transact(
+            "[{:db/ident :c/m :db/valueType :db.type/long :db/cardinality :db.cardinality/many}]",
+        )
+        .expect("schema");
+    let a = store
+        .transact(r#"[{:db/id "a" :c/m [1 2]}]"#)
+        .expect("a")
+        .tempids["a"];
+    store.cache(&kw!(:c/m), CacheDirection::Both).unwrap();
+    let found = store
+        .q_once(&format!("[:find ?v :where [{a} :c/m ?v]]"), None)
+        .unwrap();
+    assert_eq!(found.into_rel().unwrap().row_count(), 2);
+}
+
+/// `lookup_values` on a cached cardinality-one attribute, and `lookup_value` on a cached
+/// cardinality-many one, found nothing.
+#[test]
+fn test_lookups_agree_with_and_without_a_cache() {
+    let mut store = Store::open("").unwrap();
+    store
+        .transact(
+            "[{:db/ident :t/one :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+              {:db/ident :t/many :db/valueType :db.type/long :db/cardinality :db.cardinality/many}]",
+        )
+        .unwrap();
+    let e = store
+        .transact(r#"[{:db/id "e" :t/one 1 :t/many 2} {:db/id "none" :db/doc "d"}]"#)
+        .unwrap()
+        .tempids;
+    let lookups = |s: &Store| {
+        let mut found = vec![];
+        for e in [e["e"], e["none"]] {
+            for a in [kw!(:t/one), kw!(:t/many)] {
+                found.push((
+                    s.lookup_value_for_attribute(e, &a).unwrap(),
+                    s.lookup_values_for_attribute(e, &a).unwrap(),
+                ));
+            }
+        }
+        found
+    };
+    let before = lookups(&store);
+    assert_eq!(
+        before[0],
+        (Some(TypedValue::Long(1)), vec![TypedValue::Long(1)])
+    );
+    for a in [kw!(:t/one), kw!(:t/many)] {
+        store.cache(&a, CacheDirection::Forward).unwrap();
+    }
+    assert_eq!(lookups(&store), before);
 }

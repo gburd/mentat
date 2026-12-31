@@ -52,8 +52,8 @@ use mentat_core::{HasSchema, Schema, TxReport, ValueRc};
 use mentat_query_pull::{pull_attributes_for_entities, pull_attributes_for_entity};
 
 use mentat_db::{
-    transact, transact_terms, InProgressObserverTransactWatcher, PartitionMap, TransactWatcher,
-    TransactableValue, TxObservationService,
+    transact, transact_terms, InProgressObserverTransactWatcher, NullWatcher, PartitionMap,
+    TransactWatcher, TransactableValue, TxObservationService,
 };
 
 use mentat_db::internal_types::TermWithTempIds;
@@ -96,11 +96,24 @@ pub struct InProgress<'a, 'c> {
     pub mutex: &'a Mutex<Metadata>,
     pub generation: u64,
     pub partition_map: PartitionMap,
-    pub schema: Schema,
+    /// The one `Metadata` has, until a transaction changes it.
+    pub schema: Arc<Schema>,
     pub cache: InProgressSQLiteAttributeCache,
     pub use_caching: bool,
     pub tx_observer: &'a Mutex<TxObservationService>,
     pub tx_observer_watcher: InProgressObserverTransactWatcher,
+}
+
+/// The savepoint one transaction of an `InProgress` runs in: rolled back when dropped, unless
+/// committed.
+fn begin_savepoint<'t>(
+    transaction: &'t mut rusqlite::Transaction<'_>,
+) -> Result<rusqlite::Savepoint<'t>> {
+    // Outside a transaction SAVEPOINT would begin one, and releasing it would commit.
+    if transaction.is_autocommit() {
+        bail!(MentatError::TransactionRolledBack);
+    }
+    Ok(transaction.savepoint_with_name("mentat_transact")?)
 }
 
 /// Represents an in-progress set of reads to the store. Just like `InProgress`,
@@ -171,12 +184,14 @@ impl<'a, 'c> InProgress<'a, 'c> {
     where
         I: IntoIterator<Item = TermWithTempIds>,
     {
+        let savepoint = begin_savepoint(&mut self.transaction)?;
         let w = InProgressTransactWatcher::new(
             &mut self.tx_observer_watcher,
             self.cache.transact_watcher(),
+            self.tx_observer,
         );
         let (report, next_partition_map, next_schema, _watcher) = transact_terms(
-            &self.transaction,
+            &*savepoint,
             self.partition_map.clone(),
             &self.schema,
             &self.schema,
@@ -184,17 +199,22 @@ impl<'a, 'c> InProgress<'a, 'c> {
             terms,
             tempid_set,
         )?;
-        self.partition_map = next_partition_map;
-        if let Some(schema) = next_schema {
-            self.schema = schema;
-        }
+        savepoint.commit()?;
+        self.did_transact(next_partition_map, next_schema);
         Ok(report)
     }
 
+    /// Transact `entities`.  A transaction that fails leaves nothing behind: its writes are
+    /// rolled back, and this `InProgress` is as it was before the call, so the caller can go on
+    /// (and `commit` the transactions that succeeded) or give up.
+    ///
+    /// The exception is an error on which SQLite ends the whole transaction (a full disk, an I/O
+    /// error, an interrupted write).  Every later `transact`, and `commit`, then fails too.
     pub fn transact_entities<I, V: TransactableValue>(&mut self, entities: I) -> Result<TxReport>
     where
         I: IntoIterator<Item = edn::entities::Entity<V>>,
     {
+        let savepoint = begin_savepoint(&mut self.transaction)?;
         // We clone the partition map here, rather than trying to use a Cell or using a mutable
         // reference, for two reasons:
         // 1. `transact` allocates new IDs in partitions before and while doing work that might
@@ -206,20 +226,29 @@ impl<'a, 'c> InProgress<'a, 'c> {
         let w = InProgressTransactWatcher::new(
             &mut self.tx_observer_watcher,
             self.cache.transact_watcher(),
+            self.tx_observer,
         );
         let (report, next_partition_map, next_schema, _watcher) = transact(
-            &self.transaction,
+            &*savepoint,
             self.partition_map.clone(),
             &self.schema,
             &self.schema,
             w,
             entities,
         )?;
-        self.partition_map = next_partition_map;
-        if let Some(schema) = next_schema {
-            self.schema = schema;
-        }
+        savepoint.commit()?;
+        self.did_transact(next_partition_map, next_schema);
         Ok(report)
+    }
+
+    /// Take over the metadata a transaction left.
+    fn did_transact(&mut self, partition_map: PartitionMap, schema: Option<Schema>) {
+        self.partition_map = partition_map;
+        if let Some(schema) = schema {
+            self.cache
+                .schema_changed(&self.schema, &schema, &self.transaction);
+            self.schema = Arc::new(schema);
+        }
     }
 
     pub fn transact<B>(&mut self, transaction: B) -> Result<TxReport>
@@ -234,9 +263,9 @@ impl<'a, 'c> InProgress<'a, 'c> {
     /// persisting any changes -- the equivalent of Datomic's `d/with` and
     /// pg_mentat's `mentat.with`. Runs the transaction through the exact same
     /// code path as a real transact (so tempid resolution, constraint checking
-    /// and cardinality handling are identical), inside a SAVEPOINT, then rolls
-    /// back both the SQLite writes and the in-memory `partition_map`/`schema`
-    /// mutations so the `InProgress` is left exactly as it was.
+    /// and cardinality handling are identical), inside a savepoint that is then
+    /// rolled back. The `InProgress`, its attribute cache included, is left
+    /// exactly as it was, and observers don't hear of the transaction.
     ///
     /// The returned report's `tx_id`, `tempids` and datoms reflect what *would*
     /// have happened; a subsequent real transact will allocate fresh ids.
@@ -256,26 +285,18 @@ impl<'a, 'c> InProgress<'a, 'c> {
     where
         I: IntoIterator<Item = edn::entities::Entity<V>>,
     {
-        const SAVEPOINT: &str = "mentat_speculative";
-        // Snapshot the in-memory state that `transact_entities` mutates so we
-        // can restore it after rollback.
-        let saved_partition_map = self.partition_map.clone();
-        let saved_schema = self.schema.clone();
-
-        self.savepoint(SAVEPOINT)?;
-        let result = self.transact_entities(entities);
-
-        // Undo the SQLite writes regardless of success/failure, then restore
-        // the in-memory state. `ROLLBACK TO` leaves the savepoint active, so we
-        // also release it to discard it.
-        let rollback = self
-            .rollback_savepoint(SAVEPOINT)
-            .and_then(|()| self.release_savepoint(SAVEPOINT));
-        self.partition_map = saved_partition_map;
-        self.schema = saved_schema;
-        rollback?;
-
-        result
+        let savepoint = begin_savepoint(&mut self.transaction)?;
+        let (report, ..) = transact(
+            &*savepoint,
+            self.partition_map.clone(),
+            &self.schema,
+            &self.schema,
+            NullWatcher(),
+            entities,
+        )?;
+        // Rolls back.
+        savepoint.finish()?;
+        Ok(report)
     }
 
     pub fn import<P>(&mut self, path: P) -> Result<TxReport>
@@ -298,6 +319,10 @@ impl<'a, 'c> InProgress<'a, 'c> {
             .mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if self.transaction.is_autocommit() {
+            bail!(MentatError::TransactionRolledBack);
+        }
 
         if self.generation != metadata.generation {
             // Somebody else wrote!
@@ -333,8 +358,8 @@ impl<'a, 'c> InProgress<'a, 'c> {
         // Update the conn's cache if we made any changes.
         self.cache.commit_to(&mut metadata.attribute_cache)?;
 
-        if self.schema != *(metadata.schema) {
-            metadata.schema = Arc::new(self.schema);
+        if !Arc::ptr_eq(&self.schema, &metadata.schema) {
+            metadata.schema = self.schema;
 
             // TODO: rebuild vocabularies and notify consumers that they've changed -- it's possible
             // that a change has arrived over the wire and invalidated some local module.
@@ -396,9 +421,20 @@ impl<'a, 'c> InProgress<'a, 'c> {
         Ok(())
     }
 
-    pub fn rollback_savepoint(&self, name: &str) -> Result<()> {
+    /// Undo what was transacted since `savepoint(name)`, which stays open.  Attributes cached since
+    /// then stay cached.  If this fails, roll back or drop the whole `InProgress`.
+    pub fn rollback_savepoint(&mut self, name: &str) -> Result<()> {
         self.transaction
             .execute(&format!("ROLLBACK TO {}", name), rusqlite::params![])?;
+        // What this `InProgress` holds in memory follows the store.
+        let db = mentat_db::db::read_db(&self.transaction)?;
+        self.partition_map = db.partition_map;
+        if *self.schema != db.schema {
+            self.schema = Arc::new(db.schema);
+        }
+        self.cache.rolled_back(&self.schema, &self.transaction);
+        let last_tx = self.last_tx_id();
+        self.tx_observer_watcher.txes.retain(|&tx, _| tx <= last_tx);
         Ok(())
     }
 
@@ -665,6 +701,8 @@ impl<'a, 'c> HasSchema for InProgress<'a, 'c> {
 struct InProgressTransactWatcher<'a, 'o> {
     cache_watcher: InProgressCacheTransactWatcher<'a>,
     observer_watcher: &'o mut InProgressObserverTransactWatcher,
+    /// Nobody can register an observer while the `InProgress` borrows the `Conn`.
+    has_observers: bool,
     tx_id: Option<Entid>,
 }
 
@@ -672,16 +710,25 @@ impl<'a, 'o> InProgressTransactWatcher<'a, 'o> {
     fn new(
         observer_watcher: &'o mut InProgressObserverTransactWatcher,
         cache_watcher: InProgressCacheTransactWatcher<'a>,
+        observers: &Mutex<TxObservationService>,
     ) -> Self {
         InProgressTransactWatcher {
             cache_watcher,
             observer_watcher,
+            has_observers: observers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .has_observers(),
             tx_id: None,
         }
     }
 }
 
 impl<'a, 'o> TransactWatcher for InProgressTransactWatcher<'a, 'o> {
+    fn is_active(&self) -> bool {
+        self.has_observers || self.cache_watcher.is_active()
+    }
+
     fn datom(&mut self, op: OpType, e: Entid, a: Entid, v: &TypedValue) {
         self.cache_watcher.datom(op, e, a, v);
         self.observer_watcher.datom(op, e, a, v);

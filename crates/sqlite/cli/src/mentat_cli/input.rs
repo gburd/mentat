@@ -46,6 +46,7 @@ pub struct InputReader {
     in_process_cmd: Option<Command>,
     /// Batch input: read from here, with no prompts.
     source: Option<Box<dyn std::io::BufRead>>,
+    error: Option<std::io::Error>,
 }
 
 enum UserAction {
@@ -81,7 +82,13 @@ impl InputReader {
             interface,
             in_process_cmd: None,
             source: None,
+            error: None,
         }
+    }
+
+    /// Why the input ended early, if reading it failed.
+    pub fn take_error(&mut self) -> Option<std::io::Error> {
+        self.error.take()
     }
 
     /// True if an incomplete command is buffered.
@@ -196,7 +203,11 @@ impl InputReader {
         if let Some(src) = self.source.as_mut() {
             let mut s = String::new();
             return match src.read_line(&mut s) {
-                Ok(0) | Err(_) => UserAction::Quit,
+                Ok(0) => UserAction::Quit,
+                Err(e) => {
+                    self.error = Some(e);
+                    UserAction::Quit
+                }
                 Ok(_) => UserAction::TextInput(s.trim_end_matches(['\n', '\r']).to_string()),
             };
         }

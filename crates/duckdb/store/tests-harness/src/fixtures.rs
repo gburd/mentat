@@ -104,7 +104,23 @@ pub const QUERIES: &[&str] = &[
     "[:find ?n :where [?a :p/name \"Alice\"] [?e :p/likes ?a] [?e :p/name ?n]]",
     "[:find ?n :where [?e :p/name ?n] (not [?e :p/boss _])]",
     "[:find ?n :where [?e :p/name ?n] (or [?e :p/age 25] [?e :p/alive false])]",
+    // 2 is Fay's age, 2.0 her height.
+    "[:find ?a :where [?e :p/age ?v] (or [?e ?a ?v] [?e ?a ?v])]",
+    // An arm that finds longs too, for a variable that can't be one.
+    "[:find ?v :where (or [?e :p/height ?v] [?e :p/name ?v]) (or-join [?e ?v] [?e _ ?v] (and [?e :p/name ?v] [?e :p/age 99]))]",
+    // Arms without variables.
+    "[:find ?n :where [_ :p/name ?n] (or [_ :p/age 3] (and [_ :p/age 25] [_ :p/age 41]))]",
+    "[:find ?n :where [_ :p/name ?n] (or [_ :p/age 3] (and [_ :p/age 25] [_ :p/age 4]))]",
+    "[:find ?n :where [_ :p/name ?n] (not [_ _ _])]",
+    "[:find ?n :where [_ :p/name ?n] (not (or [_ :p/age 3] (and [_ :p/age 25] [_ :p/age 4])))]",
+    "[:find ?n :where [_ :p/name ?n] (not [(type ?n :db.type/string)])]",
+    // An arm that can't match, by the type of its variable.
+    "[:find ?v :where (or-join [?v] [?e :p/age ?v] (and [?e :p/boss ?v] [(like ?v \"a%\")]))]",
+    "[:find ?v :where [_ _ ?v] (or-join [?v] (and [?e :p/boss ?v] [(like ?v \"a%\")]) [?e :p/age ?v])]",
+    "[:find ?v :where (or-join [?v] [?e :p/name ?v] (and [?e :p/age ?v] [(like ?v \"a%\")])) [(!= ?v 1)]]",
     "[:find ?n :where [?e :p/name ?n] (not-join [?e] [?e :p/role :r/dev])]",
+    // The ?e inside is another one.
+    "[:find ?n :where [?e :p/name ?n] (not-join [?n ?e] (or-join [?n] (and [?e :p/name ?n] [?e :p/age 25])))]",
     // Aggregates.
     "[:find (count ?e) . :where [?e :p/name _]]",
     "[:find (sum ?a) . :where [_ :p/age ?a]]",
@@ -213,6 +229,24 @@ pub const QUERIES: &[&str] = &[
     // History (5-place) and tx.
     "[:find ?a ?added :where [?e :p/name \"Alice\"] [?e :p/age ?a ?tx ?added]]",
     "[:find ?h ?added :where [?e :p/name \"Dan\"] [?e :p/height ?h ?tx ?added]]",
+    // One variable that is both `added` (a BOOLEAN on DuckDB) and a value.
+    "[:find ?n ?b :where [?e :p/alive ?b _ ?b] [?e :p/name ?n]]",
+    "[:find ?n ?b :where [?e :p/name ?n] (or [?e :p/alive ?b] [?e :p/age _ _ ?b])]",
+    "[:find (max ?added) :where [_ :p/age _ _ ?added]]",
+    // Longs and doubles compare as numbers, exactly, wherever they come from.
+    "[:find ?n ?a :where [?e :p/name ?n] [?e :p/age ?a] [(!= ?a 25.0)]]",
+    "[:find ?n ?h :where [?e :p/name ?n] [?e :p/height ?h] [(!= ?h 2)]]",
+    "[:find ?n ?h :where [?e :p/name ?n] [(get-else $ ?e :p/height 5.0) ?h] [(< ?h 4)]]",
+    "[:find ?x :where [(ground [9007199254740992 9007199254740993 5]) [?x ...]] [(< 9007199254740992 ?x)]]",
+    "[:find ?x ?y :where [(ground [9007199254740992 9007199254740993]) [?x ...]] [(ground [9007199254740992.0 0.5]) [?y ...]] [(<= ?x ?y)]]",
+    "[:find ?x ?y :where [(ground [-9223372036854775808 -9007199254740993 5 9007199254740992 9007199254740993 9223372036854775807]) [?x ...]] [(ground [#f -Infinity -9223372036854775808.0 -9007199254740992.0 0.5 5.0 9007199254740992.0 9223372036854775808.0 1e300 #f +Infinity]) [?y ...]] [(< ?x ?y)]]",
+    "[:find ?x ?y :where [(ground [-9223372036854775808 -9007199254740993 5 9007199254740992 9007199254740993 9223372036854775807]) [?x ...]] [(ground [#f -Infinity -9223372036854775808.0 -9007199254740992.0 0.5 5.0 9007199254740992.0 9223372036854775808.0 1e300 #f +Infinity]) [?y ...]] [(<= ?x ?y)]]",
+    "[:find ?x ?y :where [(ground [-9223372036854775808 -9007199254740993 5 9007199254740992 9007199254740993 9223372036854775807]) [?x ...]] [(ground [#f -Infinity -9223372036854775808.0 -9007199254740992.0 0.5 5.0 9007199254740992.0 9223372036854775808.0 1e300 #f +Infinity]) [?y ...]] [(> ?x ?y)]]",
+    "[:find ?x ?y :where [(ground [-9223372036854775808 -9007199254740993 5 9007199254740992 9007199254740993 9223372036854775807]) [?x ...]] [(ground [#f -Infinity -9223372036854775808.0 -9007199254740992.0 0.5 5.0 9007199254740992.0 9223372036854775808.0 1e300 #f +Infinity]) [?y ...]] [(>= ?x ?y)]]",
+    "[:find ?x ?y :where [(ground [-9223372036854775808 -9007199254740993 5 9007199254740992 9007199254740993 9223372036854775807]) [?x ...]] [(ground [#f -Infinity -9223372036854775808.0 -9007199254740992.0 0.5 5.0 9007199254740992.0 9223372036854775808.0 1e300 #f +Infinity]) [?y ...]] [(!= ?x ?y)]]",
+    // Values that can be strings too: only the numbers among them compare.
+    "[:find ?x ?y :where (or [?e :p/age ?x] [?e :p/name ?x]) (or [?f :p/height ?y] [?f :p/name ?y]) [(> ?x ?y)]]",
+    "[:find ?x ?y :where (or [?e :p/age ?x] [?e :p/name ?x]) (or [?f :p/height ?y] [?f :p/name ?y]) [(!= ?x ?y)]]",
     "[:find (pull ?e [:p/name :p/age {:p/boss [:p/name]}]) . :where [?e :p/name \"Bob\"]]",
     "[:find (pull ?e [*]) . :where [?e :p/name \"Carol\"]]",
     "[:find (pull ?e [:p/name :p/_boss]) . :where [?e :p/name \"Alice\"]]",

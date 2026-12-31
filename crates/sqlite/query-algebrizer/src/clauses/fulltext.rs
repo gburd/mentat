@@ -22,7 +22,7 @@ use query_algebrizer_traits::errors::{AlgebrizerError, BindingError, Result};
 
 use crate::types::{
     Column, ColumnConstraint, DatomsColumn, DatomsTable, EmptyBecause, FulltextColumn,
-    QualifiedAlias, QueryValue, SourceAlias,
+    QualifiedAlias, QueryValue, SourceAlias, TransactionsColumn,
 };
 
 use crate::Known;
@@ -144,27 +144,51 @@ impl ConjoiningClauses {
             return Ok(());
         }
 
-        let fulltext_values_alias = self.next_alias_for_table(DatomsTable::FulltextValues);
-        let datoms_table_alias = self.next_alias_for_table(DatomsTable::Datoms);
+        // Under as-of or since the datoms, and their strings, are those of the log.
+        let (values_table, datoms_table, [e_column, a_column, v_column, tx_column]) =
+            match self.temporal {
+                None => (
+                    DatomsTable::FulltextValues,
+                    DatomsTable::Datoms,
+                    [
+                        DatomsColumn::Entity,
+                        DatomsColumn::Attribute,
+                        DatomsColumn::Value,
+                        DatomsColumn::Tx,
+                    ]
+                    .map(Column::Fixed),
+                ),
+                Some(_) => (
+                    DatomsTable::FulltextHistory,
+                    DatomsTable::Transactions,
+                    [
+                        TransactionsColumn::Entity,
+                        TransactionsColumn::Attribute,
+                        TransactionsColumn::Value,
+                        TransactionsColumn::Tx,
+                    ]
+                    .map(Column::Transactions),
+                ),
+            };
+        let fulltext_values_alias = self.next_alias_for_table(values_table);
+        let datoms_table_alias = self.next_alias_for_table(datoms_table);
 
         // We do a fulltext lookup by joining the fulltext values table against datoms -- just
         // like applying a pattern, but two tables contribute instead of one.
-        self.from.push(SourceAlias(
-            DatomsTable::FulltextValues,
-            fulltext_values_alias.clone(),
-        ));
         self.from
-            .push(SourceAlias(DatomsTable::Datoms, datoms_table_alias.clone()));
+            .push(SourceAlias(values_table, fulltext_values_alias.clone()));
+        self.from
+            .push(SourceAlias(datoms_table, datoms_table_alias.clone()));
+        if let Some(temporal) = self.temporal {
+            self.apply_temporal_bound(temporal, datoms_table, &datoms_table_alias, false);
+        }
 
         // TODO: constrain the type in the more general cases (e.g., `a` is a var).
-        self.constrain_attribute(datoms_table_alias.clone(), a);
+        self.constrain_column_to_entity(datoms_table_alias.clone(), a_column, a);
 
         // Join the datoms table to the fulltext values table.
         self.wheres.add_intersection(ColumnConstraint::Equals(
-            QualifiedAlias(
-                datoms_table_alias.clone(),
-                Column::Fixed(DatomsColumn::Value),
-            ),
+            QualifiedAlias(datoms_table_alias.clone(), v_column.clone()),
             QueryValue::Column(QualifiedAlias(
                 fulltext_values_alias.clone(),
                 Column::Fulltext(FulltextColumn::Rowid),
@@ -230,13 +254,14 @@ impl ConjoiningClauses {
             Either::Right(qa) => QueryValue::Column(qa),
         };
 
-        let constraint = ColumnConstraint::Matches(
-            QualifiedAlias(
+        let constraint = ColumnConstraint::Matches {
+            text: QualifiedAlias(
                 fulltext_values_alias.clone(),
                 Column::Fulltext(FulltextColumn::Text),
             ),
-            qv,
-        );
+            value: QualifiedAlias(datoms_table_alias.clone(), v_column.clone()),
+            query: qv,
+        };
         self.wheres.add_intersection(constraint);
 
         if let VariableOrPlaceholder::Variable(ref var) = b_entity {
@@ -246,12 +271,7 @@ impl ConjoiningClauses {
                 return Ok(());
             }
 
-            self.bind_column_to_var(
-                schema,
-                datoms_table_alias.clone(),
-                DatomsColumn::Entity,
-                var.clone(),
-            );
+            self.bind_column_to_var(schema, datoms_table_alias.clone(), e_column, var.clone());
         }
 
         if let VariableOrPlaceholder::Variable(ref var) = b_value {
@@ -287,7 +307,7 @@ impl ConjoiningClauses {
                 return Ok(());
             }
 
-            self.bind_column_to_var(schema, datoms_table_alias, DatomsColumn::Tx, var.clone());
+            self.bind_column_to_var(schema, datoms_table_alias, tx_column, var.clone());
         }
 
         if let VariableOrPlaceholder::Variable(ref var) = b_score {
@@ -406,13 +426,14 @@ mod testing {
         );
         assert_eq!(
             clauses.0[2],
-            ColumnConstraint::Matches(
-                QualifiedAlias(
+            ColumnConstraint::Matches {
+                text: QualifiedAlias(
                     "fulltext_values00".to_string(),
                     Column::Fulltext(FulltextColumn::Text)
                 ),
-                QueryValue::TypedValue("needle".into())
-            )
+                value: QualifiedAlias("datoms01".to_string(), Column::Fixed(DatomsColumn::Value)),
+                query: QueryValue::TypedValue("needle".into())
+            }
             .into()
         );
 

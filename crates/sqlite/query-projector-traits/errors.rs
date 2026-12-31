@@ -45,6 +45,9 @@ pub enum ProjectorError {
     #[error("cannot find type for variable {0:?}")]
     NoTypeAvailableForVariable(PlainSymbol),
 
+    #[error("cannot find the type of column {0}")]
+    NoTypeAvailable(String),
+
     #[error("expected {0}, got {1}")]
     UnexpectedResultsType(&'static str, &'static str),
 

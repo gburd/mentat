@@ -105,6 +105,112 @@ fn test_many_lookup_refs_in_one_tx() {
     assert_eq!(count(&store, "[:find (count ?e) . :where [?e :u/n _]]"), n);
 }
 
+/// Checking the unique values of a transaction took time in the square of their number: 32,000 of
+/// them 20 s.  Compared with the same transaction on an attribute that isn't unique.
+#[test]
+fn test_many_unique_values_in_one_tx() {
+    let mut store = Store::open("").expect("open");
+    store
+        .transact(
+            r#"[{:db/ident :u/id :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                 :db/unique :db.unique/value :db/index true}
+                {:db/ident :u/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                 :db/index true}]"#,
+        )
+        .expect("schema");
+    let mut time = |attribute: &str| {
+        let tx: String = (0..15_000)
+            .map(|i| format!("{{{attribute} {i}}}"))
+            .collect();
+        let start = std::time::Instant::now();
+        store.transact(&format!("[{tx}]")).expect(attribute);
+        start.elapsed()
+    };
+    let (plain, unique) = (time(":u/n"), time(":u/id"));
+    assert!(unique < 8 * plain, "{plain:?}, unique: {unique:?}");
+}
+
+/// The value that a tempid upserts by is in the store: writing it again made an upsert as slow as
+/// a new entity.
+#[test]
+fn test_upserts_do_not_write_what_they_upsert_by() {
+    let mut store = Store::open("").expect("open");
+    store
+        .transact(
+            "[{:db/ident :u/id :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+               :db/unique :db.unique/identity :db/index true}
+              {:db/ident :u/key :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+               :db/unique :db.unique/identity :db/index true}
+              {:db/ident :u/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+        )
+        .expect("schema");
+    store.transact("[{:u/id 1 :u/n 1}]").expect("new");
+    let report = store
+        .transact("[{:u/id 1 :u/key \"a\" :u/n 2} {:u/id 2 :u/n 3}]")
+        .expect("one upsert");
+    assert_eq!(
+        (report.datoms_asserted, report.datoms_retracted),
+        (Some(4), Some(1))
+    );
+    // What the transaction looked for in the datoms, to write what isn't there.
+    let mut searched = store
+        .sqlite_ref()
+        .prepare("SELECT i.v FROM idents AS i, temp.search_results WHERE i.e = a0 ORDER BY i.v")
+        .expect("search results");
+    let searched: Vec<String> = searched
+        .query_map([], |row| row.get(0))
+        .and_then(|rows| rows.collect())
+        .expect("search results");
+    assert_eq!(
+        searched,
+        [":db/txInstant", ":u/id", ":u/key", ":u/n", ":u/n"]
+    );
+}
+
+/// A list linked by identity refs resolves one link per step.  Each step looked at all links: a
+/// list of 3,000 took 10 times as long as in 1.22.0, and two equal ones of 1,000 a minute.
+#[test]
+fn test_lists_linked_by_identity_refs() {
+    let list = |name: &str, n: usize| -> String {
+        let links = (0..n).map(|i| {
+            format!(
+                "{{:db/id \"{name}{i}\" :l/n {i} :l/next \"{name}{}\"}}",
+                i + 1
+            )
+        });
+        links
+            .chain([format!("{{:db/id \"{name}{n}\" :l/id 7}}")])
+            .collect()
+    };
+    for (what, tx) in [
+        ("a list", format!("[{}]", list("a", 1_500))),
+        (
+            "two equal lists",
+            format!("[{}{}]", list("a", 250), list("b", 250)),
+        ),
+    ] {
+        let mut store = Store::open("").expect("open");
+        store
+            .transact(
+                "[{:db/ident :l/next :db/valueType :db.type/ref :db/cardinality :db.cardinality/one
+                   :db/unique :db.unique/identity :db/index true}
+                  {:db/ident :l/id :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+                   :db/unique :db.unique/identity :db/index true}
+                  {:db/ident :l/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+            )
+            .expect("schema");
+        // The first time nothing is known, so there are no steps.
+        let mut time = || {
+            let start = std::time::Instant::now();
+            let report = store.transact(&tx).expect(what);
+            (start.elapsed(), report.tempids)
+        };
+        let ((new, tempids), (known, same_tempids)) = (time(), time());
+        assert_eq!(tempids, same_tempids, "{what}");
+        assert!(known < 5 * new, "{what}: {new:?}, all known: {known:?}");
+    }
+}
+
 /// Bug 2: an interrupted query used to panic in the projector
 /// (`rows.next().unwrap()`) and poison the Store's metadata mutex, so every
 /// later call failed. It must return an error and leave the Store usable.
@@ -435,26 +541,152 @@ fn test_reverse_pull_uses_the_vaet_index() {
     );
 }
 
-/// #272: `fixtures/v1empty.db` and `v1toodle_empty.db` are a 2018 pre-release layout
-/// (`transactions` is a table, partitions in `parts`), older than the version 1 that
-/// `upgrade` handles. Opening one fails and leaves the file as it was.
+/// A fulltext string is found by the hash of its text, or, where an older version stored it, by
+/// reading the texts.  Texts that are alike, or odd in another way, are kept apart, and a text used
+/// twice is stored once.
 #[test]
-fn test_prerelease_v1_fixtures_are_refused_untouched() {
-    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
-    for name in ["v1empty.db", "v1toodle_empty.db"] {
-        let (_dir, path) = temp_store(name);
-        std::fs::copy(fixtures.join(name), &path).expect("copy fixture");
-        let before = std::fs::read(&path).unwrap();
-        let err = Store::open(&path)
-            .err()
-            .unwrap_or_else(|| panic!("{name} opened"));
-        assert!(
-            err.to_string().contains("timelined_transactions"),
-            "{name}: {err}"
-        );
-        assert!(
-            std::fs::read(&path).unwrap() == before,
-            "{name} was modified"
-        );
+fn test_fulltext_texts_are_stored_once() {
+    let (_dir, path) = temp_store("fulltext");
+    let mut s = Store::open(&path).expect("open");
+    s.transact(
+        "[{:db/ident :t/id :db/valueType :db.type/long :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :t/s :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/fulltext true :db/index true}]",
+    )
+    .expect("schema");
+    let prefix = "the same forty characters in every one of these: ";
+    let texts = [
+        format!("{prefix}a"),
+        format!("{prefix}b"),
+        String::new(),
+        " ".to_string(),
+        "É".to_string(),
+        "é".to_string(),
+        "word".to_string(),
+    ];
+    let write = |s: &mut Store, from: usize| {
+        for (i, t) in texts.iter().enumerate() {
+            s.transact(&format!("[{{:t/id {} :t/s {t:?}}}]", from + i))
+                .expect(t);
+        }
+    };
+    write(&mut s, 0);
+    // As a store from 1.22.0 is, and then as one that 1.22.0 writes again.
+    let raw = |s: &Store, sql: &str| s.sqlite_ref().execute_batch(sql).expect("raw SQL");
+    raw(&s, "DROP TABLE fulltext_hashes");
+    drop(s);
+    let mut s = Store::open(&path).expect("reopen");
+    write(&mut s, 100);
+    raw(
+        &s,
+        "INSERT INTO fulltext_values (text) VALUES ('from 1.22.0')",
+    );
+    s.transact("[{:t/id 200 :t/s \"new\"} {:t/id 201 :t/s \"from 1.22.0\"}]")
+        .expect("a text no hash covers");
+    s.transact("[{:t/id 202 :t/s \"new\"} {:t/id 203 :t/s \"from 1.22.0\"}]")
+        .expect("the same texts");
+
+    let one = |sql: &str| -> i64 { s.sqlite_ref().query_row(sql, [], |r| r.get(0)).unwrap() };
+    let n = texts.len() as i64 + 2;
+    assert_eq!(one("SELECT count(*) FROM fulltext_values"), n);
+    assert_eq!(one("SELECT count(*) FROM fulltext_hashes"), n);
+    for (i, t) in texts.iter().enumerate() {
+        let found = s
+            .q_once(
+                &format!("[:find [?i ...] :where [?e :t/s {t:?}] [?e :t/id ?i]]"),
+                None,
+            )
+            .unwrap()
+            .into_coll()
+            .unwrap();
+        let mut ids: Vec<i64> = found.into_iter().map(|b| b.into_long().unwrap()).collect();
+        ids.sort();
+        assert_eq!(ids, [i as i64, i as i64 + 100], "{t:?}");
     }
+}
+
+/// A store from 1.22.0 with 3,000 fulltext values, for which `fulltext_hashes` is still to be made.
+fn store_without_hashes(name: &str) -> (tempfile::TempDir, Store) {
+    let (dir, path) = temp_store(name);
+    let mut s = Store::open(&path).expect("open");
+    s.transact(
+        "[{:db/ident :t/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+    )
+    .expect("schema");
+    s.sqlite_ref()
+        .execute_batch(
+            "WITH RECURSIVE i(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM i WHERE x < 3000)
+             INSERT INTO fulltext_values (text) SELECT 'text ' || x FROM i;
+             DROP TABLE fulltext_hashes; VACUUM;",
+        )
+        .expect("a store from 1.22.0");
+    (dir, s)
+}
+
+/// A store on a full disk can be written for as long as the transaction itself has room, and
+/// doesn't try to hash its texts again for each transaction.
+#[test]
+fn test_hashing_texts_does_not_cost_a_transaction_on_a_full_disk() {
+    let (_dir, mut s) = store_without_hashes("full");
+    let one =
+        |s: &Store, sql: &str| -> i64 { s.sqlite_ref().query_row(sql, [], |r| r.get(0)).unwrap() };
+    let pages = one(&s, "PRAGMA page_count");
+    one(&s, &format!("PRAGMA max_page_count = {}", pages + 6));
+    let hashes = "SELECT count(*) FROM sqlite_master WHERE name = 'fulltext_hashes'";
+    s.transact("[{:t/n 1}]").expect("there is room for this");
+    assert_eq!(one(&s, hashes), 0, "the test has too much room");
+    one(&s, &format!("PRAGMA max_page_count = {}", pages + 1000));
+    s.transact("[{:t/n 2}]").expect("there is room for more");
+    assert_eq!(one(&s, hashes), 0);
+    assert_eq!(count(&s, "[:find (count ?e) . :where [?e :t/n _]]"), 2);
+}
+
+/// Hashing many texts is spread over many transactions.  Each stops after 50 ms and writes only the
+/// pages of a part of the index: all pages of one large index took longer than the hashes.
+#[test]
+fn test_texts_are_hashed_in_short_steps() {
+    let (_dir, s) = store_without_hashes("steps");
+    let c = s.sqlite_ref();
+    mentat_db::db::extend_fulltext_hashes(c, false).expect("the table");
+    // 500,000 texts with a hash, of which only the last one has to be right.
+    c.execute_batch(
+        "WITH RECURSIVE i(x) AS (SELECT 3001 UNION ALL SELECT x + 1 FROM i WHERE x < 499999)
+         INSERT INTO fulltext_hashes (docid, hash) SELECT x, random() FROM i;
+         INSERT INTO fulltext_hashes (docid, hash) VALUES (500000, -5808556873153909620);
+         INSERT INTO fulltext_values_content (docid, c0text) VALUES (500000, 'a');",
+    )
+    .expect("hashes");
+    let one = |sql: &str, i: usize| -> i64 { c.query_row(sql, [], |r| r.get(i)).expect(sql) };
+    // More texts, without their words, which would take long to make.
+    let step = |from: i64, to: i64| {
+        c.execute_batch(&format!(
+            "WITH RECURSIVE i(x) AS (SELECT {from} UNION ALL SELECT x + 1 FROM i WHERE x < {to})
+             INSERT INTO fulltext_values_content (docid, c0text) SELECT x, x || ' is a text' FROM i;
+             PRAGMA wal_checkpoint(TRUNCATE);"
+        ))
+        .expect("texts");
+        mentat_db::db::extend_fulltext_hashes(c, false).expect("a step");
+        let pages = one("PRAGMA wal_checkpoint", 1);
+        (one("SELECT count(*) FROM fulltext_hashes", 0), pages)
+    };
+    let (hashed, pages) = step(500_001, 505_000);
+    assert!(hashed > 500_000 && pages < 600, "{hashed}, {pages} pages");
+    let (more, _) = step(505_001, 750_000);
+    assert!(hashed < more && more < 750_000, "{hashed} -> {more}");
+}
+
+/// Hashing texts doesn't wait for another connection's write, on top of the wait of the
+/// transaction it comes before.
+#[test]
+fn test_hashing_texts_does_not_wait_for_a_writer() {
+    let (_dir, s) = store_without_hashes("busy");
+    let other = mentat::new_connection(s.sqlite_ref().path().unwrap()).expect("connection");
+    other.execute_batch("BEGIN IMMEDIATE").expect("write lock");
+    s.sqlite_ref()
+        .busy_timeout(Duration::from_secs(20))
+        .unwrap();
+    let start = std::time::Instant::now();
+    mentat_db::db::extend_fulltext_hashes(s.sqlite_ref(), false).expect("left for the next time");
+    assert!(start.elapsed() < Duration::from_secs(10));
 }

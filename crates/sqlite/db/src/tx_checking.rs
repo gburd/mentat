@@ -40,6 +40,16 @@ pub(crate) fn type_disagreements(aev_trie: &AEVTrie<'_>) -> TypeDisagreements {
     errors
 }
 
+/// The first datom whose value is NaN, which can't be stored: SQLite turns it into NULL.
+pub(crate) fn not_a_number(aev_trie: &AEVTrie<'_>) -> Option<(Entid, Entid)> {
+    let is_nan = |v: &TypedValue| matches!(v, TypedValue::Double(d) if d.is_nan());
+    aev_trie.iter().find_map(|(&(a, _), evs)| {
+        evs.iter()
+            .find(|(_, ars)| ars.add.iter().any(is_nan))
+            .map(|(&e, _)| (e, a))
+    })
+}
+
 /// Ensure that the given terms obey the cardinality restrictions of the given schema.
 ///
 /// That is, ensure that any cardinality one attribute is added with at most one distinct value for
