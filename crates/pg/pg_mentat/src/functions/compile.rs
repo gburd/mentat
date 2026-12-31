@@ -129,12 +129,27 @@ pub(crate) struct Body {
     /// Value variables read from a log table: attribute and table, for
     /// auto-index evidence.
     log_vars: HashMap<String, (i64, &'static str)>,
+    /// The error of a function that does not take the type of its argument.
+    /// This body has no rows then; whether that is an error depends on the
+    /// alternatives beside it ([`all_mistyped`]).
+    pub(crate) mistyped: Option<String>,
 }
 
 impl Body {
     /// Whether `var` has one given value.
     pub(crate) fn is_given(&self, var: &str) -> bool {
         self.lits.contains_key(var)
+    }
+
+    /// A function does not take the type of its argument.
+    pub(crate) fn mistyped(&mut self, error: String) {
+        self.conds.push(FALSE.to_string());
+        self.mistyped.get_or_insert(error);
+    }
+
+    /// Whether it is known now that this has no rows.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.conds.iter().any(|c| c == FALSE)
     }
 
     /// ` FROM .. WHERE ..`, or whichever of the two there is.
@@ -148,6 +163,15 @@ impl Body {
         }
         sql
     }
+}
+
+/// The error of the first of `bodies`, the alternatives of a clause list, if
+/// each has one.  In one of several a variable may have a type that a function
+/// does not take, as when an `or` binds it to a string or a long: there is no
+/// match in that one.
+fn all_mistyped<'b>(bodies: impl IntoIterator<Item = &'b Body>) -> Option<String> {
+    let errors: Option<Vec<&String>> = bodies.into_iter().map(|b| b.mistyped.as_ref()).collect();
+    errors?.first().map(|e| (*e).clone())
 }
 
 /// An argument of a predicate or function.
@@ -194,12 +218,12 @@ pub(crate) struct Compiler<'q> {
     rules: &'q [Rule],
     /// The database sources that the query's `:in` declares.
     sources: BTreeSet<SrcVar>,
+    /// The query's `:where`, once its rules are compiled.
+    clauses: &'q [WhereClause],
     tables: HashMap<String, RuleTable>,
     /// Rules being compiled, outermost first.
     stack: Vec<String>,
     self_call: Option<SelfCall>,
-    /// The body being compiled is one of several alternatives.
-    one_of_many: bool,
     ctes: Vec<String>,
     recursive: bool,
     aliases: usize,
@@ -218,8 +242,6 @@ impl<'q> Compiler<'q> {
         rules: &'q [Rule],
     ) -> Self {
         let mut params = Params::default();
-    /// The query's `:where`, once its rules are compiled.
-    clauses: &'q [WhereClause],
         let sid = params.bind(store_id);
         let as_of = temporal.as_of.map(|t| params.bind(t));
         let since = temporal.since.map(|t| params.bind(t));
@@ -235,10 +257,10 @@ impl<'q> Compiler<'q> {
             cache: crate::cache::get_cache_for_store(store_name),
             rules,
             sources: BTreeSet::new(),
+            clauses: &[],
             tables: HashMap::new(),
             stack: Vec::new(),
             self_call: None,
-            one_of_many: false,
             ctes: Vec::new(),
             recursive: false,
             aliases: 0,
@@ -257,23 +279,24 @@ impl<'q> Compiler<'q> {
         inputs: Inputs,
     ) -> Result<Vec<(Vec<WhereClause>, Body)>, Error> {
         let clauses = &parsed.where_clauses;
-            clauses: &[],
         self.sources.clone_from(&parsed.in_sources);
         for call in rule_calls(clauses) {
             self.rule(call)?;
         }
+        self.clauses = clauses;
         let start = Body {
             lits: inputs.lits,
             ..Body::default()
         };
         let mut out = Vec::new();
-        let alternatives = disjuncts(clauses, &mut self.fresh)?;
-        self.one_of_many = alternatives.len() > 1;
-        for clauses in alternatives {
+        for clauses in disjuncts(clauses, &mut self.fresh)? {
             let body = self.body(&clauses, &start, &inputs.rows)?;
             out.push((clauses, body));
         }
-        Ok(out)
+        match all_mistyped(out.iter().map(|(_, body)| body)) {
+            Some(error) => Err(error.into()),
+            None => Ok(out),
+        }
     }
 
     /// `WITH ..`, if the query uses rules.
@@ -283,7 +306,6 @@ impl<'q> Compiler<'q> {
             (false, true) => format!("WITH RECURSIVE {} ", self.ctes.join(", ")),
             (false, false) => format!("WITH {} ", self.ctes.join(", ")),
         }
-        self.clauses = clauses;
     }
 
     pub(crate) fn cache(&self) -> &'static SchemaCache {
@@ -781,10 +803,12 @@ impl<'q> Compiler<'q> {
                 Some(ColTy::One(t)) => Some(t),
                 _ => None,
             };
+            // One that is used in another branch of an or only has that type.
             let used = if b.env.contains_key(var.as_str()) {
                 None
             } else {
                 self.used_type(var, clauses)
+                    .or_else(|| self.used_type(var, self.clauses))
             };
             let mut cells = Vec::new();
             for row in &r.rows {
@@ -803,12 +827,10 @@ impl<'q> Compiler<'q> {
             }
             let ty = bound.map(ColTy::One).unwrap_or_else(|| {
                 let types = cells.iter().flatten().map(|c| ColTy::One(c.ty()));
-            // One that is used in another branch of an or only has that type.
                 types.reduce(ColTy::merge).unwrap_or(ColTy::Any)
             });
             columns.push((var.as_str(), ty, cells));
         }
-                    .or_else(|| self.used_type(var, self.clauses))
         // One column of a bound variable: a set to be in.
         if let [(var, ColTy::One(t), cells)] = columns.as_slice() {
             if let (Some(Term::One(x, _)), false) = (b.env.get(*var), b.lits.contains_key(*var)) {
@@ -926,15 +948,15 @@ impl<'q> Compiler<'q> {
                 }
             }
         }
-        let alternatives = disjuncts(&n.clauses, &mut self.fresh)?;
-        let outer = self.one_of_many;
-        self.one_of_many |= alternatives.len() > 1;
-        for clauses in alternatives {
-            let inner = self.body(&clauses, b, &[])?;
-            b.conds
-                .push(format!("NOT EXISTS (SELECT 1{})", inner.tail()));
+        let mut inner = Vec::new();
+        for clauses in disjuncts(&n.clauses, &mut self.fresh)? {
+            inner.push(self.body(&clauses, b, &[])?);
         }
-        self.one_of_many = outer;
+        for body in &inner {
+            b.conds
+                .push(format!("NOT EXISTS (SELECT 1{})", body.tail()));
+        }
+        b.mistyped = b.mistyped.take().or_else(|| all_mistyped(&inner));
         Ok(())
     }
 
@@ -1033,7 +1055,6 @@ impl<'q> Compiler<'q> {
         }
         let alias = self.alias('s');
         let mark = self.mark();
-        self.one_of_many = bodies.len() > 1;
         let mut types: Option<Vec<ColTy>> = None;
         // The clauses that don't call the rule give its first column types;
         // the others can widen them, which can widen those in turn.
@@ -1071,6 +1092,9 @@ impl<'q> Compiler<'q> {
                 break (base, recursive);
             }
         };
+        if let Some(error) = all_mistyped(base.iter().chain(&recursive).map(|(_, body)| body)) {
+            return Err(error.into());
+        }
         let types = types.unwrap_or_default();
         let cte = format!("rule{}_{}", self.tables.len(), sql_word(name));
         let arm = |(terms, body): &(Vec<Term>, Body)| {
@@ -1191,30 +1215,6 @@ impl<'q> Compiler<'q> {
         }
     }
 
-    pub(crate) fn operand(&self, b: &Body, arg: &FnArg) -> Result<Operand, Error> {
-        let FnArg::Variable(v) = arg else {
-            return Ok(Operand::Lit(literal(arg)?));
-        };
-        match (b.lits.get(v.as_str()), b.env.get(v.as_str())) {
-            (Some(lit), _) => Ok(Operand::Lit(lit.clone())),
-            (None, Some(t)) => Ok(Operand::Term(t.clone())),
-            (None, None) => Err(format!(
-                ":db.error/unbound-var Unbound variable '{0}' in predicate or function. Every \
-                 variable used in one must be bound by a :where clause or by :in. Add a pattern \
-                 like [?e :some-attr {0}] to bind it.",
-                shown(v.as_str())
-            )
-            .into()),
-        }
-    }
-
-    fn compare(&mut self, a: Operand, op: &str, b: Operand) -> Result<String, Error> {
-        let (a, b) = match (a, b) {
-            (Operand::Term(a), Operand::Term(b)) => (a, b),
-            (Operand::Lit(a), Operand::Lit(b)) => (self.lit_term(&a)?, self.lit_term(&b)?),
-            (Operand::Term(a), Operand::Lit(b)) => {
-                let b = self.lit_beside(&b, &a)?;
-                (a, b)
     /// The term of `var` in every one of `alternatives`, if it has the same
     /// given value in all, but not the same type: one reads it as an entity,
     /// say, and another only passes it on.  It is one value, so it has one
@@ -1248,6 +1248,30 @@ impl<'q> Compiler<'q> {
         }))
     }
 
+    pub(crate) fn operand(&self, b: &Body, arg: &FnArg) -> Result<Operand, Error> {
+        let FnArg::Variable(v) = arg else {
+            return Ok(Operand::Lit(literal(arg)?));
+        };
+        match (b.lits.get(v.as_str()), b.env.get(v.as_str())) {
+            (Some(lit), _) => Ok(Operand::Lit(lit.clone())),
+            (None, Some(t)) => Ok(Operand::Term(t.clone())),
+            (None, None) => Err(format!(
+                ":db.error/unbound-var Unbound variable '{0}' in predicate or function. Every \
+                 variable used in one must be bound by a :where clause or by :in. Add a pattern \
+                 like [?e :some-attr {0}] to bind it.",
+                shown(v.as_str())
+            )
+            .into()),
+        }
+    }
+
+    fn compare(&mut self, a: Operand, op: &str, b: Operand) -> Result<String, Error> {
+        let (a, b) = match (a, b) {
+            (Operand::Term(a), Operand::Term(b)) => (a, b),
+            (Operand::Lit(a), Operand::Lit(b)) => (self.lit_term(&a)?, self.lit_term(&b)?),
+            (Operand::Term(a), Operand::Lit(b)) => {
+                let b = self.lit_beside(&b, &a)?;
+                (a, b)
             }
             (Operand::Lit(a), Operand::Term(b)) => (self.lit_beside(&a, &b)?, b),
         };
@@ -1491,7 +1515,7 @@ impl<'q> Compiler<'q> {
                     ":db.error/fn-arg Arithmetic function '{op}' takes numbers; {what} is a {}.",
                     t.name()
                 );
-                self.no_match(b, error.into())?;
+                b.mistyped(error);
                 Ok(("NULL::BIGINT".to_string(), Ty::Long))
             }
             Term::Mixed { .. } => {
@@ -1500,17 +1524,6 @@ impl<'q> Compiler<'q> {
                 Ok((x, Ty::Double))
             }
         }
-    }
-
-    /// An argument has a type that the function does not take.  In one
-    /// alternative of several, where the others may give the variable another
-    /// type, there is just no match; else it is an error.
-    pub(crate) fn no_match(&self, b: &mut Body, error: Error) -> Result<(), Error> {
-        if !self.one_of_many {
-            return Err(error);
-        }
-        b.conds.push(FALSE.to_string());
-        Ok(())
     }
 
     fn get_else(&mut self, b: &mut Body, f: &WhereFn) -> Result<(), Error> {

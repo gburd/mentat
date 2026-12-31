@@ -295,6 +295,32 @@ mod tests {
         }
     }
 
+    /// That holds whatever other clauses the query has: an or that gives the
+    /// variable no other type does not hide the error, and neither does one
+    /// inside a not or a rule.
+    #[pg_test]
+    fn a_wrong_type_is_an_error_if_no_branch_avoids_it() {
+        setup();
+        let or = "(or [?e :q/kw :k/x] [?e :q/ok false])";
+        for clauses in [
+            format!("[?e :q/name ?v] {or} [(+ ?v 1) ?x]"),
+            "(or [?e :q/name ?v] [?e :q/kw ?v]) [(+ ?v 1) ?x]".to_string(),
+            format!("[?e :q/name ?v] (not {or} [(+ ?v 1) ?x])"),
+            "[?e :q/name ?v] (r ?e)".to_string(),
+        ] {
+            let query = format!(
+                "[:find ?v :rules [[(r ?e) [?e :q/name ?n] {or} [(+ ?n 1) ?x]]] :where {clauses}]"
+            );
+            let err = answer(&query).expect_err(&query);
+            assert!(err.contains("takes numbers"), "{query}: {err}");
+        }
+        let sum =
+            |v: &str| format!("[:find (sum {v}) . :where [?e :q/name ?n] [?e :q/age ?a] {or}]");
+        assert_eq!(answer(&sum("?a")), Ok(json!(22)));
+        let err = answer(&sum("?n")).expect_err("sum of names");
+        assert!(err.contains("sum takes numbers; ?n is a string"), "{err}");
+    }
+
     /// An attribute that isn't in the schema is an error wherever it is used:
     /// it made a not or missing? keep everyone and a rule keep no one.
     #[pg_test]

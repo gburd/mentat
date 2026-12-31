@@ -583,7 +583,7 @@ impl Compiler<'_> {
         let mixed = matches!(&arg, Operand::Term(Term::Mixed { .. }));
         let Some(text) = self.string(arg) else {
             let error = bad_arg(f, i, "a string or a variable bound to strings");
-            self.no_match(b, error)?;
+            b.mistyped(error.to_string());
             return Ok("NULL::TEXT".to_string());
         };
         if mixed {

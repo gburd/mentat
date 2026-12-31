@@ -277,7 +277,12 @@ pub(crate) fn find(
         let (sql, column, group) = match e {
             Element::Aggregate(a) => {
                 let (n, var) = aggregate_args(a)?;
-                let (sql, column) = aggregate(a, n, var, &at(var).1)?;
+                let x = at(var).1;
+                let possible = alternatives.iter().any(|(_, body)| !body.is_empty());
+                if let (true, Some(error)) = (possible, not_numbers(a, var, &x)) {
+                    return Err(error);
+                }
+                let (sql, column) = aggregate(a, n, &x)?;
                 nullable |= !matches!(a.func.0 .0.as_str(), "count" | "count-distinct");
                 (sql, column, None)
             }
@@ -394,13 +399,23 @@ fn best_first<'b>(
     (same && spec.columns().any(wanted)).then_some((var.as_str(), *direction))
 }
 
+/// The error of a sum or avg of `x`, the value of `var`, if it is no number.
+fn not_numbers(a: &Aggregate, var: &str, x: &Term) -> Option<Error> {
+    let name = a.func.0 .0.as_str();
+    match x {
+        Term::One(_, t) if matches!(name, "sum" | "avg") && !t.is_number() => Some(
+            format!(
+                ":db.error/aggregate-type {name} takes numbers; {var} is a {}.",
+                t.name()
+            )
+            .into(),
+        ),
+        _ => None,
+    }
+}
+
 /// An aggregate over the tuples of a group, whose rows are all different.
-fn aggregate(
-    a: &Aggregate,
-    n: Option<i64>,
-    var: &str,
-    x: &Term,
-) -> Result<(String, Column), Error> {
+fn aggregate(a: &Aggregate, n: Option<i64>, x: &Term) -> Result<(String, Column), Error> {
     let name = a.func.0 .0.as_str();
     let double = |sql: String| (sql, Column::Native(Ty::Double));
     let sorted = |direction: &str| {
@@ -411,18 +426,6 @@ fn aggregate(
             .collect();
         format!("array_agg({} ORDER BY {})", x.encoded(), keys.join(", "))
     };
-    if matches!(name, "sum" | "avg") {
-        match x {
-            Term::One(_, t) if !t.is_number() => {
-                return Err(format!(
-                    ":db.error/aggregate-type {name} takes numbers; {var} is a {}.",
-                    t.name()
-                )
-                .into())
-            }
-            _ => {}
-        }
-    }
     Ok(match (name, n, x) {
         ("count", None, _) => ("COUNT(*)".to_string(), Column::Native(Ty::Long)),
         ("count-distinct", None, Term::One(x, _)) => {
