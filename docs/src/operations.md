@@ -953,9 +953,13 @@ SELECT a.pid, a.usename, a.application_name, a.backend_start
 ```
 
 Between steps 1 and 3, an old and a new session write to one store in turns: each waits
-for the other's transaction to end, whatever the two write. That keeps their history
-right, but it is slow, and two such sessions that write to the same two stores in
-opposite order, in one transaction each, can deadlock.
+for the other's transaction to end, whatever the two write. That is slow, and two such
+sessions that write to the same two stores in opposite order, in one transaction each, can
+deadlock. It doesn't keep the history in order: an old session goes on using the block of
+100 transaction ids that it has drawn, so a later change can still get a smaller id. History
+is in order only from the moment when every session has reconnected. `repair_tx_order`
+repairs what was written before
+([above](#transaction-ids-out-of-order-before-1230)).
 
 **The update** itself has to run in a session you open after installing the package. In
 one that has the old library, it fails with `could not find function

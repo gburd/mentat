@@ -52,7 +52,8 @@
 //!   of 1.22.0 and before takes it SHARE, which conflicts with all three: a
 //!   session that has it loaded still, and can write until the extension is
 //!   updated (see write_symbols.rs), takes other keys for what it writes, so it
-//!   and the sessions of this version write in turns.
+//!   and the sessions of this version write in turns. It draws transaction ids in
+//!   blocks, though, so the ids are in order only once no such session is left.
 //! * [`NS_ATTR`] (store_id, a): ROW EXCLUSIVE for every attribute it writes,
 //!   ROW SHARE for one it only reads through a lookup ref: these never
 //!   conflict. EXCLUSIVE for an attribute it alters from many to one or makes
