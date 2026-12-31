@@ -138,7 +138,7 @@ fn repair_tx_order(
                 // Rows are missing (a log written before 1.5.0 flipped rows instead
                 // of adding them), which is harmless while the ids give the current
                 // state.
-                _ if current == Current::State(latest(&h)) => continue,
+                _ if current != Current::Several && current == latest(&h) => continue,
                 _ if excised.unclear.contains(&h.pair.0) => {
                     Err("excised: the WARNING says what to do".to_string())
                 }
@@ -243,9 +243,9 @@ fn out_of_order(ty: &str, rows: &Rows<'_>) -> Result<Vec<History>, BoxErr> {
 #[derive(PartialEq)]
 enum Current {
     State(State),
-    /// Several values of a cardinality-one attribute. No history ends there: up
-    /// to 1.22.0, rebuild_current_projection made such a state of an
-    /// out-of-order log.
+    /// Several values of a cardinality-one attribute. No history ends there: an
+    /// out-of-order log does, and up to 1.22.0 rebuild_current_projection made such a
+    /// state of it.
     Several,
 }
 
@@ -264,15 +264,15 @@ fn current_state(h: &History, ty: &str, rows: &Rows<'_>) -> Result<Current, BoxE
 }
 
 /// What the ids say is live: the state the last transaction left.
-fn latest(h: &History) -> State {
+fn latest(h: &History) -> Current {
     let mut last: HashMap<&TypedValue, bool> = HashMap::new();
     for (_, v, added) in &h.rows {
         last.insert(v, *added);
     }
     let mut live = last.into_iter().filter(|(_, added)| *added);
     match (live.next(), live.next()) {
-        (Some((v, _)), None) => Some(v.clone()),
-        _ => None,
+        (Some(_), Some(_)) => Current::Several,
+        (live, _) => Current::State(live.map(|(v, _)| v.clone())),
     }
 }
 
@@ -306,7 +306,7 @@ struct Fit {
 /// What the log says is live, whatever the current state.
 fn log_end(h: &History) -> Current {
     match h.value {
-        Some(_) => Current::State(latest(h)),
+        Some(_) => latest(h),
         // The changes of a cardinality-one attribute have only one possible end.
         None => Current::Several,
     }

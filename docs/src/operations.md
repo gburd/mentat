@@ -567,7 +567,8 @@ Two sessions could also log one change of a cardinality-many value twice. Then
 the repair deletes the spare rows, which recorded no change.
 
 A fact it reports as `skipped` has rows missing from its log, so no order fits:
-its current value and its history stay as they are.
+its current value and its history stay as they are. It doesn't list a current value that
+the log has never asserted: the rebuild removes that.
 
 The values of an attribute that was ever `:db.cardinality/many` are repaired one by
 one, also if it is `:db.cardinality/one` now: it could rightly hold several of them.
@@ -593,10 +594,12 @@ SELECT * FROM mentat.repair_tx_order('default', true, trust => 'current');  -- a
 
 - `trust => 'current'`: the current state is right. This is likely for a store that
   several sessions wrote to before 1.23.0, where nobody changed the `current_<type>`
-  tables by hand. The repair **deletes** the log rows that contradict it.
+  tables by hand. For a value of a cardinality-many attribute, the repair **deletes** the
+  log rows that contradict it. For a cardinality-one attribute it changes nothing, and
+  reports the fact as `skipped`: settle that one alone, as below.
 - `trust => 'log'`: the log is right. This is likely if rows of the `current_<type>`
   tables were lost, for example by a partial restore. The repair changes the current
-  state, and no log row.
+  state, and deletes only log rows that recorded no change.
 
 To settle one fact only, write it in two transactions: first the opposite of what
 you want (retract the value that should be live, or assert the one that should not),

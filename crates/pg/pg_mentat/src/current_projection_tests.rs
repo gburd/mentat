@@ -1111,6 +1111,48 @@ mod tests {
         assert_eq!((live().as_str(), log_changes().as_str()), ("", "1"));
     }
 
+    /// The log of a cardinality-one attribute can end at several values, because its ids are
+    /// out of order, while no value is current. The repair lists that as well.
+    #[pg_test]
+    fn repair_lists_a_fact_whose_log_ends_at_several_values() {
+        setup();
+        schema();
+        Spi::run("SELECT edn_t('[{:p/email \"b@x.io\"}]')").expect("tx");
+        let e = email_eid("b@x.io");
+        let ages: Vec<i64> = (1..=3)
+            .map(|n| {
+                Spi::get_one::<i64>(&format!(
+                    "SELECT (edn_t('[[:db/add {e} :p/age {n}]]')::jsonb #>> '{{db-after,basis-t}}')::bigint"
+                ))
+                .expect("tx")
+                .expect("tx")
+            })
+            .collect();
+        move_txs(
+            "mentat",
+            "long",
+            e,
+            ":p/age",
+            &ages,
+            &[ages[0], ages[2], ages[1]],
+        );
+        Spi::run(&format!("DELETE FROM mentat.current_long WHERE e = {e}")).expect("lose");
+        let repair = |args: &str| {
+            Spi::get_one::<String>(&format!(
+                "SELECT string_agg(action, '; ') FROM mentat.repair_tx_order('default', {args})"
+            ))
+        };
+        assert_eq!(
+            repair("false"),
+            Ok(Some(
+                "ambiguous: by the log the value is 3, by the current state there is no value"
+                    .to_string()
+            ))
+        );
+        assert_eq!(repair("false, 'log'"), Ok(Some("repaired".to_string())));
+        verify_clean();
+    }
+
     /// An attribute had several values at once, rightly, before it became
     /// cardinality-one. Also when it went back and forth, and for a unique one.
     #[pg_test]
