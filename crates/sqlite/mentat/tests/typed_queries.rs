@@ -351,6 +351,23 @@ fn or_without_variables() {
     }
 }
 
+/// A `not` over a pattern without conditions, or an `or` without variables, kept every row.
+#[test]
+fn not_without_conditions() {
+    let s = setup();
+    for (body, want) in [
+        ("[_ _ _]", vec![]),
+        ("(or [_ :v/s \"1\"] (and [_ :v/l 1] [_ :v/l 2]))", vec![]),
+        (
+            "(or [_ :v/s \"2\"] (and [_ :v/l 1] [_ :v/l 2]))",
+            vec!["five", "one"],
+        ),
+    ] {
+        let query = format!("[:find [?i ...] :where [_ :v/id ?i] (not {body})]");
+        expect(&s, &query, &want);
+    }
+}
+
 /// A constant in :find is still something to group by.
 #[test]
 fn aggregates_over_a_constant() {

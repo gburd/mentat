@@ -109,6 +109,8 @@ pub const QUERIES: &[&str] = &[
     // Arms without variables.
     "[:find ?n :where [_ :p/name ?n] (or [_ :p/age 3] (and [_ :p/age 25] [_ :p/age 41]))]",
     "[:find ?n :where [_ :p/name ?n] (or [_ :p/age 3] (and [_ :p/age 25] [_ :p/age 4]))]",
+    "[:find ?n :where [_ :p/name ?n] (not [_ _ _])]",
+    "[:find ?n :where [_ :p/name ?n] (not (or [_ :p/age 3] (and [_ :p/age 25] [_ :p/age 4])))]",
     // An arm that can't match, by the type of its variable.
     "[:find ?v :where (or-join [?v] [?e :p/age ?v] (and [?e :p/boss ?v] [(like ?v \"a%\")]))]",
     "[:find ?v :where [_ _ ?v] (or-join [?v] (and [?e :p/boss ?v] [(like ?v \"a%\")]) [?e :p/age ?v])]",

@@ -65,8 +65,8 @@ impl ConjoiningClauses {
         }
 
         // If we don't impose any constraints on the output, we might as well
-        // not exist.
-        if template.wheres.is_empty() {
+        // not exist.  A table is one: it can be empty.
+        if template.wheres.is_empty() && template.from.is_empty() {
             return Ok(());
         }
 
