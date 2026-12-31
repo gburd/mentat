@@ -310,7 +310,8 @@ mod tests {
 
     /// A store can have the name of another one that is gone, and the same entity ids. A
     /// rebuild and a repair neither delete nor hide a fact of it because of the other's
-    /// excisions, and an excision older than the store isn't even named.
+    /// excisions, and an excision older than the store isn't even named. The log of
+    /// excisions keeps the names that the stores had.
     #[pg_test]
     fn a_store_that_took_a_name_keeps_its_facts() {
         crate::ensure_extension_loaded();
@@ -332,9 +333,15 @@ mod tests {
              UPDATE mentat_exn_next.transactions SET tx_instant = tx_instant - interval '1 min'; \
              SELECT mentat_excise(array_agg(e), 'exn_live') FROM mentat_exn_live.current_text \
               WHERE v IN ('retired', 'lost'); \
+             SELECT t('exn_next', '[{:x/n \"excised\"}]'); \
+             SELECT mentat_excise(array_agg(e), 'exn_next') FROM mentat_exn_next.current_text \
+              WHERE v = 'excised'; \
              SELECT drop_store('exn_live'); SELECT rename_store('exn_next', 'exn_live')",
         )
         .expect("the store takes the name");
+        let log = "SELECT string_agg(store_name, ',' ORDER BY id) FROM mentat.excision_log \
+                    WHERE store_name LIKE 'exn%'";
+        assert_eq!(text(log), "exn_live,exn_next");
         let rows = || {
             text(
                 "SELECT string_agg(v || ' ' || n, ',' ORDER BY v) FROM (SELECT v, count(*) AS n \
