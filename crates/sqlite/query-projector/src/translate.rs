@@ -257,15 +257,17 @@ fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> Result<Tabl
         } => {
             // The projection list for each CC must have the same shape and the same names.
             // The values we project might be fixed or they might be columns.
-            // A variable the arms bind to longs and doubles also projects its storage
-            // class, so the UNION keeps 5 and 5.0 apart (#391).
+            // A variable the arms bind to longs or doubles also projects its storage class, so
+            // the UNION keeps 5 and 5.0 apart (#391).  One of them is enough: an arm's column can
+            // hold values that the variable can't, and only the enclosing query drops those.
             let mixed: Vec<Variable> = projection
                 .iter()
                 .filter(|var| {
                     let types = arms.iter().fold(ValueTypeSet::none(), |t, cc| {
                         t.union(cc.known_type_set(var))
                     });
-                    holds_longs_and_doubles(types)
+                    type_extraction.contains(var)
+                        && (types.contains(ValueType::Long) || types.contains(ValueType::Double))
                 })
                 .cloned()
                 .collect();

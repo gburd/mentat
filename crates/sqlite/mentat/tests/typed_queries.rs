@@ -345,6 +345,23 @@ fn or_join_arms_have_their_own_types() {
     assert_eq!(values("[_ _ ?v] (or-join [?v] [?f _ ?v] [_ _ ?v])"), all);
 }
 
+/// An arm can find values of a type its variable can't have.  The UNION took such a value and the
+/// equal one of the right type for the same, and could keep the wrong one: 1 for 1.0.
+#[test]
+fn or_join_keeps_longs_and_doubles_apart() {
+    let s = setup();
+    let never = "(and [?e :v/id \"none\"] [?e :v/s ?v])";
+    for (a, want) in [(":v/d", ["1", "1.0"]), (":v/l", ["1", "1"])] {
+        for arms in [format!("{never} [?e _ ?v]"), format!("[?e _ ?v] {never}")] {
+            let query = format!(
+                "[:find [?v ...] :where [?e :v/id \"one\"] (or [?e {a} ?v] [?e :v/s ?v])
+                  (or-join [?e ?v] {arms})]"
+            );
+            expect(&s, &query, &want);
+        }
+    }
+}
+
 /// Panicked.
 #[test]
 fn or_without_variables() {

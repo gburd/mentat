@@ -106,6 +106,8 @@ pub const QUERIES: &[&str] = &[
     "[:find ?n :where [?e :p/name ?n] (or [?e :p/age 25] [?e :p/alive false])]",
     // 2 is Fay's age, 2.0 her height.
     "[:find ?a :where [?e :p/age ?v] (or [?e ?a ?v] [?e ?a ?v])]",
+    // An arm that finds longs too, for a variable that can't be one.
+    "[:find ?v :where (or [?e :p/height ?v] [?e :p/name ?v]) (or-join [?e ?v] [?e _ ?v] (and [?e :p/name ?v] [?e :p/age 99]))]",
     // Arms without variables.
     "[:find ?n :where [_ :p/name ?n] (or [_ :p/age 3] (and [_ :p/age 25] [_ :p/age 41]))]",
     "[:find ?n :where [_ :p/name ?n] (or [_ :p/age 3] (and [_ :p/age 25] [_ :p/age 4]))]",
