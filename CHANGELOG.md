@@ -288,6 +288,8 @@ aren't affected.
   0.8 s at 125,000 entities).
 - Slower on SQLite: as-of and history queries for all attributes of one entity, 1.25 to
   1.3 times.
+- Slower in scripts: regexes take about twice as long on average, mostly a few
+  milliseconds, because they can be stopped now.
 
 ### Added
 

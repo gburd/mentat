@@ -153,6 +153,15 @@ fn api_key_from_env() -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
+/// "invalid type: string \"s3cret\", expected u16" quotes the value. Keep what was
+/// expected.
+fn without_value(message: &str) -> String {
+    match message.split_once(", expected ") {
+        Some((found, expected)) if found.starts_with("invalid ") => format!("expected {expected}"),
+        _ => message.to_string(),
+    }
+}
+
 impl Config {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let contents = std::fs::read_to_string(path)?;
@@ -160,7 +169,7 @@ impl Config {
             let start = e.span().map_or(0, |span| span.start);
             ConfigError::Parse {
                 line: contents[..start].matches('\n').count() + 1,
-                message: e.message().to_string(),
+                message: without_value(e.message()),
             }
         })?;
         if let Some(key) = api_key_from_env() {
@@ -336,6 +345,12 @@ mod tests {
         let error = Config::from_file(&path).unwrap_err().to_string();
         assert!(error.contains("line 5: unknown field `apikey`"), "{error}");
         assert!(!error.contains("s3cret"), "{error}");
+        for secret in ["api_key = 918273645", "port = \"918273645\""] {
+            std::fs::write(&path, format!("{base}[server]\n{secret}")).unwrap();
+            let error = Config::from_file(&path).unwrap_err().to_string();
+            assert!(error.contains("line 5: expected "), "{error}");
+            assert!(!error.contains("918273645"), "{error}");
+        }
         std::fs::write(&path, format!("{base}[server]\n[cache]\nenabled = true")).unwrap();
         let config = Config::from_file(&path);
         std::fs::remove_file(&path).unwrap();

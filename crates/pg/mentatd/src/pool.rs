@@ -61,10 +61,14 @@ fn invalid(error: impl Into<anyhow::Error>) -> PoolError {
 /// be in several places of the string.
 pub fn describe(connection: &str) -> String {
     let (connection, _) = split_tls_options(connection);
-    // An unescaped @ in a URL's password puts the rest of it into the host.
+    // An unescaped @ in a URL's password puts the rest of it into the host, and into
+    // the database's name if there is a / as well.
     let has_at = |h: &Host| matches!(h, Host::Tcp(name) if name.contains('@'));
+    let misread = |c: &tokio_postgres::Config| {
+        c.get_hosts().iter().any(has_at) || c.get_dbname().is_some_and(|d| d.contains('@'))
+    };
     match connection.parse::<tokio_postgres::Config>() {
-        Ok(c) if !c.get_hosts().iter().any(has_at) => format!(
+        Ok(c) if !misread(&c) => format!(
             "{} at {:?} port {:?} as {}",
             c.get_dbname().unwrap_or("(default)"),
             c.get_hosts(),
@@ -176,6 +180,7 @@ mod tests {
         for bad in [
             "postgresql://app:s3cret@db:port",
             "postgresql://app:s@3cret@db/mentat",
+            "postgresql://app:s@db/3cret@db/mentat",
         ] {
             assert!(!describe(bad).contains("3cret"), "{bad}");
         }
