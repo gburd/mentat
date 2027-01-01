@@ -122,7 +122,7 @@ fn value_sql(suffix: &str, text: &str) -> String {
         "boolean" => format!("{text}::boolean"),
         "double" => format!("{text}::double precision"),
         "instant" => sql_instant_from_micros(text),
-        "uuid" => format!("{text}::uuid"),
+        "uuid" => format!("{text}::pg_catalog.uuid"),
         "bytes" => format!("pg_catalog.decode({text}, 'hex')"),
         _ => text.to_string(),
     }
@@ -256,7 +256,7 @@ impl Rows<'_> {
                 ),
             };
             let sql = format!(
-                "SELECT t.i, h.e FROM unnest($2::bigint[], $3::bigint[], $4::text[]) AS t(i, a, v), \
+                "SELECT t.i, h.e FROM unnest($2::bigint[], $3::bigint[], $4::pg_catalog.text[]) AS t(i, a, v), \
                  LATERAL (SELECT c.e, c.a, c.v FROM {}.current_{ty} c \
                            WHERE c.store_id = $1 AND {range} ORDER BY {order} LIMIT 1) h \
                   WHERE {found}",
@@ -280,7 +280,7 @@ impl Rows<'_> {
             let table = format!("{}.current_{ty}", self.qs);
             let (row, found) = datom_row(&table, &value_sql(ty, "t.v"));
             let sql = format!(
-                "SELECT t.i FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::text[]) \
+                "SELECT t.i FROM unnest($2::bigint[], $3::bigint[], $4::bigint[], $5::pg_catalog.text[]) \
                    AS t(i, e, a, v), {row} WHERE {found}"
             );
             let args = [
@@ -385,7 +385,7 @@ impl Rows<'_> {
             let sql = format!(
                 "INSERT INTO {}.datoms_{ty}_new (store_id, e, a, v, tx, added) \
                  SELECT $1, t.e, t.a, {}, $2, t.added \
-                   FROM unnest($3::bigint[], $4::bigint[], $5::text[], $6::boolean[]) \
+                   FROM unnest($3::bigint[], $4::bigint[], $5::pg_catalog.text[], $6::boolean[]) \
                      AS t(e, a, v, added) \
                  ON CONFLICT (store_id, e, a, v, tx) DO UPDATE SET added = EXCLUDED.added",
                 self.qs,
@@ -410,7 +410,7 @@ impl Rows<'_> {
             let sql = format!(
                 "INSERT INTO {}.current_{ty} (store_id, e, a, v, tx) \
                  SELECT $1, t.e, t.a, {}, $2 \
-                   FROM unnest($3::bigint[], $4::bigint[], $5::text[]) AS t(e, a, v) \
+                   FROM unnest($3::bigint[], $4::bigint[], $5::pg_catalog.text[]) AS t(e, a, v) \
                  ON CONFLICT (store_id, e, a, v) DO UPDATE SET tx = EXCLUDED.tx",
                 self.qs,
                 value_sql(ty, "t.v")
@@ -434,7 +434,7 @@ impl Rows<'_> {
             let (row, found) = datom_row(&table, &value_sql(ty, "t.v"));
             let sql = format!(
                 "DELETE FROM {table} d \
-                  USING unnest($2::bigint[], $3::bigint[], $4::text[]) AS t(e, a, v), {row} \
+                  USING unnest($2::bigint[], $3::bigint[], $4::pg_catalog.text[]) AS t(e, a, v), {row} \
                   WHERE d.ctid = x.ctid AND {found}"
             );
             let args = [self.store_id.into(), c.e.into(), c.a.into(), c.v.into()];
@@ -450,7 +450,7 @@ impl Rows<'_> {
             let v = value_sql(ty, "t.v");
             let sql = format!(
                 "DELETE FROM {table} d \
-                  USING unnest($2::bigint[], $3::bigint[], $4::text[]) AS t(e, a, v), \
+                  USING unnest($2::bigint[], $3::bigint[], $4::pg_catalog.text[]) AS t(e, a, v), \
                   LATERAL (SELECT c.ctid FROM {table} c \
                             WHERE c.store_id = $1 AND c.e = t.e AND c.a = t.a \
                               AND c.v >= {v} AND c.v <= {v} \

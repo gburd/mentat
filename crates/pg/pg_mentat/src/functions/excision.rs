@@ -125,7 +125,7 @@ fn excise_internal(
     if ref_count > 0 {
         // Collect referencing entities for the error message
         let referrers = Spi::get_one::<String>(&format!(
-            "SELECT pg_catalog.array_agg(DISTINCT e)::TEXT FROM {schema_prefix}current_ref \
+            "SELECT pg_catalog.array_agg(DISTINCT e)::pg_catalog.text FROM {schema_prefix}current_ref \
              WHERE store_id = {store_id} AND v = ANY(ARRAY[{eid_list}]::BIGINT[]) \
              AND e != ALL(ARRAY[{eid_list}]::BIGINT[]) \
              LIMIT 10"
@@ -297,7 +297,7 @@ fn erase(
         let aux: Vec<String> = Spi::connect(|client| {
             let mut out = Vec::new();
             for row in client.select(
-                "SELECT c.relname::TEXT FROM pg_catalog.pg_class c \
+                "SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c \
                  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = 'mentat' AND c.relkind = 'r' \
                    AND c.relname::pg_catalog.text ~ '^attr_[0-9]+_(vector|geom|tvec)$'",

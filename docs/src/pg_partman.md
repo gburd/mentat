@@ -71,6 +71,9 @@ SELECT mentat.partman_set_transaction_retention('90 days');
 SELECT mentat.partman_run_maintenance();
 ```
 
+The helpers find pg_partman in whatever schema it is installed in (up to
+1.22.0 it had to be `partman`).
+
 > **Warning: `pg_dump`.**  `CREATE EXTENSION pg_mentat` makes a plain
 > `mentat.transactions`, so restoring a dump of a converted database reports
 > errors for this table and leaves its rows out.  Before you restore into a new

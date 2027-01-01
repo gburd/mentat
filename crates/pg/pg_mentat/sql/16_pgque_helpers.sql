@@ -22,10 +22,10 @@ RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
     SELECT EXISTS (
-        SELECT 1 FROM pg_namespace WHERE nspname = 'pgque'
+        SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = 'pgque'
     ) AND EXISTS (
-        SELECT 1 FROM pg_proc p
-        JOIN pg_namespace n ON p.pronamespace = n.oid
+        SELECT 1 FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON p.pronamespace = n.oid
         WHERE n.nspname = 'pgque' AND p.proname = 'send'
     );
 $$;
@@ -36,6 +36,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat._pgque_build_tx_payload(tx_id BIGINT)
 RETURNS jsonb
 LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
 AS $$
     WITH all_datoms AS (
         SELECT e, a, v::text AS v, 'string' AS vt, tx, added FROM mentat.datoms_text_new WHERE tx = tx_id
@@ -84,8 +85,8 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    v_queue_name TEXT := TG_ARGV[0];
-    v_payload jsonb;
+    v_queue_name pg_catalog.text := TG_ARGV[0];
+    v_payload pg_catalog.jsonb;
 BEGIN
     IF NOT mentat.has_pgque() THEN
         RAISE NOTICE 'mentat: PgQue is not installed; skipping emit for tx %', NEW.tx;
@@ -97,7 +98,7 @@ BEGIN
     -- pgque.insert_event takes ev_type + ev_data; keep ev_type = 'mentat.tx'
     -- so consumers can subscribe to a stable event type. The full payload
     -- goes in ev_data as the JSON text representation.
-    PERFORM pgque.insert_event(v_queue_name, 'mentat.tx', v_payload::text);
+    PERFORM pgque.insert_event(v_queue_name, 'mentat.tx'::pg_catalog.text, v_payload::pg_catalog.text);
     RETURN NULL;
 EXCEPTION WHEN OTHERS THEN
     -- We deliberately swallow exceptions in the deferred trigger to avoid
@@ -121,7 +122,7 @@ RETURNS TEXT
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    v_trig_name TEXT;
+    v_trig_name pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pgque() THEN
         RAISE EXCEPTION ':db.error/missing-extension PgQue is not installed in this database. Run \i sql/pgque.sql from the PgQue source tree first.';
@@ -129,7 +130,7 @@ BEGIN
 
     -- Trigger names must be valid identifiers; sanitize the queue name.
     v_trig_name := 'mentat_pgque_emit_' ||
-        regexp_replace(queue_name, '[^a-zA-Z0-9_]', '_', 'g');
+        pg_catalog.regexp_replace(queue_name, '[^a-zA-Z0-9_]', '_', 'g');
 
     -- Create the queue if missing (idempotent).
     PERFORM pgque.create_queue(queue_name);
@@ -138,11 +139,11 @@ BEGIN
     -- DEFERRABLE INITIALLY DEFERRED means it fires once per inserted
     -- row at COMMIT time, by which point the tx's datoms are visible.
     IF NOT EXISTS (
-        SELECT 1 FROM pg_trigger
+        SELECT 1 FROM pg_catalog.pg_trigger
         WHERE tgname = v_trig_name
-          AND tgrelid = 'mentat.transactions'::regclass
+          AND tgrelid = 'mentat.transactions'::pg_catalog.regclass::pg_catalog.oid
     ) THEN
-        EXECUTE format(
+        EXECUTE pg_catalog.format(
             'CREATE CONSTRAINT TRIGGER %I AFTER INSERT ON mentat.transactions ' ||
             'DEFERRABLE INITIALLY DEFERRED FOR EACH ROW ' ||
             'EXECUTE FUNCTION mentat._pgque_emit_tx_trigger(%L)',
@@ -160,6 +161,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat.pgque_disable_tx(queue_name TEXT)
 RETURNS boolean
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_trig_name TEXT;

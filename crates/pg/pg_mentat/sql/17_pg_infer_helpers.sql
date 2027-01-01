@@ -29,7 +29,7 @@ CREATE OR REPLACE FUNCTION mentat.has_pg_infer()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_infer');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_infer');
 $$;
 
 -- Create a partial pg_infer index on mentat.datoms_text_new(v) keyed
@@ -51,8 +51,8 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_idx_name TEXT;
-    v_sql TEXT;
+    v_idx_name pg_catalog.text;
+    v_sql pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pg_infer() THEN
         RAISE EXCEPTION ':db.error/missing-extension pg_infer is not installed in this database. Build pg_infer (PG18+) and run CREATE EXTENSION pg_infer;';
@@ -64,12 +64,12 @@ BEGIN
     END IF;
 
     -- Sanitize model_name for inclusion in the index identifier.
-    v_idx_name := 'current_text_infer_' || v_entid || '_' ||
-        regexp_replace(model_name, '[^a-zA-Z0-9_]', '_', 'g');
+    v_idx_name := 'current_text_infer_' || v_entid::pg_catalog.text || '_' ||
+        pg_catalog.regexp_replace(model_name, '[^a-zA-Z0-9_]', '_', 'g');
 
     -- Built on the current-state projection so (infer-near ...) ranks only
     -- LIVE values. The projection has no `added` column.
-    v_sql := format(
+    v_sql := pg_catalog.format(
         'CREATE INDEX IF NOT EXISTS %I ON mentat.current_text ' ||
         'USING infer (v) WITH (model = %L) ' ||
         'WHERE a = %s',
@@ -88,6 +88,7 @@ CREATE OR REPLACE FUNCTION mentat.drop_infer_index(
 )
 RETURNS boolean
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_entid BIGINT;

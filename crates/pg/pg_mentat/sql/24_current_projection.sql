@@ -393,9 +393,9 @@ $$;
 CREATE OR REPLACE VIEW mentat.current_datoms AS
     SELECT e, a, 0::SMALLINT AS value_type_tag,
            v AS v_ref, NULL::BOOLEAN AS v_bool, NULL::BIGINT AS v_long,
-           NULL::DOUBLE PRECISION AS v_double, NULL::TEXT AS v_text,
-           NULL::TEXT AS v_keyword, NULL::TIMESTAMPTZ AS v_instant,
-           NULL::UUID AS v_uuid, NULL::BYTEA AS v_bytes, tx, true AS added
+           NULL::DOUBLE PRECISION AS v_double, NULL::pg_catalog.text AS v_text,
+           NULL::pg_catalog.text AS v_keyword, NULL::pg_catalog.timestamptz AS v_instant,
+           NULL::pg_catalog.uuid AS v_uuid, NULL::pg_catalog.bytea AS v_bytes, tx, true AS added
     FROM mentat.current_ref WHERE store_id = 0
     UNION ALL
     SELECT e, a, 1::SMALLINT, NULL, v, NULL, NULL, NULL, NULL, NULL, NULL, NULL, tx, true

@@ -519,7 +519,7 @@ impl<'q> Compiler<'q> {
         let attr = self.attr(ident)?;
         if attr.info.unique_constraint.is_none() {
             return Err(format!(
-                ":db.error/lookup-ref-attr-not-unique Attribute {ident} is not :db/unique, so \
+                ":db.error/lookup-ref-requires-unique Attribute {ident} is not :db/unique, so \
                  [{ident} {value}] does not name one entity."
             )
             .into());

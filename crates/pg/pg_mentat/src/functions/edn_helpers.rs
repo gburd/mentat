@@ -313,7 +313,7 @@ fn export_edn(entity_ids: Vec<i64>) -> Result<String, Box<dyn std::error::Error 
                 v_ref, v_bool, v_long, v_double, \
                 v_text, v_keyword, \
                 {} AS v_instant_micros, \
-                v_uuid::TEXT, v_bytes \
+                v_uuid::pg_catalog.text, v_bytes \
          FROM mentat.current_datoms \
          WHERE e = ANY($1) \
          ORDER BY e, a",

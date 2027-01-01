@@ -98,7 +98,7 @@ extension_sql!(
 
     CREATE TABLE IF NOT EXISTS mentat.transactions (
         tx BIGINT PRIMARY KEY,
-        tx_instant TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        tx_instant TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
     );
 
     -- Cross-backend cache invalidation: generation counter per store.
@@ -124,7 +124,7 @@ extension_sql!(
         store_name  TEXT UNIQUE NOT NULL,
         schema_name TEXT UNIQUE NOT NULL,
         description TEXT,
-        created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now()
     );
     INSERT INTO mentat.stores (store_id, store_name, schema_name, description)
     VALUES (0, 'default', 'mentat', 'Default mentat store')
@@ -136,7 +136,7 @@ extension_sql!(
         store_name  TEXT NOT NULL,
         name        TEXT NOT NULL,
         query       TEXT NOT NULL,
-        created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        created_at  TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
         UNIQUE (store_name, name)
     );
     -- A subscription name is one per database, ignoring case: its channel
@@ -153,7 +153,7 @@ extension_sql!(
         view_name      TEXT NOT NULL,
         datalog_query  TEXT NOT NULL,
         refresh_policy TEXT NOT NULL DEFAULT 'manual',
-        created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        created_at     TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
         UNIQUE (store_name, view_name)
     );
 
@@ -178,7 +178,7 @@ extension_sql!(
     -- Trigger to auto-update search vector
     CREATE OR REPLACE FUNCTION mentat.fulltext_update_trigger() RETURNS trigger AS $$
     BEGIN
-        NEW.search_vector := to_tsvector('english', NEW.text_value);
+        NEW.search_vector := pg_catalog.to_tsvector('english', NEW.text_value);
         RETURN NEW;
     END; $$ LANGUAGE plpgsql;
 
@@ -217,9 +217,9 @@ extension_sql!(
     RETURNS BIGINT AS $$
     BEGIN
         CASE partition_name
-            WHEN 'db.part/db' THEN RETURN nextval('mentat.partition_db_seq');
-            WHEN 'db.part/user' THEN RETURN nextval('mentat.partition_user_seq');
-            WHEN 'db.part/tx' THEN RETURN nextval('mentat.partition_tx_seq');
+            WHEN 'db.part/db' THEN RETURN pg_catalog.nextval('mentat.partition_db_seq');
+            WHEN 'db.part/user' THEN RETURN pg_catalog.nextval('mentat.partition_user_seq');
+            WHEN 'db.part/tx' THEN RETURN pg_catalog.nextval('mentat.partition_tx_seq');
             ELSE RAISE EXCEPTION 'Partition % not found', partition_name;
         END CASE;
     END; $$ LANGUAGE plpgsql;
@@ -455,7 +455,7 @@ extension_sql!(
     CREATE TABLE IF NOT EXISTS mentat.excision_log (
         id BIGSERIAL PRIMARY KEY,
         store_name TEXT NOT NULL DEFAULT 'default',
-        excised_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        excised_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
         entity_ids BIGINT[] NOT NULL,
         datoms_removed BIGINT NOT NULL DEFAULT 0,
         tx_log_entries_removed BIGINT NOT NULL DEFAULT 0,
@@ -490,23 +490,23 @@ extension_sql!(
     CREATE OR REPLACE FUNCTION mentat.create_datalog_view(
         view_name TEXT,
         datalog TEXT,
-        inputs JSONB DEFAULT '{}'::jsonb
+        inputs JSONB DEFAULT '{}'::pg_catalog.jsonb
     )
     RETURNS TEXT AS $$
     DECLARE
-        query_info JSONB;
-        columns JSONB;
+        query_info pg_catalog.jsonb;
+        columns pg_catalog.jsonb;
         col_count INTEGER;
-        col_defs TEXT;
-        view_sql TEXT;
-        safe_view_name TEXT;
+        col_defs pg_catalog.text;
+        view_sql pg_catalog.text;
+        safe_view_name pg_catalog.text;
         i INTEGER;
-        col_name TEXT;
+        col_name pg_catalog.text;
     BEGIN
         -- Validate the Datalog query by generating SQL (checks for parse errors)
-        query_info := public.mentat_query_sql(datalog, inputs);
-        columns := query_info->'columns';
-        col_count := jsonb_array_length(columns);
+        query_info := @extschema@.mentat_query_sql(datalog, inputs);
+        columns := query_info->'columns'::pg_catalog.text;
+        col_count := pg_catalog.jsonb_array_length(columns);
 
         IF col_count = 0 THEN
             RAISE EXCEPTION 'Datalog query has no :find columns';
@@ -529,23 +529,23 @@ extension_sql!(
             IF i > 0 THEN
                 col_defs := col_defs || ', ';
             END IF;
-            col_defs := col_defs || format('col%s AS %I', i + 1, col_name);
+            col_defs := col_defs || pg_catalog.format('col%s AS %I', i + 1, col_name);
         END LOOP;
 
-        view_sql := format(
-            'CREATE OR REPLACE VIEW %s AS SELECT %s FROM public.mentat_query_view(%L, %L::jsonb)',
+        view_sql := pg_catalog.format(
+            'CREATE OR REPLACE VIEW %s AS SELECT %s FROM @extschema@.mentat_query_view(%L::pg_catalog.text, %L::pg_catalog.jsonb)',
             safe_view_name,
             col_defs,
             datalog,
-            inputs::text
+            inputs::pg_catalog.text
         );
 
         EXECUTE view_sql;
 
-        RETURN format('VIEW %s created with %s columns: %s',
+        RETURN pg_catalog.format('VIEW %s created with %s columns: %s',
             safe_view_name,
             col_count,
-            array_to_string(ARRAY(SELECT jsonb_array_elements_text(columns)), ', ')
+            pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.jsonb_array_elements_text(columns)), ', ')
         );
     END;
     $$ LANGUAGE plpgsql;
@@ -567,22 +567,22 @@ extension_sql!(
     CREATE OR REPLACE FUNCTION mentat.create_datalog_materialized_view(
         view_name TEXT,
         datalog TEXT,
-        inputs JSONB DEFAULT '{}'::jsonb
+        inputs JSONB DEFAULT '{}'::pg_catalog.jsonb
     )
     RETURNS TEXT AS $$
     DECLARE
-        query_info JSONB;
-        columns JSONB;
+        query_info pg_catalog.jsonb;
+        columns pg_catalog.jsonb;
         col_count INTEGER;
-        col_defs TEXT;
-        view_sql TEXT;
-        safe_view_name TEXT;
+        col_defs pg_catalog.text;
+        view_sql pg_catalog.text;
+        safe_view_name pg_catalog.text;
         i INTEGER;
-        col_name TEXT;
+        col_name pg_catalog.text;
     BEGIN
-        query_info := public.mentat_query_sql(datalog, inputs);
-        columns := query_info->'columns';
-        col_count := jsonb_array_length(columns);
+        query_info := @extschema@.mentat_query_sql(datalog, inputs);
+        columns := query_info->'columns'::pg_catalog.text;
+        col_count := pg_catalog.jsonb_array_length(columns);
 
         IF col_count = 0 THEN
             RAISE EXCEPTION 'Datalog query has no :find columns';
@@ -603,23 +603,23 @@ extension_sql!(
             IF i > 0 THEN
                 col_defs := col_defs || ', ';
             END IF;
-            col_defs := col_defs || format('col%s AS %I', i + 1, col_name);
+            col_defs := col_defs || pg_catalog.format('col%s AS %I', i + 1, col_name);
         END LOOP;
 
-        view_sql := format(
-            'CREATE MATERIALIZED VIEW %s AS SELECT %s FROM public.mentat_query_view(%L, %L::jsonb)',
+        view_sql := pg_catalog.format(
+            'CREATE MATERIALIZED VIEW %s AS SELECT %s FROM @extschema@.mentat_query_view(%L::pg_catalog.text, %L::pg_catalog.jsonb)',
             safe_view_name,
             col_defs,
             datalog,
-            inputs::text
+            inputs::pg_catalog.text
         );
 
         EXECUTE view_sql;
 
-        RETURN format('MATERIALIZED VIEW %s created with %s columns: %s',
+        RETURN pg_catalog.format('MATERIALIZED VIEW %s created with %s columns: %s',
             safe_view_name,
             col_count,
-            array_to_string(ARRAY(SELECT jsonb_array_elements_text(columns)), ', ')
+            pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.jsonb_array_elements_text(columns)), ', ')
         );
     END;
     $$ LANGUAGE plpgsql;
@@ -638,8 +638,8 @@ extension_sql!(
     )
     RETURNS TEXT AS $$
     DECLARE
-        drop_sql TEXT;
-        safe_view_name TEXT;
+        drop_sql pg_catalog.text;
+        safe_view_name pg_catalog.text;
     BEGIN
         IF view_name !~ '^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$' THEN
             RAISE EXCEPTION 'Invalid view name: %. Use only alphanumeric characters and underscores.', view_name;
@@ -647,9 +647,9 @@ extension_sql!(
         safe_view_name := view_name;
 
         IF materialized THEN
-            drop_sql := format('DROP MATERIALIZED VIEW IF EXISTS %s', safe_view_name);
+            drop_sql := pg_catalog.format('DROP MATERIALIZED VIEW IF EXISTS %s', safe_view_name);
         ELSE
-            drop_sql := format('DROP VIEW IF EXISTS %s', safe_view_name);
+            drop_sql := pg_catalog.format('DROP VIEW IF EXISTS %s', safe_view_name);
         END IF;
 
         IF cascade THEN
@@ -659,9 +659,9 @@ extension_sql!(
         EXECUTE drop_sql;
 
         IF materialized THEN
-            RETURN format('MATERIALIZED VIEW %s dropped', safe_view_name);
+            RETURN pg_catalog.format('MATERIALIZED VIEW %s dropped', safe_view_name);
         ELSE
-            RETURN format('VIEW %s dropped', safe_view_name);
+            RETURN pg_catalog.format('VIEW %s dropped', safe_view_name);
         END IF;
     END;
     $$ LANGUAGE plpgsql;
@@ -680,8 +680,8 @@ extension_sql!(
     )
     RETURNS TEXT AS $$
     DECLARE
-        refresh_sql TEXT;
-        safe_view_name TEXT;
+        refresh_sql pg_catalog.text;
+        safe_view_name pg_catalog.text;
     BEGIN
         IF view_name !~ '^[a-zA-Z_][a-zA-Z0-9_]*(\.[a-zA-Z_][a-zA-Z0-9_]*)?$' THEN
             RAISE EXCEPTION 'Invalid view name: %. Use only alphanumeric characters and underscores.', view_name;
@@ -689,14 +689,14 @@ extension_sql!(
         safe_view_name := view_name;
 
         IF p_concurrently THEN
-            refresh_sql := format('REFRESH MATERIALIZED VIEW CONCURRENTLY %s', safe_view_name);
+            refresh_sql := pg_catalog.format('REFRESH MATERIALIZED VIEW CONCURRENTLY %s', safe_view_name);
         ELSE
-            refresh_sql := format('REFRESH MATERIALIZED VIEW %s', safe_view_name);
+            refresh_sql := pg_catalog.format('REFRESH MATERIALIZED VIEW %s', safe_view_name);
         END IF;
 
         EXECUTE refresh_sql;
 
-        RETURN format('MATERIALIZED VIEW %s refreshed', safe_view_name);
+        RETURN pg_catalog.format('MATERIALIZED VIEW %s refreshed', safe_view_name);
     END;
     $$ LANGUAGE plpgsql;
 ",

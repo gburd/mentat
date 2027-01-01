@@ -23,7 +23,7 @@ CREATE OR REPLACE FUNCTION mentat.has_pg_fts()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_fts');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_fts');
 $$;
 
 -- mentat.create_fts_index(attr_ident text, regconfig text DEFAULT 'english')
@@ -49,8 +49,8 @@ LANGUAGE plpgsql VOLATILE
 AS $$
 DECLARE
     attr_entid BIGINT;
-    attr_type  TEXT;
-    idx_name   TEXT;
+    attr_type  pg_catalog.text;
+    idx_name   pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pg_fts() THEN
         RAISE EXCEPTION USING
@@ -62,7 +62,7 @@ BEGIN
                       'still works via the built-in tsvector/GIN path.';
     END IF;
 
-    SELECT s.entid, s.value_type::text
+    SELECT s.entid, s.value_type::pg_catalog.text
       INTO attr_entid, attr_type
       FROM mentat.schema s
      WHERE s.ident = attr_ident;
@@ -70,7 +70,7 @@ BEGIN
     IF attr_entid IS NULL THEN
         RAISE EXCEPTION USING
             ERRCODE = 'undefined_object',
-            MESSAGE = ':db.error/attribute-not-found Attribute ' || quote_literal(attr_ident) ||
+            MESSAGE = ':db.error/attribute-not-found Attribute ' || pg_catalog.quote_literal(attr_ident) ||
                       ' is not defined in mentat.schema. Define it first with ' ||
                       ':db/valueType :db.type/string.';
     END IF;
@@ -78,16 +78,16 @@ BEGIN
     IF attr_type <> 'string' THEN
         RAISE EXCEPTION USING
             ERRCODE = 'invalid_parameter_value',
-            MESSAGE = ':db.error/wrong-type-for-fts-index Attribute ' || quote_literal(attr_ident) ||
+            MESSAGE = ':db.error/wrong-type-for-fts-index Attribute ' || pg_catalog.quote_literal(attr_ident) ||
                       ' has value type ''' || attr_type || ''' but pg_fts indexes only ' ||
                       ':db.type/string.';
     END IF;
 
-    idx_name := 'mentat_fts_' || attr_entid;
-    EXECUTE format(
+    idx_name := 'mentat_fts_' || attr_entid::pg_catalog.text;
+    EXECUTE pg_catalog.format(
         'CREATE INDEX IF NOT EXISTS %I ON mentat.current_text ' ||
-        'USING fts (to_ftsdoc(%L, v)) WHERE a = %s AND store_id = 0',
-        idx_name, regconfig, attr_entid
+        'USING fts (%s.to_ftsdoc(%L::pg_catalog.regconfig, v)) WHERE a = %s AND store_id = 0',
+        idx_name, mentat._extension_schema('pg_fts'), regconfig, attr_entid
     );
     RETURN idx_name;
 END;

@@ -23,7 +23,7 @@ CREATE OR REPLACE FUNCTION mentat.has_pgvector()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'vector');
 $$;
 
 -- Create the per-attribute aux table for storing vectors. `dim` must be
@@ -43,7 +43,7 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_table TEXT;
+    v_table pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pgvector() THEN
         RAISE EXCEPTION ':db.error/missing-extension pgvector is not installed in this database. Build pgvector and run CREATE EXTENSION vector;';
@@ -58,13 +58,13 @@ BEGIN
         RAISE EXCEPTION ':db.error/fn-arg vector dimensionality must be in (0, 16000], got %.', dim;
     END IF;
 
-    v_table := format('attr_%s_vector', v_entid);
-    EXECUTE format(
+    v_table := pg_catalog.format('attr_%s_vector', v_entid);
+    EXECUTE pg_catalog.format(
         'CREATE TABLE IF NOT EXISTS mentat.%I (' ||
         '    e BIGINT PRIMARY KEY,' ||
-        '    v vector(%s) NOT NULL' ||
+        '    v %s.vector(%s) NOT NULL' ||
         ')',
-        v_table, dim
+        v_table, mentat._extension_schema('vector'), dim
     );
     RETURN 'mentat.' || v_table;
 END;
@@ -82,18 +82,18 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_table TEXT;
+    v_table pg_catalog.text;
 BEGIN
     SELECT entid INTO v_entid FROM mentat.schema WHERE ident = attr_ident;
     IF v_entid IS NULL THEN
         RAISE EXCEPTION ':db.error/unknown-attribute Attribute % is not registered in the schema.', attr_ident;
     END IF;
-    v_table := format('attr_%s_vector', v_entid);
+    v_table := pg_catalog.format('attr_%s_vector', v_entid);
     -- The aux table must already exist; users must call attach first.
-    EXECUTE format(
-        'INSERT INTO mentat.%I (e, v) VALUES ($1, $2::vector) ' ||
+    EXECUTE pg_catalog.format(
+        'INSERT INTO mentat.%I (e, v) VALUES ($1, $2::%s.vector) ' ||
         'ON CONFLICT (e) DO UPDATE SET v = EXCLUDED.v',
-        v_table
+        v_table, mentat._extension_schema('vector')
     ) USING e, v_text;
 END;
 $$;
@@ -109,15 +109,15 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_table TEXT;
+    v_table pg_catalog.text;
     v_existed boolean;
 BEGIN
     SELECT entid INTO v_entid FROM mentat.schema WHERE ident = attr_ident;
     IF v_entid IS NULL THEN
         RAISE EXCEPTION ':db.error/unknown-attribute Attribute % is not registered in the schema.', attr_ident;
     END IF;
-    v_table := format('attr_%s_vector', v_entid);
-    EXECUTE format(
+    v_table := pg_catalog.format('attr_%s_vector', v_entid);
+    EXECUTE pg_catalog.format(
         'DELETE FROM mentat.%I WHERE e = $1 RETURNING true',
         v_table
     ) INTO v_existed USING e;
@@ -137,9 +137,9 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_table TEXT;
-    v_idx TEXT;
-    v_opclass TEXT;
+    v_table pg_catalog.text;
+    v_idx pg_catalog.text;
+    v_opclass pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pgvector() THEN
         RAISE EXCEPTION ':db.error/missing-extension pgvector is not installed.';
@@ -159,11 +159,11 @@ BEGIN
         RAISE EXCEPTION ':db.error/fn-arg dist_op must be one of cosine, l2, inner; got %.', dist_op;
     END IF;
 
-    v_table := format('attr_%s_vector', v_entid);
-    v_idx := format('attr_%s_vector_hnsw_%s', v_entid, dist_op);
-    EXECUTE format(
-        'CREATE INDEX IF NOT EXISTS %I ON mentat.%I USING hnsw (v %s)',
-        v_idx, v_table, v_opclass
+    v_table := pg_catalog.format('attr_%s_vector', v_entid);
+    v_idx := pg_catalog.format('attr_%s_vector_hnsw_%s', v_entid, dist_op);
+    EXECUTE pg_catalog.format(
+        'CREATE INDEX IF NOT EXISTS %I ON mentat.%I USING hnsw (v %s.%I)',
+        v_idx, v_table, mentat._extension_schema('vector'), v_opclass
     );
     RETURN v_idx;
 END;

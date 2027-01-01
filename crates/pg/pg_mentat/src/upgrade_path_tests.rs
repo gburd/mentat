@@ -145,14 +145,17 @@ fn the_1_22_0_edge_from_1_18_0_checks_a_store_as_released() {
     );
 }
 
-/// The 1.21.1 -> 1.22.0 upgrade creates the pg_gaps helpers with the same
-/// definitions a fresh install gets from sql/33_pg_gaps_helpers.sql.
+/// An upgraded database gets the pg_gaps helpers of a fresh install, from the
+/// 1.21.1 -> 1.22.0 script or from a later one that replaces them.
 #[test]
-fn the_1_22_0_edge_has_the_fresh_pg_gaps_helpers() {
+fn upgrades_have_the_fresh_pg_gaps_helpers() {
     let fresh = include_str!("../sql/33_pg_gaps_helpers.sql");
     let edge = include_str!("../sql/pg_mentat--1.21.1--1.22.0.sql");
-    let defs = |s: &'static str| &s[s.find("-- mentat.has_pg_gaps()").unwrap()..];
-    assert_eq!(defs(edge), defs(fresh));
+    let later = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
+    for def in fresh.split("CREATE OR REPLACE FUNCTION ").skip(1) {
+        let def = def.split("\n\n-- ").next().unwrap().trim();
+        assert!(later.contains(def) || edge.contains(def), "{def}");
+    }
 }
 
 /// The 1.22.0 -> 1.23.0 upgrade defines the mentat.edn operators and their
@@ -176,43 +179,36 @@ fn the_1_23_0_edge_has_the_fresh_edn_operators() {
     }
 }
 
-/// The 1.22.0 -> 1.23.0 upgrade replaces each function with the definition a
-/// fresh install gets.
+/// The 1.22.0 -> 1.23.0 upgrade gives each function and view that it replaces the definition
+/// a fresh install has.  scripts/pg/check-upgrade.sh finds one that it forgets.
 #[test]
 fn the_1_23_0_edge_has_the_fresh_definitions() {
     let edge = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
-    // From CREATE to the end of the body's closing dollar quote.
-    let def = |s: &'static str, name: &str| -> &'static str {
-        let start = s
-            .find(&format!("CREATE OR REPLACE FUNCTION {name}("))
-            .unwrap_or_else(|| panic!("no {name}"));
-        let body = start + s[start..].find("\nAS $").expect("body") + 4;
-        let tag_len = s[body + 1..].find('$').expect("tag") + 2;
-        let tag = &s[body..body + tag_len];
-        let end = body + tag_len + s[body + tag_len..].find(tag).expect("end of body");
-        &s[start..end]
-    };
-    for (fresh, names) in [
-        (
-            include_str!("../sql/23_operational_accessors.sql"),
-            &["mentat.current"][..],
-        ),
-        (
-            include_str!("../sql/24_current_projection.sql"),
-            &[
-                "mentat.rebuild_current_projection",
-                "mentat.verify_current_projection",
-            ][..],
-        ),
-        (
-            include_str!("../sql/29_pg_turbovec_helpers.sql"),
-            &["mentat.create_turbovec_index"][..],
-        ),
-    ] {
-        for name in names {
-            assert_eq!(def(edge, name), def(fresh, name), "{name}");
+    let mut fresh = String::from(include_str!("lib.rs"));
+    fresh += include_str!("functions/script.rs");
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/sql")).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.ends_with(".sql") && !name.starts_with("pg_mentat--") {
+            fresh += &std::fs::read_to_string(&path).unwrap();
         }
     }
+    // From the name to the end: of the body, its closing dollar quote and what follows it.
+    let mut functions = 0;
+    for def in edge.split("CREATE OR REPLACE FUNCTION ").skip(1) {
+        let name = &def[..def.find('(').unwrap()];
+        let body = def.find("AS $").expect(name) + 3;
+        let tag = &def[body..body + def[body + 1..].find('$').unwrap() + 2];
+        let rest = body + tag.len() + def[body + tag.len()..].find(tag).expect(name) + tag.len();
+        // The one inside an EXECUTE has no semicolon.
+        let end = rest + def[rest..].find([';', '\n']).expect(name);
+        assert!(fresh.contains(&def[..end]), "{name}");
+        functions += 1;
+    }
+    assert!(functions > 90, "{functions}");
+    let views = include_str!("../sql/monitoring_views.sql");
+    let views = &views[views.find("-- mentat.index_health").unwrap()..];
+    assert!(edge.contains(views));
 }
 
 /// The upgrade to 1.23.0 gives the functions that write their new C symbols as a fresh

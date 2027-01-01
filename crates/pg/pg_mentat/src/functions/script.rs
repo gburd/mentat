@@ -29,6 +29,7 @@ use pgrx::prelude::*;
 
 use serde_json::Value as J;
 
+use super::value::Style;
 use mentat_script::{lookup_ref_query, lookup_ref_requires_unique, DbRef, ScriptBackend, TxReport};
 
 /// A fresh sandboxed scripting interpreter with the `mentat.store/*` prims
@@ -111,7 +112,7 @@ BEGIN
         RAISE WARNING 'mentat_eval is deprecated since 1.9.0; use edn_eval instead';
         PERFORM pg_catalog.set_config('mentat.warned_eval', 'on', false);
     END IF;
-    RETURN public.edn_eval(script);
+    RETURN @extschema@.edn_eval(script);
 END;
 $$;
 COMMENT ON FUNCTION public.mentat_eval(TEXT) IS 'Deprecated since 1.9.0: use edn_eval';
@@ -195,14 +196,14 @@ impl ScriptBackend for PgBackend {
     }
 
     fn q(&self, db: &DbRef, query_edn: &str) -> Result<Value, String> {
-        run_q(self.store(db.conn)?, query_edn, temporal_inputs(db))
+        run_q(self.store(db.conn)?, query_edn, query_options(db))
             .map(|out| query_result_value(&out))
     }
 
     fn q_with_inputs(&self, db: &DbRef, query_edn: &str, inputs: &[J]) -> Result<Value, String> {
         check_input_lookup_refs(self.store(db.conn)?, query_edn, inputs)?;
         // edn_q's own options shape: the temporal bound plus positional inputs.
-        let mut opts = temporal_inputs(db);
+        let mut opts = query_options(db);
         if let J::Object(ref mut o) = opts {
             o.insert("inputs".to_string(), J::Array(inputs.to_vec()));
         }
@@ -211,7 +212,7 @@ impl ScriptBackend for PgBackend {
 
     fn pull(&self, db: &DbRef, eid: i64, pattern_edn: &str) -> Result<Value, String> {
         // The db's as-of / since bound (before 1.18.0 pull ignored it).
-        let opts = pgrx::JsonB(temporal_inputs(db));
+        let opts = pgrx::JsonB(query_options(db));
         let out = super::pull::pull_with_options(self.store(db.conn)?, pattern_edn, eid, opts)
             .map_err(|e| e.to_string())?;
         Ok(json_to_mino(&out.0))
@@ -231,14 +232,15 @@ impl ScriptBackend for PgBackend {
             }
             return Ok(Value::Map(Gc::new(m)));
         }
-        let out = super::entity::entity(self.store(db.conn)?, eid).map_err(|e| e.to_string())?;
-        Ok(json_to_mino(&out.0))
+        let out = super::entity::entity_json(self.store(db.conn)?, eid, Style::Tagged)
+            .map_err(|e| e.to_string())?;
+        Ok(json_to_mino(&out))
     }
 
     fn read(&self, db: &DbRef, eid: i64, attr: &str) -> Result<Value, String> {
         // A collection query -- the value(s) of that attr on that eid.
         let query = format!("[:find [?v ...] :where [{eid} {attr} ?v]]");
-        let out = run_q(self.store(db.conn)?, &query, temporal_inputs(db))?;
+        let out = run_q(self.store(db.conn)?, &query, query_options(db))?;
         // FindColl envelope: {"result": [..]}. Cardinality-one collapses to the
         // scalar; many stays a set; absent -> nil.
         let vals = out
@@ -261,7 +263,7 @@ impl ScriptBackend for PgBackend {
 
     fn entities(&self, db: &DbRef, attr: &str) -> Result<Value, String> {
         let query = format!("[:find [?e ...] :where [?e {attr} _]]");
-        let out = run_q(self.store(db.conn)?, &query, temporal_inputs(db))?;
+        let out = run_q(self.store(db.conn)?, &query, query_options(db))?;
         let eids = out
             .get("result")
             .and_then(J::as_array)
@@ -285,7 +287,7 @@ impl ScriptBackend for PgBackend {
         } else {
             "[:find ?e ?a ?v ?tx ?added :where [?e ?a ?v ?tx ?added]]"
         };
-        let out = run_q(self.store(db.conn)?, query, temporal_inputs(db))?;
+        let out = run_q(self.store(db.conn)?, query, query_options(db))?;
         // FindRel envelope: {"results": [[e,a,v,tx(,added)], ...]}.
         let rows = out
             .get("results")
@@ -313,7 +315,7 @@ impl ScriptBackend for PgBackend {
             edn::Value::Vector(v) if v.len() == 2 => {
                 let store = self.store(db.conn)?;
                 let query = lookup_ref_query(v, |attr| is_unique(store, &attr.to_string()))?;
-                let out = run_q(store, &query, temporal_inputs(db))?;
+                let out = run_q(store, &query, query_options(db))?;
                 out.get("result")
                     .and_then(J::as_i64)
                     .ok_or_else(|| format!("lookup-ref {arg} resolved to no entity"))
@@ -383,10 +385,11 @@ fn check_input_lookup_refs(store: &str, query_edn: &str, inputs: &[J]) -> Result
     Ok(())
 }
 
-/// The query-inputs JSON carrying a db value's temporal bound (empty for the
-/// current basis). pg_mentat's `edn_q` reads `asOf`/`since` from this.
-fn temporal_inputs(db: &DbRef) -> J {
+/// The options for `edn_q` and `edn_pull` that read a db value: its temporal
+/// bound, if it has one, and `tagged`, so that every value keeps its type.
+fn query_options(db: &DbRef) -> J {
     let mut obj = serde_json::Map::new();
+    obj.insert("tagged".to_string(), J::Bool(true));
     if let Some(t) = db.as_of {
         obj.insert("asOf".to_string(), J::from(t));
     }
@@ -444,8 +447,9 @@ fn query_result_value(env: &J) -> Value {
     }
 }
 
-/// A `serde_json::Value` as a mino `Value`, RECURSIVELY. Restores keyword
-/// typing (a string starting with `:` is a keyword) and maps object keys the
+/// A `serde_json::Value` as a mino `Value`, RECURSIVELY. Restores the types
+/// that plain JSON lacks (a string starting with `:` is a keyword, the others
+/// are tagged, see [`Style::Tagged`]) and maps object keys the
 /// same way, so pull/entity maps keyed by `:person/name` become keyword-keyed
 /// mino maps. Nested arrays/objects recurse (pull results are not collapsed).
 fn json_to_mino(v: &J) -> Value {
@@ -464,12 +468,8 @@ fn json_to_mino(v: &J) -> Value {
             items.iter().map(json_to_mino).collect(),
         ))),
         J::Object(entries) => {
-            // NaN and the infinities, for which JSON has no numbers.
-            if let (Some("double"), Some(Ok(f))) = (
-                entries.get("_t").and_then(J::as_str),
-                entries.get("v").and_then(J::as_str).map(str::parse),
-            ) {
-                return Value::Float(f);
+            if let Some(value) = tagged_to_mino(entries) {
+                return value;
             }
             let mut m = mino_rs::collections::map::PMap::empty();
             for (k, val) in entries {
@@ -477,6 +477,27 @@ fn json_to_mino(v: &J) -> Value {
             }
             Value::Map(Gc::new(m))
         }
+    }
+}
+
+/// The value of `{"_t": type, "v": value}`, as the other engines show it to a
+/// script. None for any other map: the keys of those start with a colon.
+fn tagged_to_mino(entries: &serde_json::Map<String, J>) -> Option<Value> {
+    let (tag, v) = (entries.get("_t")?.as_str()?, entries.get("v")?);
+    let text = v.as_str();
+    match tag {
+        // NaN and the infinities are strings: JSON has no numbers for them.
+        "double" => v.as_f64().or_else(|| text?.parse().ok()).map(Value::Float),
+        "inst" => chrono::DateTime::from_timestamp_micros(v.as_i64()?)
+            .map(|t| mentat_script::inst_value(&t)),
+        "uuid" => text.map(mentat_script::values::uuid_value),
+        "bytes" => {
+            let bytes = edn::Value::Bytes(hex::decode(text?).ok()?.into());
+            let bytes = bytes.as_bytes()?;
+            Some(mentat_script::str_val(&format!("{bytes:?}")))
+        }
+        "string" => text.map(mentat_script::str_val),
+        _ => None,
     }
 }
 
@@ -554,28 +575,28 @@ mod value_tests {
     }
 
     #[test]
-    fn temporal_inputs_carry_the_bound() {
-        let current = temporal_inputs(&DbRef {
+    fn query_options_carry_the_bound() {
+        let current = query_options(&DbRef {
             conn: 1,
             basis_tx: 9,
             as_of: None,
             since: None,
         });
-        assert_eq!(current, json!({}));
-        let as_of = temporal_inputs(&DbRef {
+        assert_eq!(current, json!({"tagged": true}));
+        let as_of = query_options(&DbRef {
             conn: 1,
             basis_tx: 9,
             as_of: Some(7),
             since: None,
         });
-        assert_eq!(as_of, json!({"asOf": 7}));
-        let since = temporal_inputs(&DbRef {
+        assert_eq!(as_of, json!({"tagged": true, "asOf": 7}));
+        let since = query_options(&DbRef {
             conn: 1,
             basis_tx: 9,
             as_of: None,
             since: Some(3),
         });
-        assert_eq!(since, json!({"since": 3}));
+        assert_eq!(since, json!({"tagged": true, "since": 3}));
     }
 
     #[test]

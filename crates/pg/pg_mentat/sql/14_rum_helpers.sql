@@ -19,7 +19,7 @@ CREATE OR REPLACE FUNCTION mentat.has_rum()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'rum');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'rum');
 $$;
 
 -- Create a partial RUM index on mentat.datoms_text_new(to_tsvector(lang, v))
@@ -37,8 +37,8 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_idx_name TEXT;
-    v_sql TEXT;
+    v_idx_name pg_catalog.text;
+    v_sql pg_catalog.text;
 BEGIN
     IF NOT mentat.has_rum() THEN
         RAISE EXCEPTION ':db.error/missing-extension rum is not installed in this database. Build from https://github.com/postgrespro/rum and run CREATE EXTENSION rum;';
@@ -52,16 +52,16 @@ BEGIN
     -- Deterministic name so re-runs are idempotent. Includes language
     -- because the same attribute could plausibly want indexes for
     -- multiple stemming configurations.
-    v_idx_name := 'current_text_rum_' || v_entid || '_' || lang;
+    v_idx_name := 'current_text_rum_' || v_entid::pg_catalog.text || '_' || lang;
 
     -- Built on the current-state projection so (rum-fulltext ...) ranks only
     -- LIVE values; a replaced string is not in current_text. No `added`
     -- column on the projection.
-    v_sql := format(
+    v_sql := pg_catalog.format(
         'CREATE INDEX IF NOT EXISTS %I ON mentat.current_text ' ||
-        'USING rum (to_tsvector(%L, v) rum_tsvector_ops) ' ||
+        'USING rum (pg_catalog.to_tsvector(%L::pg_catalog.regconfig, v) %s.rum_tsvector_ops) ' ||
         'WHERE a = %s',
-        v_idx_name, lang, v_entid
+        v_idx_name, lang, mentat._extension_schema('rum'), v_entid
     );
     EXECUTE v_sql;
 
@@ -77,6 +77,7 @@ CREATE OR REPLACE FUNCTION mentat.drop_rum_fulltext_index(
 )
 RETURNS boolean
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_entid BIGINT;

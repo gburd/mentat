@@ -6,18 +6,18 @@
 -- mentat.index_health: Per-index statistics including bloat estimates
 CREATE OR REPLACE VIEW mentat.index_health AS
 SELECT
-    i.schemaname || '.' || i.relname AS table_name,
+    i.schemaname::pg_catalog.text || '.' || i.relname::pg_catalog.text AS table_name,
     i.indexrelname AS index_name,
-    pg_size_pretty(pg_relation_size(i.indexrelid)) AS index_size,
-    pg_size_pretty(pg_relation_size(i.relid)) AS table_size,
+    pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.indexrelid)) AS index_size,
+    pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.relid)) AS table_size,
     i.idx_scan AS index_scans,
     i.idx_tup_fetch AS rows_fetched,
     t.n_dead_tup AS dead_tuples,
     t.n_live_tup AS live_tuples,
     CASE
         WHEN t.n_live_tup + t.n_dead_tup > 0 THEN
-            ROUND(
-                (t.n_dead_tup::NUMERIC / (t.n_live_tup + t.n_dead_tup)) * 100,
+            pg_catalog.round(
+                (t.n_dead_tup::NUMERIC / (t.n_live_tup + t.n_dead_tup)::NUMERIC) * 100::NUMERIC,
                 1
             )
         ELSE 0
@@ -26,27 +26,27 @@ SELECT
     t.last_autovacuum,
     t.last_analyze,
     t.last_autoanalyze
-FROM pg_stat_user_indexes i
-JOIN pg_stat_user_tables t ON t.relid = i.relid
+FROM pg_catalog.pg_stat_user_indexes i
+JOIN pg_catalog.pg_stat_user_tables t ON t.relid = i.relid
 WHERE i.schemaname = 'mentat'
-ORDER BY pg_relation_size(i.indexrelid) DESC;
+ORDER BY pg_catalog.pg_relation_size(i.indexrelid) DESC;
 
 -- mentat.table_health: Per-table statistics and maintenance status
 CREATE OR REPLACE VIEW mentat.table_health AS
 SELECT
-    schemaname || '.' || relname AS table_name,
+    schemaname::pg_catalog.text || '.' || relname::pg_catalog.text AS table_name,
     n_live_tup AS live_tuples,
     n_dead_tup AS dead_tuples,
     CASE
         WHEN n_live_tup + n_dead_tup > 0 THEN
-            ROUND(
-                (n_dead_tup::NUMERIC / (n_live_tup + n_dead_tup)) * 100,
+            pg_catalog.round(
+                (n_dead_tup::NUMERIC / (n_live_tup + n_dead_tup)::NUMERIC) * 100::NUMERIC,
                 1
             )
         ELSE 0
     END AS dead_pct,
-    pg_size_pretty(pg_relation_size(relid)) AS table_size,
-    pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
+    pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(relid)) AS table_size,
+    pg_catalog.pg_size_pretty(pg_catalog.pg_total_relation_size(relid)) AS total_size,
     last_vacuum,
     last_autovacuum,
     last_analyze,
@@ -55,9 +55,9 @@ SELECT
     autovacuum_count,
     analyze_count,
     autoanalyze_count
-FROM pg_stat_user_tables
+FROM pg_catalog.pg_stat_user_tables
 WHERE schemaname = 'mentat'
-ORDER BY pg_total_relation_size(relid) DESC;
+ORDER BY pg_catalog.pg_total_relation_size(relid) DESC;
 
 -- mentat.store_overview: Per-store datom counts by value type.
 --
@@ -66,7 +66,7 @@ ORDER BY pg_total_relation_size(relid) DESC;
 -- keeps a replaced or retracted value's added = true row (#395).
 CREATE OR REPLACE VIEW mentat.store_overview AS
 WITH counts AS (
-    SELECT value_type_tag, count(*) AS cnt
+    SELECT value_type_tag, pg_catalog.count(*) AS cnt
     FROM mentat.current_datoms
     GROUP BY value_type_tag
 )
@@ -82,6 +82,6 @@ SELECT
     COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 8), 0)::BIGINT  AS keyword_datoms,
     COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 10), 0)::BIGINT AS uuid_datoms,
     COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 11), 0)::BIGINT AS bytes_datoms,
-    COALESCE((SELECT SUM(cnt) FROM counts), 0)::BIGINT                      AS total_datoms
+    COALESCE((SELECT pg_catalog.sum(cnt) FROM counts), 0)::BIGINT                      AS total_datoms
 FROM mentat.stores s
 ORDER BY s.store_name;

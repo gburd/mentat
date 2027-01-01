@@ -315,7 +315,7 @@ mod tests {
         )
         .expect("schema");
         for (attr, want) in [
-            (":lu/n", ":db.error/lookup-ref-attr-not-unique"),
+            (":lu/n", ":db.error/lookup-ref-requires-unique"),
             (":lu/nonesuch", ":db.error/unknown-attribute"),
         ] {
             let err = crate::functions::query::mentat_query(

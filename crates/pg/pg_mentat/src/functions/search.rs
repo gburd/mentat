@@ -401,9 +401,12 @@ impl Compiler<'_> {
         // mentat.create_fts_index builds a partial index on one attribute of
         // one store.  The planner uses it only when the query's own condition
         // implies the index's, so both ids are written out.
-        let doc = format!("{}('{lang}', t.v)", ext_qualified("pg_fts", "to_ftsdoc"));
+        let doc = format!(
+            "{}('{lang}'::pg_catalog.regconfig, t.v)",
+            ext_qualified("pg_fts", "to_ftsdoc")
+        );
         let query = format!(
-            "{}('{lang}', {query})",
+            "{}('{lang}'::pg_catalog.regconfig, {query})",
             ext_qualified("pg_fts", "to_ftsquery")
         );
         let rank = format!("{doc} {} {query}", ext_operator("pg_fts", "<=>"));
@@ -556,19 +559,23 @@ impl Compiler<'_> {
         let min = if op == "infer-describe" { 1 } else { 2 };
         arity(f, min, 3, &format!("[({op} \"France\" ...) [[?a ?b ...]]]"))?;
         let subject = self.text_function_arg(b, f, 0)?;
-        let second = match (op, f.args.get(1)) {
-            ("infer-describe", None | Some(FnArg::IdentOrKeyword(_))) => "NULL".to_string(),
+        // Every argument, with its type: an overload that fits a shorter call
+        // better could be anybody's.
+        let rest = match (op, f.args.get(1)) {
+            ("infer-describe", None | Some(FnArg::IdentOrKeyword(_))) => {
+                "NULL::pg_catalog.text, NULL::DOUBLE PRECISION".to_string()
+            }
             ("infer-describe", _) => {
                 let threshold = self.number_arg(b, f, 1)?;
-                self.params.bind(threshold)
+                format!("NULL::pg_catalog.text, {}", self.params.bind(threshold))
             }
-            _ => format!("{}::INT", self.count_arg(b, f, 1)?),
+            _ => format!("{}::INT, NULL::pg_catalog.text", self.count_arg(b, f, 1)?),
         };
         Self::model_arg(f, 2)?;
         let d = self.alias('t');
         // Lateral, as the subject may be a variable's value.
         b.from.push(format!(
-            "LATERAL {}({subject}, {second}) AS {d}",
+            "LATERAL {}({subject}, {rest}) AS {d}",
             ext_qualified("pg_infer", func)
         ));
         let columns = columns
@@ -637,12 +644,15 @@ impl Compiler<'_> {
                     ),
                     (_, model) => {
                         let model = match model {
-                            Some(m) => format!(", {}", self.params.bind(m)),
-                            None => String::new(),
+                            Some(m) => self.params.bind(m),
+                            None => "NULL::pg_catalog.text".to_string(),
                         };
                         let implies = ext_qualified("pg_infer", "implies");
                         // 1 or 0.
-                        (format!("{implies}({x}, {y}{model})::INT::BIGINT"), Ty::Long)
+                        (
+                            format!("{implies}({x}, {y}, {model})::INT::BIGINT"),
+                            Ty::Long,
+                        )
                     }
                 }
             }
@@ -781,7 +791,8 @@ impl Compiler<'_> {
         let g = self.alias('t');
         b.from.push(format!(
             "(SELECT (g.entity OPERATOR(pg_catalog.->>) 'e'::pg_catalog.text)::BIGINT AS e, g.value, g.probability, \
-             g.component::BIGINT AS component FROM {gaps}.{func}({model}) g \
+             g.component::BIGINT AS component \
+             FROM {gaps}.{func}({model}, NULL::pg_catalog.regclass, NULL::pg_catalog.jsonb) g \
              JOIN pg_catalog.pg_attribute ga ON ga.attrelid = g.rel::pg_catalog.oid AND ga.attname = g.attname \
              AND pg_catalog.col_description(ga.attrelid, ga.attnum) = {ident}) AS {g}"
         ));

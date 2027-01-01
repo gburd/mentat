@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # ALTER EXTENSION pg_mentat UPDATE from 1.18.0 against live writers (#428).
 #
-# The 1.18.0 -> 1.19.0 script took its locks one by one and deadlocked with a
-# mentat.t() that started while it ran. The 1.18.0 -> 1.19.1 script takes them
-# all up front, without waiting while it holds one, and fails with SQLSTATE
-# 55P03 ("busy") if it can't get them within 30 s.
+# An update from 1.18.0 to 1.23.0 takes two steps. The 1.18.0 -> 1.22.0 script
+# takes all its locks up front. Each try waits for them a little longer than the
+# one before, at most a quarter of a second, and then lets go of everything.
+# After 30 s it fails with SQLSTATE 55P03 ("busy"). The 1.22.0 -> 1.23.0 script
+# finds what it needs locked already.
+#
+# The released scripts to 1.19.0 and 1.19.1 are still there, but the update takes
+# them only if they are named as the target. The one to 1.19.0 took its locks one
+# by one and deadlocked with a mentat.t() that started while it ran.
 #
 #   seed               make database $TEMPLATE at pg_mentat 1.18.0: a default
 #                      store and a named store "acme" with data. Run it while
@@ -13,17 +18,17 @@
 #   writers [TO] [N]   N runs (default 10), each on a fresh copy of $TEMPLATE:
 #                      one pgbench writer per store in $STORES calls mentat.t()
 #                      $RATE times a second; after 1.5 s, ALTER EXTENSION
-#                      pg_mentat UPDATE TO 'TO' (default 1.19.1), again after a
+#                      pg_mentat UPDATE TO 'TO' (default 1.23.0), again after a
 #                      busy error (up to 5 tries). Prints one line a run and a
 #                      summary: deadlocks, busy errors, successes, writer
 #                      errors, the writers' longest stall (a write's latency
 #                      from its scheduled start).
 #   reader [TO]        a reader holds ACCESS SHARE on mentat.current_ref for
 #                      $HOLD s (default 40) while the UPDATE runs, with the
-#                      writers. 1.19.1 gives up with the busy error after 30 s
-#                      and the writers go on; 1.19.0 stalls them until the
+#                      writers. It gives up with the busy error after 30 s, and
+#                      the writers go on meanwhile; 1.19.0 stalls them until the
 #                      reader ends, then deadlocks or succeeds.
-#   paths              pg_extension_update_paths from 1.17.2 / 1.18.0 / 1.19.x.
+#   paths              pg_extension_update_paths to 1.22.0 and 1.23.0.
 #
 # Run it with the new library and the upgrade scripts installed and the server
 # restarted after seed. Environment: PGHOST, PGPORT, PGUSER as for psql;
@@ -107,7 +112,7 @@ update() {
 }
 
 writers() {
-    local to=${1:-1.19.1} runs=${2:-10} r db res tries t0 secs
+    local to=${1:-1.23.0} runs=${2:-10} r db res tries t0 secs
     local ok=0 busy=0 dead=0 other=0 werr=0 wmax=0
     echo "UPDATE TO '$to', $runs runs, writers on: $STORES at $RATE/s each"
     for ((r = 1; r <= runs; r++)); do
@@ -123,7 +128,7 @@ writers() {
             if [ "$res" = busy ] && [ "$tries" -lt 5 ]; then busy=$((busy + 1)); continue; fi
             break
         done
-        secs=$(echo "$(date +%s.%N) - $t0" | bc)
+        secs=$(date +%s.%N | awk -v t0="$t0" '{ print $1 - t0 }')
         stop_writers
         case $res in
             ok) ok=$((ok + 1)) ;;
@@ -142,7 +147,7 @@ writers() {
 }
 
 reader() {
-    local to=${1:-1.19.1} hold=${HOLD:-40} db=upw_run res t0 secs
+    local to=${1:-1.23.0} hold=${HOLD:-40} db=upw_run res t0 secs
     fresh "$db"
     psql -X -q -d "$db" -c "BEGIN" -c "SELECT count(*) FROM mentat.current_ref" \
         -c "SELECT pg_sleep($hold)" -c "COMMIT" >/dev/null 2>&1 &
@@ -151,7 +156,7 @@ reader() {
     sleep 1.5
     t0=$(date +%s.%N)
     res=$(update "$db" "$to")
-    secs=$(echo "$(date +%s.%N) - $t0" | bc)
+    secs=$(date +%s.%N | awk -v t0="$t0" '{ print $1 - t0 }')
     wait "$rd" || true
     stop_writers
     printf "reader holds current_ref %d s; UPDATE TO '%s': %s after %.1f s; writer errors %d, longest write %d ms\n" \
@@ -160,7 +165,7 @@ reader() {
 
 paths() {
     q "$TEMPLATE" "SELECT source || ' -> ' || target || ': ' || coalesce(path, '(none)') FROM pg_extension_update_paths('pg_mentat')
-                    WHERE source IN ('1.17.2', '1.18.0', '1.19.0', '1.19.1') AND target IN ('1.19.0', '1.19.1', '1.20.0') ORDER BY 1"
+                    WHERE source IN ('1.17.2', '1.18.0', '1.19.1', '1.20.0', '1.21.1', '1.22.0') AND target IN ('1.22.0', '1.23.0') AND source <> target ORDER BY target, source"
 }
 
 cmd=${1:-}
@@ -170,6 +175,6 @@ case $cmd in
     writers) writers "$@" ;;
     reader) reader "$@" ;;
     paths) paths ;;
-    *) sed -n '2,32p' "$0"; exit 2 ;;
+    *) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 2 ;;
 esac
 rm -r "$WORK"

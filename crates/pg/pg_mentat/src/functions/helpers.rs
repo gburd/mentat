@@ -97,7 +97,7 @@ fn attribute_values(attr_ident: &str) -> JsonB {
                     v_ref, v_bool, v_long, v_double, \
                     v_text, v_keyword, \
                     {} AS v_instant_micros, \
-                    v_uuid::TEXT, v_bytes \
+                    v_uuid::pg_catalog.text, v_bytes \
              FROM mentat.current_datoms \
              WHERE a = $1 \
              ORDER BY value_type_tag, v_ref, v_long, v_text, v_keyword",
