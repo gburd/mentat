@@ -561,14 +561,17 @@ struct PreparedQuery {
     temporal: TemporalOption,
     /// The store a find-pull reads.
     store: String,
-    /// mentat.max_result_rows applies (no explicit :limit / "limit").
+    /// mentat.max_result_rows, if it applies (no explicit :limit / "limit").
     max_rows: Option<i32>,
 }
 
+/// `capped`: mentat.max_result_rows applies.  It does to an answer, not to the
+/// rows of an SQL view, which a write to the store may refresh.
 fn prepare_query(
     query: &str,
     inputs: &serde_json::Value,
     schema_prefix: &str,
+    capped: bool,
 ) -> Result<PreparedQuery, Error> {
     let parsed = mentat_core::parse_query(query)?;
     let options = parse_options(inputs)?;
@@ -602,7 +605,7 @@ fn prepare_query(
     // positive mentat.max_result_rows, fetch one extra row to detect (and
     // refuse) truncation instead of returning a silently partial answer.
     let max_rows = crate::planner::max_result_rows();
-    let max_rows = (!found.limited && max_rows > 0).then_some(max_rows);
+    let max_rows = (capped && !found.limited && max_rows > 0).then_some(max_rows);
     if let Some(m) = max_rows {
         sql.push_str(&format!(" LIMIT {}", i64::from(m) + 1));
     }
@@ -764,7 +767,7 @@ pub(crate) fn mentat_query_internal(
 ) -> Result<JsonB, Error> {
     limits::run(|| {
         let mut timer = crate::monitoring::QueryTimer::start(query);
-        let pq = prepare_query(query, &inputs.0, schema_prefix)?;
+        let pq = prepare_query(query, &inputs.0, schema_prefix, true)?;
         // Record the generated SQL for monitoring (slow query logging)
         timer.set_sql(&pq.sql);
         let settings = pq.settings();
@@ -859,7 +862,7 @@ fn mentat_query_rows(
 
     limits::run(|| {
         let mut timer = crate::monitoring::QueryTimer::start(query);
-        let pq = prepare_query(query, &inputs.0, "mentat.")?;
+        let pq = prepare_query(query, &inputs.0, "mentat.", true)?;
         timer.set_sql(&pq.sql);
         let _settings = pq.settings();
         Spi::connect(|client| {
@@ -1110,7 +1113,7 @@ fn mentat_explain_internal(
 }
 
 fn explain(query: &str, inputs: &serde_json::Value, schema_prefix: &str) -> Result<JsonB, Error> {
-    let pq = prepare_query(query, inputs, schema_prefix)?;
+    let pq = prepare_query(query, inputs, schema_prefix, true)?;
     let _settings = pq.settings();
     let format = match crate::planner::hooks::explain_format()
         .to_uppercase()
@@ -1253,7 +1256,7 @@ fn mentat_query_sql_internal(
     inputs: JsonB,
     schema_prefix: &str,
 ) -> Result<JsonB, Error> {
-    let pq = prepare_query(query, &inputs.0, schema_prefix)?;
+    let pq = prepare_query(query, &inputs.0, schema_prefix, true)?;
     // Build clean column names from the :find variables
     let columns: Vec<String> = pq
         .find_vars
@@ -1336,8 +1339,8 @@ fn mentat_query_view_internal(
     inputs: JsonB,
     schema_prefix: &str,
 ) -> Result<Vec<QueryViewRow>, Error> {
-    let rows = limits::run(|| {
-        let pq = prepare_query(query, &inputs.0, schema_prefix)?;
+    let rows = limits::run_for_view(|| {
+        let pq = prepare_query(query, &inputs.0, schema_prefix, false)?;
         if pq.columns.len() > 8 {
             return Err(Box::new(MentatError::InvalidQuery {
                 message: format!(
@@ -1368,6 +1371,10 @@ fn mentat_query_view_internal(
 /// Each row is returned as `(row_num, values)` where `values` is a JSON
 /// array of the column values as text. This is suitable for building
 /// SQL VIEWs via a wrapper function.
+///
+/// `mentat.max_result_rows` and `mentat.query_timeout_ms` don't apply:
+/// refreshing a view is part of a write to the store, or of restoring a dump.
+/// `statement_timeout` does.
 ///
 /// # Example
 /// ```sql

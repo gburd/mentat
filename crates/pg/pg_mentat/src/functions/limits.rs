@@ -14,15 +14,13 @@ use std::ffi::{c_int, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Run `f`, all of a query or pull from its text to its result, within
-/// mentat.query_timeout_ms and without JIT, and describe the errors of the
-/// limits.
+/// mentat.query_timeout_ms and as [`run_for_view`] does.
 pub(crate) fn run<R>(f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
     let mut f = Some(f);
-    // Caught errors are only described better and raised again.
+    // The caught error is only described better and raised again.
     PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
         let timer = Timer::start();
-        let _settings = Settings::without_jit();
-        let result = (f.take().expect("runs once"))();
+        let result = run_for_view(f.take().expect("runs once"));
         timer.stop();
         result
     }))
@@ -44,6 +42,18 @@ pub(crate) fn run<R>(f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
         .report(PgLogLevel::ERROR);
         unreachable!("ERROR does not return")
     })
+    .execute()
+}
+
+/// Run `f`, the query of an SQL view, without JIT, and describe the error of
+/// mentat.temp_file_limit.  No timeout of ours applies: a write to the store may
+/// refresh the view, and so does restoring a dump.
+pub(crate) fn run_for_view<R>(f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    let mut f = Some(f);
+    PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+        let _settings = Settings::without_jit();
+        (f.take().expect("runs once"))()
+    }))
     .catch_when(PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, |e| {
         temp_file_error(e)
     })

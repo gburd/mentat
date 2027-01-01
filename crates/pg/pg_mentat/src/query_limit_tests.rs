@@ -82,7 +82,6 @@ mod tests {
             for call in [
                 format!("SELECT edn_q('{query}', '{{}}')"),
                 format!("SELECT * FROM edn_q_rows('{query}', '{{}}')"),
-                format!("SELECT * FROM mentat_query_view('{query}', '{{}}')"),
             ] {
                 let start = std::time::Instant::now();
                 let err = attempt(&call);
@@ -100,6 +99,46 @@ mod tests {
                     start.elapsed()
                 );
             }
+        }
+    }
+
+    /// The limits are for answers. A view has all of its rows, however long that
+    /// takes: a write to the store refreshes some, and so does pg_restore.
+    #[pg_test]
+    fn views_have_no_limits() {
+        setup();
+        // The trigger of an on_write view locks its store's tables, so a store
+        // of its own keeps this test out of the way of others.
+        Spi::run("SELECT create_store('ql_s')").expect("store");
+        schema(&[("ql/n", "long")]);
+        entities(1..301, |i| format!(":ql/n {i}"));
+        let query = "[:find ?v :where [_ :ql/n ?v] [_ :ql/n ?b] [(+ ?v ?b) ?x] [(> ?x 5)]]";
+        let call = format!("SELECT edn_q('{query}', '{{}}')");
+        Spi::run("SET LOCAL mentat.max_result_rows = 299").expect("guc");
+        assert!(attempt(&call).contains(":db.error/result-limit-exceeded"));
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 1").expect("guc");
+        assert!(attempt(&call).starts_with("57014 :db.error/query-timeout"));
+        for stmt in [
+            format!("SELECT mentat.create_datalog_view('ql_view', '{query}')"),
+            format!("SELECT mentat.create_datalog_materialized_view('ql_mat', '{query}')"),
+            "REFRESH MATERIALIZED VIEW ql_mat".to_string(),
+            format!("SELECT materialize('ql_s', 'ql_written', '{query}', 'on_write')"),
+            "SELECT t('ql_s', '[{:ql/n 1000}]')".to_string(),
+        ] {
+            assert_eq!(attempt(&stmt), "", "{stmt}");
+        }
+        for (rows, want) in [
+            ("ql_view", "300"),
+            ("ql_mat", "300"),
+            ("mentat_ql_s.ql_written", "301"),
+            (&format!("mentat_query_view('{query}', '{{}}')"), "300"),
+            (
+                &format!("mentat_query_view_store('ql_s', '{query}', '{{}}')"),
+                "301",
+            ),
+        ] {
+            let count = format!("SELECT count(*)::text FROM {rows}");
+            assert_eq!(text(&count), want, "{rows}");
         }
     }
 
