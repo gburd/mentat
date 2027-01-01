@@ -778,10 +778,12 @@ fn subst_join_list(unify_vars: UnifyVars, subst: &mut Names) -> (UnifyVars, Opti
         UnifyVars::Implicit => (UnifyVars::Implicit, None),
         UnifyVars::Explicit(vars) => {
             let listed: BTreeSet<Variable> = vars.iter().map(|v| sv(v, subst)).collect();
-            // A head param that isn't in the list is another variable in the clauses, and needs
-            // another name there if the rule is invoked with one variable for it and a listed one.
+            // A variable that isn't in the list is local to the clauses, also if it has the name of a
+            // head param.  Two of those have one name if the rule is invoked with one variable for
+            // both, and then only one of them can keep it here.
             let mut own = subst.clone();
-            own.retain(|v, name| vars.contains(v) || !listed.contains(name));
+            let mut used = listed.clone();
+            own.retain(|v, name| vars.contains(v) || used.insert(name.clone()));
             (UnifyVars::Explicit(listed), Some(own))
         }
     }

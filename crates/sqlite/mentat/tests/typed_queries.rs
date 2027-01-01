@@ -293,6 +293,15 @@ fn rule_variables_are_local() {
           :where [?x :v/id ?i] (r ?x ?x)]",
         &["one"],
     );
+    // In this join neither ?a nor ?b is ?x, and they aren't each other.
+    expect(
+        &s,
+        "[:find [?i ...]
+          :rules [[(r ?a ?b) [?a :v/l ?n] [?b :v/l ?n]
+                             (or-join [?n] (and [?a :v/l ?n] [?b :v/l2 1]))]]
+          :where [?x :v/id ?i] (r ?x ?x)]",
+        &["five", "one"],
+    );
     // A rule for two equal variables found every pair.
     let same = |args: &str| {
         format!(
