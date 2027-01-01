@@ -203,6 +203,67 @@ mod tests {
         assert_eq!(run(&query, json!({})), Ok(json!(["no", "yes"])));
     }
 
+    /// Given rows take their type from a type clause, and from a comparison in an or,
+    /// also in one that is kept as a condition because it has too many combinations.
+    #[pg_test]
+    fn given_rows_take_their_type_from_clauses_without_a_place() {
+        let y = setup();
+        let many = "(or [(= 1 1)] [(= 2 2)]) ".repeat(7);
+        let instant = json!("2020-01-01T00:00:00Z");
+        let either = "[?f :i/instant ?i] (or [(= ?i ?v)] [(= ?v :none)])";
+        for (clauses, value, want) in [
+            (
+                "[?f _ ?v] [(type ?v :db.type/ref)]".to_string(),
+                json!(y),
+                &["no", "yes"][..],
+            ),
+            (
+                "[?f _ ?v] [(type ?v :db.type/instant)]".to_string(),
+                instant.clone(),
+                &["yes"],
+            ),
+            (either.to_string(), instant.clone(), &["yes"]),
+            (format!("{either} {many}"), instant, &["yes"]),
+        ] {
+            for (form, input) in [
+                ("?v", value.clone()),
+                ("[?v]", json!([value])),
+                ("[?v ...]", json!([value])),
+                ("[[?v]]", json!([[value]])),
+            ] {
+                let query = format!("[:find [?id ...] :in {form} :where [?f :i/id ?id] {clauses}]");
+                let got = run(&query, json!({"inputs": [input]}));
+                assert_eq!(got, Ok(json!(want)), "{query} {input}");
+            }
+        }
+        let query = format!(
+            "[:find [?id ...] :where [?f :i/id ?id] [(ground [{y}]) [?v ...]] [?f _ ?v] \
+             [(type ?v :db.type/ref)]]"
+        );
+        assert_eq!(run(&query, json!({})), Ok(json!(["no", "yes"])));
+    }
+
+    /// Two more things that type a value: what the query around a not has bound it to,
+    /// and a rule's own patterns.
+    #[pg_test]
+    fn a_value_is_typed_around_a_not_and_in_a_rule() {
+        setup();
+        let input = json!({"inputs": ["2020-01-01T00:00:00Z"]});
+        for (clauses, want) in [
+            (
+                "[(get-else $ ?f :i/instant #inst \"1999-01-01T00:00:00Z\") ?v] (not [?f _ ?v])",
+                json!([]),
+            ),
+            ("(r ?f ?v) [?g _ ?v]", json!(["yes"])),
+        ] {
+            let query = format!(
+                "[:find [?id ...] :in ?v :rules [[(r ?x ?y) [?x :i/instant ?y]]] \
+                 :where [?f :i/id ?id] {clauses}]"
+            );
+            assert_eq!(run(&query, input.clone()), Ok(want), "{query}");
+        }
+    }
+
     #[pg_test]
     fn tagged_values_have_the_type_of_their_tag() {
         setup();

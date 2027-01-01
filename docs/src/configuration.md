@@ -54,9 +54,9 @@ Queries and pulls run without PostgreSQL's JIT compilation (`jit = off` until th
 
 PostgreSQL plans joins by the statistics of the tables, which `ANALYZE` collects.  Without them, or with those from before an attribute was added, joins can be many times slower.  Run `ANALYZE` when an import has finished, and after the first data of new attributes.
 
-Autovacuum does it too, but only when enough has changed: 10,000 rows in a table of current values (one for each value type), or 50,000 in a table of the history.  So it never analyzes a small store, unless you do.
+Autovacuum does it too, but only when enough has changed: 10,000 rows in a table of current values (one for each value type), or 50,000 in a table of the history.  So it never analyzes a small store, or a value type with few values in a large one, unless you do.
 
-pg_mentat works around missing statistics, so that such queries end.  It leaves nested loops out of the plans of joins that PostgreSQL could only guess at (`enable_nestloop = off` for that query), and it makes PostgreSQL expect the rows of an average attribute for one that is newer than the statistics.  A lookup can then take some milliseconds more.
+pg_mentat works around missing statistics, so that such queries end.  It leaves nested loops out of the plans of joins that PostgreSQL could only guess at (`enable_nestloop = off` for that query).  Once some of the tables that a query reads have statistics, it does so only if the query joins one without them with itself.  It also makes PostgreSQL expect the rows of an average attribute for one that is newer than the statistics.  A lookup can then take some milliseconds more.
 
 Before 1.23.0 this setting did not stop a running query.  Instead, it replaced the caller's `statement_timeout` for the rest of the transaction.
 

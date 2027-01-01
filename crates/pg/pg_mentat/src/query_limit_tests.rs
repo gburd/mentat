@@ -444,7 +444,9 @@ mod tests {
     }
 
     /// When nested loops are left out: a table is small and without statistics,
-    /// or the joins have no constant to start from.
+    /// or the joins have no constant to start from. Beside tables with statistics,
+    /// a small one without them is normal, since autovacuum never analyzes it: then
+    /// only if the query joins it with itself.
     #[pg_test]
     fn where_joins_are_guesswork() {
         own_store(1500);
@@ -452,6 +454,7 @@ mod tests {
         let one = "[:find ?e . :where [?e :o/a 7] [?e :o/s ?t]]".to_string();
         let nine = format!("[:find ?e . :where [?e :o/a 7] [?e :o/s ?t] {values}]");
         let all = "[:find (count ?e) . :where [?e :o/a ?n] [?f :o/b ?n] [?f :o/s ?t]]".to_string();
+        let itself = "[:find ?f . :where [?e :o/a 7] [?e :o/s ?t] [?f :o/s ?t]]".to_string();
         let nested = |query: &str, options: &str| {
             text(&format!(
                 "SELECT mentat_explain_store('ql_s', '{query}', '{options}')->>'explain_plan'"
@@ -466,26 +469,26 @@ mod tests {
             ))
             .expect("rows");
         };
-        let now = |want: [bool; 3], what: &str| {
-            let got = [&one, &nine, &all].map(|q| nested(q, "{}"));
-            assert_eq!(got, want, "{what}: one, nine, all");
+        let now = |want: [bool; 4], what: &str| {
+            let got = [&one, &nine, &all, &itself].map(|q| nested(q, "{}"));
+            assert_eq!(got, want, "{what}: one, nine, all, itself");
         };
-        now([false, false, false], "small");
+        now([false, false, false, false], "small");
         rows("current_long", 1_000_000);
         rows("current_text", 1_000_000);
-        now([true, true, false], "large");
+        now([true, true, false, true], "large");
         rows("current_text", 1500);
-        now([true, false, false], "one large");
+        now([true, false, false, true], "one large");
         // The statistics of one of the two are there.
         Spi::run("ANALYZE mentat_ql_s.current_long").expect("analyze");
-        now([false, false, false], "one unknown");
+        now([true, true, true, false], "one unknown");
         rows("current_long", 1_000_000);
         rows("current_text", 1_000_000);
-        now([false, true, true], "one unknown, both large");
+        now([false, true, true, true], "one unknown, both large");
         rows("current_long", 1500);
         // It was empty at the last VACUUM.
         rows("current_text", 0);
-        now([false, false, false], "one unknown, expected empty");
+        now([true, true, true, false], "one unknown, expected empty");
         Spi::run("ANALYZE mentat_ql_s.current_text").expect("analyze");
         assert!(nested(&one, "{}"), "both known");
         schema(&[("n/ok", "boolean")]);

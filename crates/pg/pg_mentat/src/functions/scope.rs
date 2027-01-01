@@ -48,7 +48,7 @@ pub(crate) fn shown(var: &str) -> &str {
 }
 
 /// The clauses of a branch of an `or`.
-fn branch(arm: &OrWhereClause) -> &[WhereClause] {
+pub(crate) fn branch(arm: &OrWhereClause) -> &[WhereClause] {
     match arm {
         OrWhereClause::Clause(c) => std::slice::from_ref(c),
         OrWhereClause::And(cs) => cs,
