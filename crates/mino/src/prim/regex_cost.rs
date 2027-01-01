@@ -351,9 +351,13 @@ impl Piece {
                 }
             }
             Expr::SubroutineCall(group) => groups.call(*group),
+            // `fancy-regex` compiles nothing for it, and can take what is around it for a
+            // plain pattern. What it defines counts where it is called.
+            Expr::DefineGroup { .. } => EMPTY,
             // A group that hasn't matched, or the wrong place, makes these fail
             // at once. Comparing in another case takes as long as a few positions.
             Expr::Backref { .. }
+            | Expr::BackrefWithRelativeRecursionLevel { .. }
             | Expr::KeepOut
             | Expr::ContinueFromPreviousMatchEnd
             | Expr::BackrefExistsCondition { .. }
@@ -362,7 +366,15 @@ impl Piece {
                 fails_unseen: true,
                 ..ANY_LENGTH
             },
-            _ => {
+            // Every kind is listed, since one that isn't plain for `fancy-regex` must not
+            // be plain here, and the other way round. An `AstNode` doesn't compile.
+            Expr::Assertion(_)
+            | Expr::GeneralNewline { .. }
+            | Expr::LiteralBytes { .. }
+            | Expr::LookAround(_, LookAround::LookBehind | LookAround::LookBehindNeg)
+            | Expr::Conditional { .. }
+            | Expr::Absent(_)
+            | Expr::AstNode(..) => {
                 let all = Piece::all(pieces, false).node(4);
                 Piece {
                     reach: usize::MAX,
@@ -466,12 +478,31 @@ impl Piece {
 
 /// Whether only the backtracking engine has this assertion.
 fn needs_backtracking(a: &Assertion) -> bool {
-    matches!(
-        a,
+    match a {
         Assertion::EndTextIgnoreTrailingNewlines { .. }
-            | Assertion::LeftWordHalfBoundary
-            | Assertion::RightWordHalfBoundary
-    )
+        | Assertion::LeftWordHalfBoundary
+        | Assertion::RightWordHalfBoundary
+        | Assertion::StartLineOniguruma { .. } => true,
+        Assertion::StartText
+        | Assertion::EndText
+        | Assertion::StartLine { .. }
+        | Assertion::EndLine { .. }
+        | Assertion::LeftWordBoundary
+        | Assertion::RightWordBoundary
+        | Assertion::WordBoundary
+        | Assertion::NotWordBoundary => false,
+    }
+}
+
+/// Make `(?(DEFINE)...)*` a single definition. It matches nothing either way, but
+/// [`Expr::to_str`] would leave the `*` to what is before it.
+pub fn define_once(expr: &mut Expr) {
+    expr.children_iter_mut().for_each(define_once);
+    if let Expr::Repeat { child, .. } = expr {
+        if let Expr::DefineGroup { .. } = **child {
+            *expr = std::mem::replace(child, Expr::Empty);
+        }
+    }
 }
 
 /// The copy of a pattern in which `fancy-regex` puts the group itself in the place

@@ -21,7 +21,7 @@
 use crate::collections::vector::PVec;
 use crate::error::{throw_classified, Throw};
 use crate::eval::Interp;
-use crate::prim::regex_cost::{levels, Cost};
+use crate::prim::regex_cost::{define_once, levels, Cost};
 use crate::prim::regex_vm::Vm;
 use crate::value::{RegexVal, Value};
 use crate::work;
@@ -178,7 +178,10 @@ fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<
     it.check_stack(source.matches('(').count().min(63) * STACK.1)?;
     let most = levels_left(it);
     let start = Instant::now();
-    let tree = Expr::parse_tree(&source).map(|tree| (levels(&tree.expr, most), tree));
+    let tree = Expr::parse_tree(&source).map(|mut tree| {
+        define_once(&mut tree.expr);
+        (levels(&tree.expr, most), tree)
+    });
     it.charge_time(start.elapsed())?;
     let (levels, tree) = tree.map_err(|_| invalid(ctx))?;
     check_levels(it, levels, ctx)?;
@@ -985,6 +988,7 @@ mod tests {
             "(?=.\\w)",
             "(?!a)",
             "x{2}",
+            "(?(DEFINE)(b))",
         ];
         let repeats = ["", "", "", "*", "+", "?", "*?", "{2}", "{1,3}", "{2,}"];
         let pieces = ["a", "b", "é", "B", "x", " ", "\n", "漢"];
@@ -1090,6 +1094,26 @@ mod tests {
     fn a_group_that_never_runs_is_nil() {
         assert_eq!(ev(r#"(re-find #"(a)(b){0}" "ab")"#), r#"["a" "a" nil]"#);
         assert_eq!(ev(r#"(re-find #"(b){0}a(?=b)" "ab")"#), r#"["a" nil]"#);
+    }
+
+    /// A definition matches nothing, however often it is repeated.
+    #[test]
+    fn a_definition_matches_nothing() {
+        for (source, text, found) in [
+            (r"a(?(DEFINE)x)*b", "aab", r#""ab""#),
+            (
+                r"(a)(?(DEFINE)(?<w>\w+))(?(DEFINE)x){2}+(b)",
+                "aab",
+                r#"["ab" "a" nil "b"]"#,
+            ),
+            (
+                r"(?(DEFINE)(?<w>\w+))(-)\g<w>",
+                "a-bc",
+                r#"["-bc" "bc" nil]"#,
+            ),
+        ] {
+            assert_eq!(ev(&format!("(re-find #\"{source}\" \"{text}\")")), found);
+        }
     }
 
     /// An interpreter keeps a few patterns compiled, and only as much of them, with

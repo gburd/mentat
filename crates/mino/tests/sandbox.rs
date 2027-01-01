@@ -314,6 +314,8 @@ fn a_slow_regex_can_be_cancelled() {
             "é".repeat(1 << 20),
         ),
         ("(?:a{1,50}){1,50}\\Kb", a(1 << 20)),
+        // One pass over the text in spite of the definition.
+        ("(?(DEFINE)(x))(?:a{1,50}){1,50}b", a(1 << 18)),
         // Each byte needs a new state of the DFA that goes back to the start.
         ("^(?i)(?:\\pL{1,100})*$", "𐐷".repeat(1 << 18)),
         // Groups that take no text take time.
