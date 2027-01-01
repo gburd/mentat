@@ -594,3 +594,76 @@ async fn doubles_keep_every_digit() {
         assert_eq!(f.query(holder, &format!("[{d}]")).await, "\"Bob\"", "{d}");
     }
 }
+
+/// The program itself, on a port of its own.
+struct Program {
+    process: std::process::Child,
+    port: u16,
+}
+
+impl Program {
+    async fn start(host: &str) -> Self {
+        let port = {
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            free.local_addr().unwrap().port()
+        };
+        let process = std::process::Command::new(env!("CARGO_BIN_EXE_mentatd"))
+            .env("MENTATD_HOST", host)
+            .env("MENTATD_PORT", port.to_string())
+            .env("RUST_LOG", "warn")
+            .spawn()
+            .unwrap();
+        let program = Self { process, port };
+        for _ in 0..100 {
+            if program.connect(host).is_ok() {
+                return program;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("mentatd doesn't listen on {host}");
+    }
+
+    fn connect(&self, host: &str) -> std::io::Result<std::net::TcpStream> {
+        std::net::TcpStream::connect((host.trim_matches(['[', ']']), self.port))
+    }
+
+    /// Seconds from SIGTERM to the end.
+    async fn stop(mut self) -> u64 {
+        let pid = self.process.id().to_string();
+        let start = std::time::Instant::now();
+        let kill = std::process::Command::new("kill").arg(pid).status();
+        assert!(kill.unwrap().success());
+        while self.process.try_wait().unwrap().is_none() {
+            if start.elapsed().as_secs() > 20 {
+                self.process.kill().unwrap();
+                panic!("still running");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        start.elapsed().as_secs()
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL"]
+async fn it_stops_even_if_a_client_never_finishes_its_request() {
+    use std::io::Write;
+    assert!(Program::start("127.0.0.1").await.stop().await < 3);
+
+    let program = Program::start("127.0.0.1").await;
+    let mut client = program.connect("127.0.0.1").unwrap();
+    client
+        .write_all(b"POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 9\r\n\r\n{")
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(program.stop().await < 12);
+    drop(client);
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL"]
+async fn an_ipv6_address_can_have_brackets() {
+    for host in ["::1", "[::1]"] {
+        Program::start(host).await.stop().await;
+    }
+}

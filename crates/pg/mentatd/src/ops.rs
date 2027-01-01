@@ -236,7 +236,7 @@ async fn run(op: Operation, state: &AppState) -> Res<ResponseValue> {
                     pattern,
                     entity_id,
                 } => {
-                    let entities = pull(&client, ext, &basis, &pattern, &[entity_id]).await?;
+                    let entities = pull(&client, &ext, &basis, &pattern, &[entity_id]).await?;
                     Ok(entities.into_iter().next().unwrap_or(ResponseValue::Nil))
                 }
                 Operation::PullMany {
@@ -244,7 +244,7 @@ async fn run(op: Operation, state: &AppState) -> Res<ResponseValue> {
                     pattern,
                     entity_ids,
                 } => Ok(Vector(
-                    pull(&client, ext, &basis, &pattern, &entity_ids).await?,
+                    pull(&client, &ext, &basis, &pattern, &entity_ids).await?,
                 )),
                 Operation::Datoms(datoms) => read_datoms(&client, &datoms).await,
                 Operation::TxRange { store, start, end } => {

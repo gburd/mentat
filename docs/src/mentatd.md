@@ -52,7 +52,7 @@ format = "json"
 
 `timeout` limits how long a request waits for a free connection, and how long each of its statements may run.  mentatd sets it as `statement_timeout`.  0 means no limit.
 
-SIGTERM stops mentatd once the requests it is working on are done.
+SIGTERM or SIGINT stops mentatd once the HTTP requests it is working on are done, and after eight seconds at most.  It closes WebSockets at once, also while it works on a message.
 
 ## Security
 

@@ -3,10 +3,16 @@ use mentatd::config::Config;
 use mentatd::metrics;
 use mentatd::pool::{create_pool, describe};
 use mentatd::server::{create_router, AppState};
+use std::future::IntoFuture;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+
+/// How long the requests it is working on can hold up a stop. Docker kills a
+/// container after 10 seconds.
+const STOP_LIMIT: Duration = Duration::from_secs(8);
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
@@ -36,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
         }
     );
 
-    let timeout = std::time::Duration::from_secs(config.server.timeout);
+    let timeout = Duration::from_secs(config.server.timeout);
     let pool = create_pool(&config.database, timeout).map_err(|e| {
         error!("Failed to create connection pool: {}", e);
         anyhow::anyhow!("Database connection failed: {}", e)
@@ -72,7 +78,9 @@ async fn main() -> anyhow::Result<()> {
 
     let app = create_router(state);
 
-    let host_port = (config.server.host.as_str(), config.server.port);
+    // An IPv6 address can have the brackets it has in a URL.
+    let host = config.server.host.trim_matches(['[', ']']);
+    let host_port = (host, config.server.port);
     let listener = tokio::net::TcpListener::bind(host_port)
         .await
         .with_context(|| format!("can't listen on {}:{}", host_port.0, host_port.1))?;
@@ -91,9 +99,20 @@ async fn main() -> anyhow::Result<()> {
     info!("Health check: http://{}/health", addr);
     info!("Metrics: http://{}/metrics", addr);
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(stop_signal())
-        .await?;
+    let (stopping, stopped) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        stop_signal().await;
+        stopping.send(()).ok();
+    });
+    // A client that never finishes its request must not keep the server alive.
+    let give_up = async {
+        stopped.await.ok();
+        tokio::time::sleep(STOP_LIMIT).await;
+    };
+    tokio::select! {
+        result = server.into_future() => result?,
+        () = give_up => warn!("Stopped with requests unfinished after {STOP_LIMIT:?}"),
+    }
 
     Ok(())
 }

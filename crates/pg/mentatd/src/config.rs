@@ -8,8 +8,9 @@ use thiserror::Error;
 pub enum ConfigError {
     #[error("Failed to read config file: {0}")]
     Io(#[from] std::io::Error),
-    #[error("Failed to parse config file: {0}")]
-    Parse(#[from] toml::de::Error),
+    /// Without the line itself, which can hold a password or a key.
+    #[error("Failed to parse config file: line {line}: {message}")]
+    Parse { line: usize, message: String },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -155,7 +156,13 @@ fn api_key_from_env() -> Option<String> {
 impl Config {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let contents = std::fs::read_to_string(path)?;
-        let mut config: Self = toml::from_str(&contents)?;
+        let mut config: Self = toml::from_str(&contents).map_err(|e| {
+            let start = e.span().map_or(0, |span| span.start);
+            ConfigError::Parse {
+                line: contents[..start].matches('\n').count() + 1,
+                message: e.message().to_string(),
+            }
+        })?;
         if let Some(key) = api_key_from_env() {
             config.server.api_key = Some(key);
         }
@@ -325,6 +332,10 @@ mod tests {
             assert!(parsed.unwrap_err().to_string().contains("unknown field"));
         }
         let path = std::env::temp_dir().join(format!("mentatd-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, format!("{base}[server]\napikey = \"s3cret\"")).unwrap();
+        let error = Config::from_file(&path).unwrap_err().to_string();
+        assert!(error.contains("line 5: unknown field `apikey`"), "{error}");
+        assert!(!error.contains("s3cret"), "{error}");
         std::fs::write(&path, format!("{base}[server]\n[cache]\nenabled = true")).unwrap();
         let config = Config::from_file(&path);
         std::fs::remove_file(&path).unwrap();

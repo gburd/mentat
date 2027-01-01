@@ -4,6 +4,7 @@ use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::MakeTlsConnector;
 use std::time::Duration;
 use thiserror::Error;
+use tokio_postgres::config::Host;
 
 #[derive(Debug, Error)]
 pub enum PoolError {
@@ -60,15 +61,17 @@ fn invalid(error: impl Into<anyhow::Error>) -> PoolError {
 /// be in several places of the string.
 pub fn describe(connection: &str) -> String {
     let (connection, _) = split_tls_options(connection);
+    // An unescaped @ in a URL's password puts the rest of it into the host.
+    let has_at = |h: &Host| matches!(h, Host::Tcp(name) if name.contains('@'));
     match connection.parse::<tokio_postgres::Config>() {
-        Ok(c) => format!(
+        Ok(c) if !c.get_hosts().iter().any(has_at) => format!(
             "{} at {:?} port {:?} as {}",
             c.get_dbname().unwrap_or("(default)"),
             c.get_hosts(),
             c.get_ports(),
             c.get_user().unwrap_or("(default)")
         ),
-        Err(_) => "(unreadable connection string)".to_string(),
+        _ => "(unreadable connection string)".to_string(),
     }
 }
 
@@ -170,7 +173,12 @@ mod tests {
             let expected = r#"mentat at [Tcp("db")] port [5433] as app"#;
             assert_eq!(shown, expected, "{connection}");
         }
-        assert!(!describe("postgresql://app:s3cret@db:port").contains("s3cret"));
+        for bad in [
+            "postgresql://app:s3cret@db:port",
+            "postgresql://app:s@3cret@db/mentat",
+        ] {
+            assert!(!describe(bad).contains("3cret"), "{bad}");
+        }
     }
 
     #[test]

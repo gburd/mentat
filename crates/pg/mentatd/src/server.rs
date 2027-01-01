@@ -14,9 +14,9 @@ use axum::{
     Router,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
 // ============================================================================
@@ -83,7 +83,7 @@ pub struct AppState {
     pool: DbPool,
     config: Arc<Config>,
     circuit_breaker: Arc<CircuitBreaker>,
-    extension_schema: Arc<OnceCell<String>>,
+    extension_schema: Arc<RwLock<Option<Arc<str>>>>,
 }
 
 /// Is version `has` of pg_mentat new enough for version `needs` of mentatd:
@@ -94,6 +94,27 @@ fn new_enough(has: &str, needs: &str) -> bool {
         Some((parts.next()??, parts.next()??))
     };
     minor(has) >= minor(needs)
+}
+
+async fn look_up_extension(client: &tokio_postgres::Client) -> Result<Arc<str>, OpError> {
+    let sql = "SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text), e.extversion \
+               FROM pg_catalog.pg_extension e \
+               JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+               WHERE e.extname = 'pg_mentat'";
+    let Some(row) = client.query_opt(sql, &[]).await? else {
+        return Err(OpError::Extension(
+            "pg_mentat isn't installed in this database: run CREATE EXTENSION pg_mentat"
+                .to_string(),
+        ));
+    };
+    let (version, needs) = (row.get(1), env!("CARGO_PKG_VERSION"));
+    if !new_enough(version, needs) {
+        return Err(OpError::Extension(format!(
+            "mentatd {needs} doesn't work with pg_mentat {version}: install the new \
+             version and run ALTER EXTENSION pg_mentat UPDATE"
+        )));
+    }
+    Ok(row.get::<_, &str>(0).into())
 }
 
 impl AppState {
@@ -108,32 +129,32 @@ impl AppState {
         }
     }
 
-    /// The quoted name of the schema that pg_mentat's functions are in. An error
-    /// if the database has no pg_mentat or one that is too old; that isn't
-    /// remembered, so installing or updating it needs no restart.
-    pub async fn extension_schema(&self, client: &tokio_postgres::Client) -> Result<&str, OpError> {
-        let look_up = || async {
-            let sql = "SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text), e.extversion \
-                       FROM pg_catalog.pg_extension e \
-                       JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
-                       WHERE e.extname = 'pg_mentat'";
-            let Some(row) = client.query_opt(sql, &[]).await? else {
-                return Err(OpError::Extension(
-                    "pg_mentat isn't installed in this database: run CREATE EXTENSION pg_mentat"
-                        .to_string(),
-                ));
-            };
-            let (version, needs) = (row.get(1), env!("CARGO_PKG_VERSION"));
-            if !new_enough(version, needs) {
-                return Err(OpError::Extension(format!(
-                    "mentatd {needs} doesn't work with pg_mentat {version}: install the new \
-                     version and run ALTER EXTENSION pg_mentat UPDATE"
-                )));
-            }
-            Ok(row.get(0))
-        };
-        let schema = self.extension_schema.get_or_try_init(look_up).await?;
-        Ok(schema.as_str())
+    /// The quoted name of the schema that pg_mentat's functions are in, from
+    /// the last `find_extension` that found it.
+    pub async fn extension_schema(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> Result<Arc<str>, OpError> {
+        let known = self.extension_schema.read();
+        if let Some(schema) = known.unwrap_or_else(PoisonError::into_inner).clone() {
+            return Ok(schema);
+        }
+        self.find_extension(client).await
+    }
+
+    /// Look up the schema of pg_mentat. An error if the database has no
+    /// pg_mentat or one that is too old; then the next request looks again, so
+    /// installing or updating it needs no restart.
+    pub async fn find_extension(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> Result<Arc<str>, OpError> {
+        let found = look_up_extension(client).await;
+        *self
+            .extension_schema
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = found.as_ref().ok().cloned();
+        found
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -293,8 +314,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
     let probe = async {
         let client = state.pool.get().await?;
-        state.extension_schema(&client).await?;
-        client.query_one("SELECT 1", &[]).await?;
+        state.find_extension(&client).await?;
         Ok::<_, OpError>(())
     };
     let unavailable = |why: &str| (StatusCode::SERVICE_UNAVAILABLE, why.to_string());
