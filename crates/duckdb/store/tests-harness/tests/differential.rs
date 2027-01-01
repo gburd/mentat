@@ -195,7 +195,6 @@ fn duckdb_matches_sqlite() {
 
     let mut failures = Vec::new();
     let mut check = |label: &str, q: &str, temporal: Option<TemporalBound>, ordered: bool| {
-        use mentat::Queryable;
         let a = sqlite.q_once_temporal(q, None, temporal);
         let b = duck.q(q, None, temporal);
         let f = if ordered { norm_ordered } else { norm };
