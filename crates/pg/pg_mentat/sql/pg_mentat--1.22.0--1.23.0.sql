@@ -41,6 +41,12 @@ DECLARE
     old_timeout TEXT := pg_catalog.current_setting('lock_timeout');
     old_path TEXT := pg_catalog.current_setting('search_path');
 BEGIN
+    -- With one snapshot for the whole transaction, a store that is made while this waits
+    -- would be missed.
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'pg_mentat upgrade: must run under READ COMMITTED, not %',
+            pg_catalog.current_setting('transaction_isolation');
+    END IF;
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     SELECT greatest(1, least(250, setting::INT / 2)) INTO max_patience
       FROM pg_settings WHERE name = 'deadlock_timeout';

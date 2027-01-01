@@ -4161,6 +4161,84 @@ mod tests {
         }
     }
 
+    // Two things that 1.18.0 left of the idents of excised entities. Its rebuild deleted the
+    // current values and not the row in idents, so the ident went on naming an empty entity.
+    // And an ident asserted again went to a new entity, while the excised one was in use: it
+    // keeps its :db/ident, so that queries by the ident find both and repair_moved_idents can
+    // merge them.
+    #[pg_test]
+    fn upgrade_from_1_18_settles_the_idents_of_excised_entities() {
+        setup_alone_in_default();
+        let block = upgrade_122_block("excised");
+        for store in ["default", "ex_idents"] {
+            let sch = store_from_1_18(store);
+            let r = tx(
+                store,
+                "[{:db/id \"lone\" :db/ident :ex/lone} {:db/id \"red\" :db/ident :ex/red}]",
+            );
+            let id = |t: &str| r["tempids"][t].as_i64().unwrap();
+            let (lone, red) = (id("lone"), id("red"));
+            excise_as_1_18(store, &[lone, red]);
+            Spi::run(&format!(
+                "DELETE FROM {sch}.current_keyword WHERE e = {lone}"
+            ))
+            .expect("1.18.0's rebuild");
+            tx(store, &format!("[{{:ex/name \"car 1\" :ex/r {red}}}]"));
+            let new = tx_on_1_18(store, &sch, &[red], "[{:db/id \"red\" :db/ident :ex/red}]");
+            let red_2 = new["tempids"]["red"].as_i64().unwrap();
+            assert_ne!(red, red_2);
+            tx(store, "[{:ex/name \"car 2\" :ex/r :ex/red}]");
+
+            let msg = warning_about(store, &block);
+            assert!(
+                msg.contains("had left of 1 entities") && msg.contains(&format!("({lone})")),
+                "{msg}"
+            );
+            Spi::run(&block).expect("block");
+            let rows = fact_rows(&sch);
+            assert!(!rows.contains(&format!("i {lone} :ex/lone")), "{store}");
+            assert!(rows.contains(&format!("i {red_2} :ex/red")), "{store}");
+            let cars = || {
+                text(&format!(
+                    "SELECT (q('{store}', '[:find [?n ...] :where [?r :db/ident :ex/red] \
+                       [?c :ex/r ?r] [?c :ex/name ?n] :order ?n]', '{{}}')->'result')::text"
+                ))
+            };
+            assert_eq!(cars(), r#"["car 1", "car 2"]"#, "{store}");
+            Spi::run(&format!(
+                "SELECT mentat.repair_moved_idents('{store}', false)"
+            ))
+            .expect("repair");
+            assert_eq!(cars(), r#"["car 1", "car 2"]"#, "{store}");
+            let of = text(&format!(
+                "SELECT string_agg(DISTINCT v::text, ',') FROM {sch}.current_ref WHERE v IN ({red}, {red_2})"
+            ));
+            assert_eq!(of, red.to_string(), "{store}: one entity has the ident");
+        }
+    }
+
+    // Without the disk space or memory to look at a store, the upgrade fails: it could not
+    // be run again once it has ended.
+    #[pg_test]
+    fn upgrade_from_1_18_fails_when_the_disk_is_full() {
+        setup_alone_in_default();
+        store_from_1_18("ex_full");
+        let r = tx("ex_full", "[{:db/id \"joe\" :ex/id \"joe\"}]");
+        excise_as_1_18("ex_full", &[r["tempids"]["joe"].as_i64().unwrap()]);
+        let block = upgrade_122_block("excised");
+        let at = "        -- Installed attributes stay.\n";
+        assert!(block.contains(at));
+        for (error, fails) in [
+            ("disk_full", true),
+            ("out_of_memory", true),
+            ("undefined_column", false),
+        ] {
+            let block = block.replace(at, &format!("        RAISE {error};\n"));
+            let msg = text(&format!("SELECT pg_temp.capture($cap${block}$cap$)"));
+            assert_eq!(msg, if fails { error } else { "" });
+        }
+    }
+
     // A current value that the log lacks proves an excision only if nothing else took rows out
     // of the log, and only in the store that the excision was in. Otherwise the upgrade
     // deletes nothing of the store, and says so.
