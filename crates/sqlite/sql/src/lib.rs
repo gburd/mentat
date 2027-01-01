@@ -279,8 +279,8 @@ impl QueryBuilder for SQLiteQueryBuilder {
         args.extend(string_args);
         args.extend(byte_args);
 
-        // Get the args in the right order -- $v0, $v1…
-        args.sort_by(|(k1, _), (k2, _)| k1.cmp(k2));
+        // They are bound by position, so $v10 has to come after $v9, not after $v1.
+        args.sort_by(|(k1, _), (k2, _)| (k1.len(), k1).cmp(&(k2.len(), k2)));
         SQLQuery {
             sql: self.sql,
             args,
@@ -294,6 +294,37 @@ mod tests {
 
     fn string_arg(s: &str) -> Rc<rusqlite::types::Value> {
         Rc::new(rusqlite::types::Value::Text(s.to_string()))
+    }
+
+    /// SQLite numbers the names in the order in which they first occur in the SQL, and the args are
+    /// bound by that number.
+    #[test]
+    fn args_are_in_the_order_of_the_sql() {
+        let mut s = SQLiteQueryBuilder::new();
+        let mut want = vec![];
+        for i in 0..25 {
+            let text = TypedValue::typed_string(&format!("text {i}"));
+            let keyword = TypedValue::typed_ns_keyword("a", format!("k{i}"));
+            // The first text again: it keeps its name.
+            for v in [&text, &keyword, &TypedValue::typed_string("text 0")] {
+                s.push_typed_value(v).unwrap();
+                s.push_sql(" ");
+            }
+            want.extend([
+                string_arg(&format!("text {i}")),
+                string_arg(&format!(":a/k{i}")),
+            ]);
+        }
+        let q = s.finish();
+        let mut names: Vec<&str> = vec![];
+        for name in q.sql.split_whitespace() {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let (args, values): (Vec<_>, Vec<_>) = q.args.into_iter().unzip();
+        assert_eq!(args, names);
+        assert_eq!(values, want);
     }
 
     #[test]

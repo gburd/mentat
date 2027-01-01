@@ -673,3 +673,59 @@ fn clauses_after_an_impossible_pattern() {
         &[],
     );
 }
+
+/// The values of a query are bound by position, and from the eleventh text on they were bound to the
+/// wrong places.
+#[test]
+fn many_texts_in_one_query() {
+    let s = setup();
+    for n in [4, 5, 6, 8, 12, 60] {
+        let pairs: Vec<[String; 2]> = (0..n).map(|i| [format!("n{i}"), format!("c{i}")]).collect();
+        let mut want: Vec<String> = pairs.iter().map(|[n, c]| format!("{n} {c}")).collect();
+        want.sort();
+        let want: Vec<&str> = want.iter().map(String::as_str).collect();
+
+        // Written in the query, and that query run twice.
+        let ground: String = pairs
+            .iter()
+            .map(|[n, c]| format!("[{n:?} {c:?}]"))
+            .collect();
+        let query =
+            format!("[:find ?n ?c :where [_ :v/id \"one\"] [(ground [{ground}]) [[?n ?c]]]]");
+        expect(&s, &query, &want);
+        let mut prepared = s.q_prepare(&query, None).expect("prepared");
+        for _ in 0..2 {
+            assert_eq!(rows(prepared.run(None).unwrap().results), want, "{n}");
+        }
+
+        // As a relation input beside another text.
+        let relation: Vec<Vec<TypedValue>> = pairs
+            .iter()
+            .map(|pair| pair.iter().map(|t| TypedValue::typed_string(t)).collect())
+            .collect();
+        let id =
+            QueryInputs::with_value_sequence(vec![(var("?id"), TypedValue::typed_string("one"))]);
+        let inputs = QueryInputs::with_relation(vec![var("?n"), var("?c")], relation)
+            .merge(id)
+            .expect("inputs");
+        let query = "[:find ?n ?c :in [[?n ?c]] ?id :where [_ :v/id ?id]]";
+        expect_in(&s, query, inputs, &want);
+    }
+}
+
+/// Each of these keywords is bound more than once, as each is compared by its type too.
+#[test]
+fn many_keywords_in_one_query() {
+    let s = setup();
+    expect(
+        &s,
+        "[:find ?v :where [?e :v/id \"one\"]
+          (or-join [?e ?v]
+            [?e :v/l ?v]
+            (and [?e :v/k :k/x] [(ground :c/a) ?v])
+            (and [?e :v/k :k/x] [(ground :c/b) ?v])
+            (and [?e :v/k :k/x] [(ground :c/c) ?v])
+            (and [?e :v/k :k/x] [(ground :c/d) ?v]))]",
+        &["1", ":c/a", ":c/b", ":c/c", ":c/d"],
+    );
+}
