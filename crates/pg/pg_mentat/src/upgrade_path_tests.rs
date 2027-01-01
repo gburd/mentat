@@ -122,6 +122,24 @@ fn the_1_22_0_edge_from_1_18_0_is_the_released_scripts() {
     assert_eq!(rest(edge), rest(&released));
 }
 
+/// The part about excised entities runs as superuser over tables of other roles. It looks at a
+/// store only after the checks of the released script, word for word.
+#[test]
+fn the_1_22_0_edge_from_1_18_0_checks_a_store_as_released() {
+    let checks = |script: &'static str| {
+        let from = script.find("        tabs := ARRAY['schema', 'idents', 'fulltext']");
+        let checks = &script[from.expect("the checks")..];
+        let skip = "            CONTINUE;\n        END IF;\n";
+        &checks[..checks.find(skip).expect("their end") + skip.len()]
+    };
+    let released = checks(include_str!("../sql/pg_mentat--1.18.0--1.19.1.sql"));
+    assert!(released.contains("owned by more than one role"));
+    assert_eq!(
+        checks(include_str!("../sql/pg_mentat--1.18.0--1.22.0.sql")),
+        released
+    );
+}
+
 /// The 1.21.1 -> 1.22.0 upgrade creates the pg_gaps helpers with the same
 /// definitions a fresh install gets from sql/33_pg_gaps_helpers.sql.
 #[test]

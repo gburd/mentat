@@ -194,7 +194,9 @@ END $$;
 -- Repair a store's nine current_<type> tables from its append-only log, where
 -- the log proves what is live:
 --   * a datom (e, a, v) it asserts and never retracts is live;
---   * one it never asserts is not.
+--   * one it never asserts is not, unless mentat_excise once removed its entity: up to
+--     1.18.0 that left the current values, and somebody can have asserted them again
+--     since, which 1.18.0 didn't log.  They stay, and a WARNING names the entities.
 --
 -- For a datom the log asserts and retracts, the latest row is proof only if the
 -- transaction ids are in order, no change is logged twice, and no row is gone
@@ -227,6 +229,11 @@ DECLARE
                           'keyword', 'uuid', 'bytes', 'boolean'];
     -- Entities that mentat_excise removed, whose facts in the log must not become current.
     excised BIGINT[];
+    -- Entities that it removed from any store.  Up to 1.18.0 it left their current values,
+    -- and nothing was logged if somebody asserted such a value again.
+    listed BIGINT[];
+    unlogged BIGINT[] := '{}';
+    ids BIGINT[];
     -- What the log says of each datom: asserted at all, retracted at all, live
     -- in its latest row, and its latest assertion.
     log TEXT := 'SELECT e, a, v, bool_or(added) AS asserted, bool_or(NOT added) AS retracted, '
@@ -243,13 +250,21 @@ BEGIN
             current_setting('transaction_isolation');
     END IF;
     excised := mentat._start_rebuild(store);
+    listed := ARRAY(SELECT DISTINCT unnest(entity_ids) FROM mentat.excision_log);
     FOREACH ty IN ARRAY types LOOP
         EXECUTE format($q$
             DELETE FROM %1$I.current_%2$s c
-             WHERE c.store_id = $1
+             WHERE c.store_id = $1 AND NOT EXISTS (SELECT 1 FROM unnest($2) AS i WHERE i = c.e)
                AND NOT EXISTS (SELECT 1 FROM ($q$ || log || $q$) l
                                 WHERE (l.e, l.a, l.v) = (c.e, c.a, c.v) AND l.asserted)$q$, s, ty)
-            USING store;
+            USING store, listed;
+        EXECUTE format($q$
+            SELECT array_agg(DISTINCT c.e) FROM %1$I.current_%2$s c
+             WHERE c.store_id = $1 AND c.e IN (SELECT unnest($2))
+               AND NOT EXISTS (SELECT 1 FROM %1$I.datoms_%2$s_new d
+                                WHERE (d.store_id, d.e, d.a, d.v) = ($1, c.e, c.a, c.v) AND d.added)$q$, s, ty)
+            INTO ids USING store, listed;
+        unlogged := unlogged || ids;
         EXECUTE format($q$
             INSERT INTO %1$I.current_%2$s AS c (store_id, e, a, v, tx)
             SELECT $1, l.e, l.a, l.v, l.tx FROM ($q$ || log || $q$) l
@@ -281,6 +296,14 @@ BEGIN
             array_to_string(kept[1:20], ', ') || CASE WHEN cardinality(kept) > 20 THEN ', ...' ELSE '' END
             USING HINT = 'Either their transaction ids are out of order (written before 1.23.0), or the current state was damaged. '
                          'SELECT * FROM mentat.repair_tx_order(<store>) says which it can settle; its option trust settles the others.';
+    END IF;
+    ids := ARRAY(SELECT DISTINCT unnest(unlogged) ORDER BY 1);
+    IF cardinality(ids) > 0 THEN
+        RAISE WARNING 'pg_mentat: % entities have current values that the log lacks, which stay: %',
+            cardinality(ids),
+            array_to_string(ids[1:20], ', ') || CASE WHEN cardinality(ids) > 20 THEN ', ...' ELSE '' END
+            USING HINT = 'mentat_excise removed entities with these ids. Up to 1.18.0 it left such values, and did not log it if they were asserted again. '
+                         'To delete all that the store has on one of them, run mentat_excise again. To keep a value for good, retract it and assert it again, in two transactions.';
     END IF;
     RETURN total;
 END;

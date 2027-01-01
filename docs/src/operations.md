@@ -568,7 +568,8 @@ the repair deletes the spare rows, which recorded no change.
 
 A fact it reports as `skipped` has rows missing from its log, so no order fits:
 its current value and its history stay as they are. It doesn't list a current value that
-the log has never asserted: the rebuild removes that.
+the log has never asserted: the rebuild removes that, unless its entity was
+[once excised](#entities-excised-before-1190).
 
 The values of an attribute that was ever `:db.cardinality/many` are repaired one by
 one, also if it is `:db.cardinality/one` now: it could rightly hold several of them.
@@ -672,16 +673,18 @@ For a named store, write `mentat_acme` for `mentat`.
 
 #### What a rebuild does
 
-`mentat.rebuild_current_projection(store_id)` repairs the current-state tables
-from the log, and is safe on such a store. It changes only what the log proves: a
-fact that was asserted and never retracted is live (in the default store, unless its
-entity was [excised](#excised-entities-that-the-log-still-has)), and one that was never
-asserted is not. Where a fact was asserted and retracted, and its newest log row
-disagrees with the current state, it keeps the current state and names the fact
-in a `WARNING`, with what each side says. `repair_tx_order` settles most of those,
-and lists the rest (see above). Up to 1.22.0 the newest row won, so rows lost from
-the current-state tables came back, but so did replaced values. To get lost rows
-back now, run `repair_tx_order` with `trust => 'log'` after it.
+`mentat.rebuild_current_projection(store_id)` repairs the current-state tables from the
+log, and is safe on such a store. It changes only what the log proves: a fact that was
+asserted and never retracted is live (in the default store, unless its entity was
+[excised](#excised-entities-that-the-log-still-has)), and one that was never asserted is
+not. It keeps such a value only if `mentat_excise` once removed an entity with that id,
+and names it in a `WARNING`: up to 1.18.0, a value that was [asserted again after an
+excision](#entities-excised-before-1190) wasn't logged. Where a fact was asserted and
+retracted, and its newest log row disagrees with the current state, it keeps the current
+state and names the fact in a `WARNING`, with what each side says. `repair_tx_order`
+settles most of those, and lists the rest (see above). Up to 1.22.0 the newest row won,
+so rows lost from the current-state tables came back, but so did replaced values. To get
+lost rows back now, run `repair_tx_order` with `trust => 'log'` after it.
 
 Plan for the time, since every writer of the store waits during both. Measured on a
 c7i.8xlarge: a rebuild of 2 million log rows took 9 s. A real run of the repair with
@@ -826,10 +829,11 @@ run the update later.
 This section describes the scripts of the packages up to 1.22.0. With the 1.23.0
 package, an update from 1.18.0 or earlier takes another script, 1.18.0 to 1.22.0, that
 does the same with two differences: it gets its locks beside steady writers
-([section 10](#10-upgrading-to-1230)), and it
-[deletes nothing of excised entities](#entities-excised-before-1190).
+([section 10](#10-upgrading-to-1230)), and of excised entities it
+[deletes only what it can prove](#entities-excised-before-1190). It is the one you get from
+`ALTER EXTENSION pg_mentat UPDATE` with no version. `TO '1.19.1'` still runs the old script.
 
-Update from 1.18.0 to 1.19.1 or later, not to 1.19.0:
+With a package up to 1.22.0, update from 1.18.0 to 1.19.1 or later, not to 1.19.0:
 `ALTER EXTENSION pg_mentat UPDATE` with no version (or `TO '1.19.1'`). The
 1.18.0 to 1.19.0 script takes its locks one at a time, as each step needs
 them; a `t()` or query that starts while it runs can deadlock with it, and
@@ -878,17 +882,64 @@ values 0.9 s. On a big store, plan a maintenance window.
 
 ### Entities excised before 1.19.0
 
-From 1.5.0 to 1.18.0, `mentat_excise` left the current values of an entity, its
-`:db/ident`, its vectors and geometries, and its text in the fulltext table.
+From 1.5.0 to 1.18.0, `mentat_excise` deleted an entity from the log, and left its current
+values, its `:db/ident`, its vectors and geometries, and its text in the fulltext table. If
+somebody you excised came back, 1.18.0 made a new entity for the same unique value. From
+1.19.0 on, a write by that value would go to the old, excised entity.
 
-With the 1.23.0 package, the update from 1.18.0 names in a `WARNING` the entities in
-`mentat.excision_log` that still have such rows, with the `mentat_excise` call that deletes
-them, and deletes nothing itself. A value that somebody asserted again after the excision
-looks just the same, since 1.18.0 logged nothing for it. And the table has only the name
-that the store had, which can be another store's now. Look at the entities, then excise
-them again, and see [Excised texts](#excised-texts).
+So the update from 1.18.0 with the 1.23.0 package **deletes** what is left of an excised
+entity, if the log has no row of the entity and nothing refers to it. For the others it
+can't know: 1.18.0 logged nothing if somebody asserted a value that the entity still
+showed. Each `WARNING` says what it did, with the number of the entities and the first 20 ids:
 
-The packages 1.19.0 to 1.22.0 deleted these rows in the update from 1.18.0. If a named
+| `WARNING` | entity | what the update does |
+|---|---|---|
+| `deleted the values that mentat_excise had left` | excised, and nobody wrote to it since | deletes its current values, its `:db/ident`, vectors, and geometries |
+| `had a unique value or a :db/ident that another entity has now` | excised, and another entity has the value, with a row in the log | deletes that one value |
+| `keeps values of ... entities that its log lacks` | excised, and written to or referred to since | keeps all its values |
+| `were not looked at`, `could not look` | any, in a store whose tables have several owners, triggers, row security, or other changes | keeps all its values |
+
+It also deletes the texts in the fulltext table that no fact of the store has.
+
+**One loss it can't tell apart.** If somebody asserted old values of an excised entity again,
+by its entity id, all of them unchanged, and wrote nothing else to it, 1.18.0 left no trace
+of that. The update deletes these values, and names the entity. Assert them again, or keep
+them from being deleted, as below.
+
+**A store whose log was edited by hand** is an exception to all this. The update takes a
+current value that the log has never asserted as the proof of an excision. If it finds such a
+value on an entity that no excision names, the log isn't complete, and it deletes nothing in
+that store. That covers deleted history and a restore without the `datoms_<type>_new` tables.
+It doesn't cover single log rows that somebody deleted on an entity whose id is in
+`mentat.excision_log`.
+
+**To be sure before the update**, list on 1.18.0 what it can delete. In the default store:
+
+```sql
+SELECT c.e AS entity, count(*) AS values
+  FROM mentat.current_datoms c
+ WHERE c.e IN (SELECT unnest(entity_ids) FROM mentat.excision_log WHERE store_name = 'default')
+   AND NOT EXISTS (SELECT 1 FROM mentat.datoms d WHERE d.e = c.e)
+ GROUP BY c.e ORDER BY c.e;
+```
+
+For a named store, write `mentat_acme` for `mentat` in `current_datoms` and `datoms`, and
+`store_name <> 'default'`: another store can have had its name. The update deletes no current
+value of an entity that isn't listed, except a unique value that another entity has too. To
+keep an entity, give the log a row of it: retract one of its values and assert it again, in
+two transactions.
+
+**After the update**, look at the entities that it kept, before you go on writing: a write by a
+unique value of such an entity goes to it. To delete all that the store has on one, excise it
+again. See also [Excised texts](#excised-texts).
+
+```sql
+SELECT mentat_excise(ARRAY[1000004], 'default');
+```
+
+`mentat.rebuild_current_projection` keeps these values too, and names them.
+
+The packages 1.19.0 to 1.22.0 went by the store's name in `mentat.excision_log`. If a named
 store had taken the name of one with excisions, by a rename or after a `drop_store`, that
 deleted rows of the wrong store: those of `idents` which
 [1.18.0 had moved](#idents-moved-by-1180-and-earlier-415). A transaction that uses such an
@@ -911,7 +962,7 @@ SELECT t('acme', '[{:db/ident :color/red}]');
 The ident then names the entity that has it by its `:db/ident` datom. What was written to
 the entity to which 1.18.0 had moved the ident is still there. To merge the two, insert the
 rows from a backup of `mentat_acme.idents` made before the update instead, and run
-`mentat.repair_moved_idents('acme')`.
+`SELECT mentat.repair_moved_idents('acme', false)`. Without the `false` it is a dry run.
 
 ## 10. Upgrading to 1.23.0
 
@@ -983,4 +1034,17 @@ From 1.18.0 it first waits in the same way for the locks of
 stores' tables` if a transaction that read or wrote a store stays open. Writers can go on:
 with 2 to 24 of them that never paused, it took 0.2 to 0.7 s, and the longest write 0.2 s.
 Reads and writes then wait until it ends, and it builds indexes: on a big store, plan a
-maintenance window.
+maintenance window. A long autovacuum of a store's table keeps it out as well.
+
+**From 1.17.2 or earlier, beside writers, update in two statements**, each in its own
+transaction:
+
+```sql
+ALTER EXTENSION pg_mentat UPDATE TO '1.18.0';
+ALTER EXTENSION pg_mentat UPDATE;
+```
+
+In one statement, the step to 1.18.0 takes locks that the next step can't let go of. If a
+writer waits for one of them and holds another, neither gets on. Then all writers wait for
+2 s, and the update fails with SQLSTATE 55P03 and a hint to use two statements, and changes
+nothing.

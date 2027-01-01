@@ -102,10 +102,10 @@ hold `MAINTAIN` on it (`GRANT MAINTAIN ON mentat_acme.<view> TO acme_app`).
 Otherwise every `t()` fails with `permission denied for materialized view`.
 A role that runs `rename_store` or `drop_store` also needs `UPDATE` and
 `DELETE` on `mentat.subscriptions` and `mentat.materialized_views`. One that
-excises needs `INSERT` on `mentat.excision_log`, and one that runs
-`mentat.repair_tx_order` or `mentat.rebuild_current_projection` needs `SELECT`
-on it (since 1.23.0). The installing role of a trusted install has all of
-these.
+excises needs `INSERT` on `mentat.excision_log` and `USAGE` on the sequence
+`mentat.excision_log_id_seq`, and one that runs `mentat.repair_tx_order` or
+`mentat.rebuild_current_projection` needs `SELECT` on the table (since 1.23.0).
+The installing role of a trusted install has all of these.
 
 ### Upgrading from 1.17
 
