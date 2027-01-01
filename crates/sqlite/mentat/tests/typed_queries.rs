@@ -9,8 +9,8 @@
 // specific language governing permissions and limitations under the License.
 
 //! Queries whose answer depends on the type or the scope of a variable: values of different types
-//! that SQL takes for equal, fulltext values in the log, variables local to an `or-join` or
-//! `not-join`, and constants.
+//! that SQL takes for equal, fulltext values in the log, variables local to an `or-join`, a
+//! `not-join` or a rule, and constants.
 
 use mentat::{Binding, QueryInputs, QueryResults, Queryable, Store, TypedValue, Variable};
 
@@ -262,6 +262,47 @@ fn or_join_and_not_join_variables_are_local() {
         "[:find [?i ...] :where [?e :v/id ?i] (not (not-join [?e] [?e :v/s ?s]))]",
         &["one"],
     );
+}
+
+/// ?v is an id in the query and something else in the rule, in every place a clause can have one.
+#[test]
+fn rule_variables_are_local() {
+    let s = setup();
+    for (body, want) in [
+        ("[(ground 5) ?v] [?f :v/l ?v]", &["five"][..]),
+        ("[(ground [5 6]) [?v ...]] [?f :v/l ?v]", &["five"]),
+        ("[(ground [5 6]) [?v _]] [?f :v/l ?v]", &["five"]),
+        ("[(ground [[5 6]]) [[?v _]]] [?f :v/l ?v]", &["five"]),
+        (
+            "[?f :v/id _] [(get-else $ ?f :v/s \"none\") ?v] [(like ?v \"n%\")]",
+            &["five"],
+        ),
+        ("[?f _ ?v] [(type ?v :db.type/keyword)]", &["one"]),
+        ("[?f :v/l ?v] (or-join [?v] [_ :v/l2 ?v])", &["one"]),
+        ("[?f :v/l ?v] (not-join [?v] [_ :v/l2 ?v])", &["five"]),
+        ("[?f :v/l _ _ ?v]", &["five", "one"]),
+    ] {
+        let query =
+            format!("[:find [?v ...] :rules [[(r ?f) {body}]] :where [?e :v/id ?v] (r ?e)]");
+        expect(&s, &query, want);
+    }
+    // ?x is one variable for both, and the ?a in the join is neither.
+    expect(
+        &s,
+        "[:find [?i ...] :rules [[(r ?a ?b) [?a :v/id _] (or-join [?b] [?a :v/r ?b])]]
+          :where [?x :v/id ?i] (r ?x ?x)]",
+        &["one"],
+    );
+    // A rule for two equal variables found every pair.
+    let same = |args: &str| {
+        format!(
+            "[:find [?i ...] :rules [[(r ?a ?a) [?a :v/l2 _]]]
+              :where [?x :v/id ?i] [?y :v/id _] (r {args})]"
+        )
+    };
+    expect(&s, &same("?x ?x"), &["one"]);
+    let e = s.q_once(&same("?x ?y"), None).unwrap_err().to_string();
+    assert!(e.contains("?a var in a rule head is duplicated"), "{e}");
 }
 
 /// A variable of a `not-join` or `or-join` that only a nested one mentions, as a variable of its
@@ -701,7 +742,7 @@ fn many_texts_in_one_query() {
         // As a relation input beside another text.
         let relation: Vec<Vec<TypedValue>> = pairs
             .iter()
-            .map(|pair| pair.iter().map(|t| TypedValue::typed_string(t)).collect())
+            .map(|pair| pair.iter().map(TypedValue::typed_string).collect())
             .collect();
         let id =
             QueryInputs::with_value_sequence(vec![(var("?id"), TypedValue::typed_string("one"))]);

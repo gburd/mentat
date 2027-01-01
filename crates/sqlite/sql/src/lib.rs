@@ -303,7 +303,7 @@ mod tests {
         let mut s = SQLiteQueryBuilder::new();
         let mut want = vec![];
         for i in 0..25 {
-            let text = TypedValue::typed_string(&format!("text {i}"));
+            let text = TypedValue::typed_string(format!("text {i}"));
             let keyword = TypedValue::typed_ns_keyword("a", format!("k{i}"));
             // The first text again: it keeps its name.
             for v in [&text, &keyword, &TypedValue::typed_string("text 0")] {

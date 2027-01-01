@@ -36,9 +36,10 @@ use mentat_core::{parse_query, CachedAttributes, SQLValueTypeSet, Schema};
 use mentat_core::counter::RcCounter;
 
 use edn::query::{
-    Element, FindSpec, FnArg, Limit, NotJoin, Offset, OrJoin, OrWhereClause, Order, ParsedQuery,
-    Pattern, PatternNonValuePlace, PatternValuePlace, PlainSymbol, Predicate, Rule, RuleInvocation,
-    SrcVar, Variable, WhereClause, WhereFn,
+    Binding, Element, FindSpec, FnArg, Limit, NotJoin, Offset, OrJoin, OrWhereClause, Order,
+    ParsedQuery, Pattern, PatternNonValuePlace, PatternValuePlace, PlainSymbol, Predicate, Rule,
+    RuleInvocation, SrcVar, TypeAnnotation, UnifyVars, Variable, VariableOrPlaceholder,
+    WhereClause, WhereFn,
 };
 
 use query_algebrizer_traits::errors::{AlgebrizerError, Result};
@@ -613,26 +614,24 @@ fn expand_invocation(
         ));
     }
 
-    // Build substitution: every variable in the body maps to a fresh gensym,
-    // except head params, which map to the corresponding invocation arg.
-    let mut subst: BTreeMap<Variable, Variable> = BTreeMap::new();
+    // Head params map to the corresponding invocation arg. `sv` maps every
+    // other variable in the body to a fresh gensym when it meets it.
+    let mut subst = Names::new();
     for (p, a) in params.iter().zip(args.iter()) {
-        subst.insert(p.clone(), a.clone());
-    }
-    // Rename any remaining body-local variable to a gensym.
-    let mut body_vars: BTreeSet<Variable> = BTreeSet::new();
-    for c in &clause.body {
-        collect_clause_vars(c, &mut body_vars);
-    }
-    for v in body_vars {
-        subst.entry(v.clone()).or_insert_with(|| gensym(v.as_str()));
+        // `(r ?a ?a)` says that two args are equal, which a name can't.
+        if subst.insert(p.clone(), a.clone()).is_some_and(|b| b != *a) {
+            bail!(AlgebrizerError::DuplicateVariableError(
+                p.name(),
+                "in a rule head"
+            ));
+        }
     }
 
     // Apply substitution and recursively expand (in case the body itself
     // invokes other, non-recursive rules).
     let mut out = Vec::with_capacity(clause.body.len());
     for c in &clause.body {
-        let renamed = subst_clause(c.clone(), &subst);
+        let renamed = subst_clause(c.clone(), &mut subst);
         out.extend(expand_clause(renamed, rules, depth + 1)?);
     }
     Ok(out)
@@ -681,135 +680,162 @@ fn clause_references_rule(c: &WhereClause, name: &PlainSymbol) -> bool {
     }
 }
 
-// --- variable collection + substitution over the clause AST ---
+// --- substitution over the clause AST ---
+//
+// These take structs apart in full (an `OrJoin` has a private field) and name every variant, so that
+// a new one that can hold a variable doesn't compile until it is handled here.
 
-fn collect_clause_vars(c: &WhereClause, acc: &mut BTreeSet<Variable>) {
-    match c {
-        WhereClause::Pattern(p) => {
-            collect_nv(&p.entity, acc);
-            collect_nv(&p.attribute, acc);
-            collect_v(&p.value, acc);
-            collect_nv(&p.tx, acc);
-        }
-        WhereClause::Pred(p) => {
-            for a in &p.args {
-                if let FnArg::Variable(v) = a {
-                    acc.insert(v.clone());
-                }
-            }
-        }
-        WhereClause::WhereFn(f) => {
-            for a in &f.args {
-                if let FnArg::Variable(v) = a {
-                    acc.insert(v.clone());
-                }
-            }
-        }
-        WhereClause::RuleExpr(inv) => {
-            for a in &inv.args {
-                if let FnArg::Variable(v) = a {
-                    acc.insert(v.clone());
-                }
-            }
-        }
-        WhereClause::OrJoin(o) => {
-            for owc in &o.clauses {
-                match owc {
-                    OrWhereClause::Clause(c) => collect_clause_vars(c, acc),
-                    OrWhereClause::And(cs) => cs.iter().for_each(|c| collect_clause_vars(c, acc)),
-                }
-            }
-        }
-        WhereClause::NotJoin(n) => n.clauses.iter().for_each(|c| collect_clause_vars(c, acc)),
-        WhereClause::TypeAnnotation(_) => {}
-    }
+/// What the variables of a rule body are called in the query.
+type Names = BTreeMap<Variable, Variable>;
+
+/// The name for `v`.  One that isn't in `subst` yet is local to the body, and gets a new name.
+fn sv(v: &Variable, subst: &mut Names) -> Variable {
+    subst
+        .entry(v.clone())
+        .or_insert_with(|| gensym(v.as_str()))
+        .clone()
 }
 
-fn collect_nv(p: &PatternNonValuePlace, acc: &mut BTreeSet<Variable>) {
-    if let PatternNonValuePlace::Variable(v) = p {
-        acc.insert(v.clone());
-    }
-}
-
-fn collect_v(p: &PatternValuePlace, acc: &mut BTreeSet<Variable>) {
-    if let PatternValuePlace::Variable(v) = p {
-        acc.insert(v.clone());
-    }
-}
-
-fn sv(v: &Variable, subst: &BTreeMap<Variable, Variable>) -> Variable {
-    subst.get(v).cloned().unwrap_or_else(|| v.clone())
-}
-
-fn subst_nv(p: PatternNonValuePlace, subst: &BTreeMap<Variable, Variable>) -> PatternNonValuePlace {
+fn subst_nv(p: PatternNonValuePlace, subst: &mut Names) -> PatternNonValuePlace {
     match p {
         PatternNonValuePlace::Variable(v) => PatternNonValuePlace::Variable(sv(&v, subst)),
-        other => other,
+        PatternNonValuePlace::Placeholder
+        | PatternNonValuePlace::Entid(_)
+        | PatternNonValuePlace::Ident(_) => p,
     }
 }
 
-fn subst_v(p: PatternValuePlace, subst: &BTreeMap<Variable, Variable>) -> PatternValuePlace {
+fn subst_v(p: PatternValuePlace, subst: &mut Names) -> PatternValuePlace {
     match p {
         PatternValuePlace::Variable(v) => PatternValuePlace::Variable(sv(&v, subst)),
-        other => other,
+        PatternValuePlace::Placeholder
+        | PatternValuePlace::EntidOrInteger(_)
+        | PatternValuePlace::IdentOrKeyword(_)
+        | PatternValuePlace::Constant(_) => p,
     }
 }
 
-fn subst_fnarg(a: FnArg, subst: &BTreeMap<Variable, Variable>) -> FnArg {
-    match a {
-        FnArg::Variable(v) => FnArg::Variable(sv(&v, subst)),
-        FnArg::Vector(xs) => FnArg::Vector(xs.into_iter().map(|x| subst_fnarg(x, subst)).collect()),
-        other => other,
+fn subst_args(args: Vec<FnArg>, subst: &mut Names) -> Vec<FnArg> {
+    args.into_iter()
+        .map(|a| match a {
+            FnArg::Variable(v) => FnArg::Variable(sv(&v, subst)),
+            FnArg::Vector(xs) => FnArg::Vector(subst_args(xs, subst)),
+            FnArg::SrcVar(_)
+            | FnArg::EntidOrInteger(_)
+            | FnArg::IdentOrKeyword(_)
+            | FnArg::Constant(_) => a,
+        })
+        .collect()
+}
+
+fn subst_binding(binding: Binding, subst: &mut Names) -> Binding {
+    let mut places = |places: Vec<VariableOrPlaceholder>| {
+        places
+            .into_iter()
+            .map(|p| match p {
+                VariableOrPlaceholder::Variable(v) => {
+                    VariableOrPlaceholder::Variable(sv(&v, subst))
+                }
+                VariableOrPlaceholder::Placeholder => p,
+            })
+            .collect()
+    };
+    match binding {
+        Binding::BindRel(vs) => Binding::BindRel(places(vs)),
+        Binding::BindTuple(vs) => Binding::BindTuple(places(vs)),
+        Binding::BindScalar(v) => Binding::BindScalar(sv(&v, subst)),
+        Binding::BindColl(v) => Binding::BindColl(sv(&v, subst)),
     }
 }
 
-fn subst_clause(c: WhereClause, subst: &BTreeMap<Variable, Variable>) -> WhereClause {
+/// The join list of an `or-join` or `not-join`, and the names for its clauses if they aren't `subst`.
+fn subst_join_list(unify_vars: UnifyVars, subst: &mut Names) -> (UnifyVars, Option<Names>) {
+    match unify_vars {
+        UnifyVars::Implicit => (UnifyVars::Implicit, None),
+        UnifyVars::Explicit(vars) => {
+            let listed: BTreeSet<Variable> = vars.iter().map(|v| sv(v, subst)).collect();
+            // A head param that isn't in the list is another variable in the clauses, and needs
+            // another name there if the rule is invoked with one variable for it and a listed one.
+            let mut own = subst.clone();
+            own.retain(|v, name| vars.contains(v) || !listed.contains(name));
+            (UnifyVars::Explicit(listed), Some(own))
+        }
+    }
+}
+
+fn subst_clauses(clauses: Vec<WhereClause>, subst: &mut Names) -> Vec<WhereClause> {
+    clauses
+        .into_iter()
+        .map(|c| subst_clause(c, subst))
+        .collect()
+}
+
+fn subst_clause(c: WhereClause, subst: &mut Names) -> WhereClause {
     match c {
-        WhereClause::Pattern(p) => WhereClause::Pattern(Pattern {
-            source: p.source,
-            entity: subst_nv(p.entity, subst),
-            attribute: subst_nv(p.attribute, subst),
-            value: subst_v(p.value, subst),
-            tx: subst_nv(p.tx, subst),
-            added: subst_nv(p.added, subst),
+        WhereClause::Pattern(Pattern {
+            source,
+            entity,
+            attribute,
+            value,
+            tx,
+            added,
+        }) => WhereClause::Pattern(Pattern {
+            source,
+            entity: subst_nv(entity, subst),
+            attribute: subst_nv(attribute, subst),
+            value: subst_v(value, subst),
+            tx: subst_nv(tx, subst),
+            added: subst_nv(added, subst),
         }),
-        WhereClause::Pred(p) => WhereClause::Pred(Predicate {
-            operator: p.operator,
-            args: p.args.into_iter().map(|a| subst_fnarg(a, subst)).collect(),
+        WhereClause::Pred(Predicate { operator, args }) => WhereClause::Pred(Predicate {
+            operator,
+            args: subst_args(args, subst),
         }),
-        WhereClause::WhereFn(f) => WhereClause::WhereFn(WhereFn {
-            operator: f.operator,
-            args: f.args.into_iter().map(|a| subst_fnarg(a, subst)).collect(),
-            binding: f.binding,
+        WhereClause::WhereFn(WhereFn {
+            operator,
+            args,
+            binding,
+        }) => WhereClause::WhereFn(WhereFn {
+            operator,
+            args: subst_args(args, subst),
+            binding: subst_binding(binding, subst),
         }),
-        WhereClause::RuleExpr(inv) => WhereClause::RuleExpr(RuleInvocation {
-            name: inv.name,
-            args: inv
-                .args
-                .into_iter()
-                .map(|a| subst_fnarg(a, subst))
-                .collect(),
-        }),
-        WhereClause::OrJoin(o) => {
-            let clauses = o
-                .clauses
+        WhereClause::RuleExpr(RuleInvocation { name, args }) => {
+            WhereClause::RuleExpr(RuleInvocation {
+                name,
+                args: subst_args(args, subst),
+            })
+        }
+        WhereClause::OrJoin(OrJoin {
+            unify_vars,
+            clauses,
+            ..
+        }) => {
+            let (unify_vars, mut own) = subst_join_list(unify_vars, subst);
+            let subst = own.as_mut().unwrap_or(subst);
+            let clauses = clauses
                 .into_iter()
                 .map(|owc| match owc {
                     OrWhereClause::Clause(c) => OrWhereClause::Clause(subst_clause(c, subst)),
-                    OrWhereClause::And(cs) => {
-                        OrWhereClause::And(cs.into_iter().map(|c| subst_clause(c, subst)).collect())
-                    }
+                    OrWhereClause::And(cs) => OrWhereClause::And(subst_clauses(cs, subst)),
                 })
                 .collect();
-            WhereClause::OrJoin(OrJoin::new(o.unify_vars, clauses))
+            WhereClause::OrJoin(OrJoin::new(unify_vars, clauses))
         }
-        WhereClause::NotJoin(n) => WhereClause::NotJoin(NotJoin::new(
-            n.unify_vars,
-            n.clauses
-                .into_iter()
-                .map(|c| subst_clause(c, subst))
-                .collect(),
-        )),
-        WhereClause::TypeAnnotation(a) => WhereClause::TypeAnnotation(a),
+        WhereClause::NotJoin(NotJoin {
+            unify_vars,
+            clauses,
+        }) => {
+            let (unify_vars, mut own) = subst_join_list(unify_vars, subst);
+            let clauses = subst_clauses(clauses, own.as_mut().unwrap_or(subst));
+            WhereClause::NotJoin(NotJoin::new(unify_vars, clauses))
+        }
+        WhereClause::TypeAnnotation(TypeAnnotation {
+            value_type,
+            variable,
+        }) => WhereClause::TypeAnnotation(TypeAnnotation {
+            value_type,
+            variable: sv(&variable, subst),
+        }),
     }
 }

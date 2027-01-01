@@ -278,3 +278,36 @@ fn duckdb_matches_sqlite() {
         failures.join("\n")
     );
 }
+
+/// A rule finds what its clauses find in its place.  ?n is a name in the query and something else in
+/// the rule.
+#[test]
+fn rules_match_their_clauses() {
+    let c = Connection::open_in_memory().unwrap();
+    let dc = DuckConn::new(&c);
+    let duck = DuckStore::new(&dc as &dyn SqlConn, "default").unwrap();
+    for tx in TXS {
+        duck.transact(tx).unwrap();
+    }
+    let rows = |q: &str| {
+        let out = duck.q(q, None, None).unwrap_or_else(|e| panic!("{q}: {e}"));
+        norm(out.results)
+    };
+    for body in [
+        "[(ground 25) ?n] [?f :p/age ?n]",
+        "[(ground [25 31]) [?n ...]] [?f :p/age ?n]",
+        "[(ground [25 31]) [?n _]] [?f :p/age ?n]",
+        "[(ground [[25 31]]) [[?n _]]] [?f :p/age ?n]",
+        "[?f :p/name _] [(get-else $ ?f :p/height 0.0) ?n] [(> ?n 1.75)]",
+        "[?f _ ?n] [(type ?n :db.type/uuid)]",
+        "[?f :p/age ?n] (or-join [?n] (and [?g :p/age ?n] [?g :p/alive true]))",
+        "[?f :p/age ?n] (not-join [?n] [?g :p/age ?n] [?g :p/alive true])",
+        "[?f :p/age 30 _ ?n]",
+    ] {
+        let rule = format!("[:find ?n :rules [[(r ?f) {body}]] :where [?e :p/name ?n] (r ?e)]");
+        let clauses = format!("[:find ?m :where [?f :p/name ?m] {body}]");
+        let want = rows(&clauses);
+        assert_ne!(want, "rel []", "{clauses}");
+        assert_eq!(rows(&rule), want, "{rule}");
+    }
+}
