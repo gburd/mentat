@@ -199,6 +199,10 @@ CREATE INDEX IF NOT EXISTS idx_datoms_boolean_new_tx
 -- absolute threshold so vacuum triggers on a constant number of dead
 -- tuples regardless of table size. 50k dead tuples is a reasonable
 -- default; high-throughput deployments can lower it further per table.
+--
+-- ANALYZE is due after 250 changes and 1 % of the rows. With a fixed number, a
+-- value type with few values never got any statistics, and PostgreSQL then joins
+-- by guesswork (functions/limits.rs).
 DO $$
 DECLARE
     t TEXT;
@@ -219,8 +223,8 @@ BEGIN
             'ALTER TABLE mentat.%I SET ('
             || 'autovacuum_vacuum_scale_factor = 0, '
             || 'autovacuum_vacuum_threshold = 50000, '
-            || 'autovacuum_analyze_scale_factor = 0, '
-            || 'autovacuum_analyze_threshold = 50000)',
+            || 'autovacuum_analyze_scale_factor = 0.01, '
+            || 'autovacuum_analyze_threshold = 250)',
             t
         );
     END LOOP;

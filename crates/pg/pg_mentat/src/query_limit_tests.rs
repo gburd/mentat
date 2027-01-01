@@ -445,8 +445,7 @@ mod tests {
 
     /// When nested loops are left out: a table is small and without statistics,
     /// or the joins have no constant to start from. Beside tables with statistics,
-    /// a small one without them is normal, since autovacuum never analyzes it: then
-    /// only if the query joins it with itself.
+    /// only if the query joins two without them, or one with itself.
     #[pg_test]
     fn where_joins_are_guesswork() {
         own_store(1500);
@@ -495,6 +494,14 @@ mod tests {
         entities(1500..1550, |i| format!(":o/a {i} :n/ok true"));
         let tiny = "[:find ?e . :where [?e :o/a 7] [?e :n/ok ?t]]";
         assert!(nested(tiny, "{}"), "the unknown one is tiny");
+        schema(&[("n/rate", "double"), ("n/kind", "keyword")]);
+        entities(2000..3500, |i| {
+            format!(":o/a {i} :n/rate {i}.5 :n/kind :k/a")
+        });
+        let two = "[:find ?r . :where [?e :o/a 7] [?e :n/rate ?r] [?e :n/kind ?k]]";
+        assert!(!nested(two, "{}"), "two unknown");
+        Spi::run("ANALYZE mentat_ql_s.current_keyword").expect("analyze");
+        assert!(nested(two, "{}"), "one of the two known");
     }
 
     /// A session does not keep the plan of a query that it made while the store

@@ -424,6 +424,63 @@ pub(crate) mod tests {
         finish("mentat_ul_iso");
     }
 
+    /// The update makes autovacuum analyze small tables too, in every store. It leaves
+    /// settings that somebody chose, and a table that is being vacuumed, which it names.
+    #[pg_test]
+    fn the_upgrade_lets_autovacuum_analyze_small_tables() {
+        if !setup("mentat_ul_analyze") {
+            return;
+        }
+        const SCRIPT: &str = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
+        let start = SCRIPT.find("DO $analyze$").expect("block");
+        let end = SCRIPT[start..].find("$analyze$;").unwrap() + start + "$analyze$;".len();
+        let block = &SCRIPT[start..end];
+        let settings = "SELECT string_agg(o, ' ' ORDER BY n.nspname, c.relname, o) \
+              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace, unnest(c.reloptions) o \
+             WHERE c.relkind = 'r' AND n.nspname IN ('mentat', 'mentat_lk_named') \
+               AND c.relname ~ '^(current|datoms)_' AND o LIKE 'autovacuum_analyze%'";
+        let fresh = get("up", settings);
+        assert_eq!(fresh.matches("threshold=250").count(), 36, "{fresh}");
+        for s in ["mentat", "mentat_lk_named"] {
+            for (tables, old) in [("current_%", 10000), ("datoms_%_new", 50000)] {
+                on(
+                    "up",
+                    &format!(
+                        "DO $d$ DECLARE t regclass; BEGIN FOR t IN SELECT oid FROM pg_class \
+                           WHERE relnamespace = '{s}'::regnamespace AND relkind = 'r' \
+                             AND relname LIKE '{tables}' LOOP \
+                           EXECUTE format('ALTER TABLE %s SET (autovacuum_analyze_scale_factor = 0, \
+                             autovacuum_analyze_threshold = {old})', t); END LOOP; END $d$"
+                    ),
+                );
+            }
+        }
+        on(
+            "up",
+            "ALTER TABLE mentat.current_text SET (autovacuum_analyze_threshold = 77)",
+        );
+        on("rd", "BEGIN");
+        on(
+            "rd",
+            "LOCK TABLE mentat_lk_named.current_ref IN SHARE UPDATE EXCLUSIVE MODE",
+        );
+        let named = capture("up", &block.replace("RAISE WARNING", "RAISE EXCEPTION"));
+        assert!(
+            named.ends_with(
+                "Run this later: ALTER TABLE mentat_lk_named.current_ref SET \
+                 (autovacuum_analyze_scale_factor = 0.01, autovacuum_analyze_threshold = 250);"
+            ),
+            "{named}"
+        );
+        on("rd", "ROLLBACK");
+        on("up", block);
+        let now = get("up", settings);
+        assert_eq!(now.matches("threshold=250").count(), 35, "{now}");
+        assert_eq!(now.matches("threshold=77").count(), 1, "{now}");
+        assert_eq!(get("up", "current_setting('lock_timeout')"), "0");
+        finish("mentat_ul_analyze");
+    }
+
     /// CACHE of the two stores' transaction id sequences.
     fn caches() -> String {
         get(

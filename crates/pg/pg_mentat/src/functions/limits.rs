@@ -234,13 +234,13 @@ impl Reads {
     /// good as an index lookup for each row. In larger tables it finds the
     /// lookups, if there is a constant to start from and it tries all orders.
     ///
-    /// Autovacuum never analyzes a small table, so one without statistics beside
-    /// ones that have them is normal. Those find the lookups too, unless the query
-    /// joins it with itself.
+    /// A table can lack statistics beside ones that have them: it has too few rows
+    /// for autovacuum, or is new. PostgreSQL finds the lookups then too, unless the
+    /// query joins two such tables, or one with itself.
     fn estimates_are_blind(&self) -> bool {
         let (mut smallest, mut largest) = (f64::INFINITY, 0.0f64);
         let mut some_known = false;
-        let mut joins_itself = false;
+        let mut unknown_reads = 0;
         for (table, reads) in &self.tables {
             let Some(table) = Table::find(&self.schema, table) else {
                 return false;
@@ -252,11 +252,11 @@ impl Reads {
             if table.statistics(c"a").is_some() {
                 some_known = true;
             } else if pages >= TINY_TABLE {
-                joins_itself |= *reads > 1;
+                unknown_reads += reads;
                 smallest = smallest.min(rows);
             }
         }
-        if smallest.is_infinite() || (some_known && !joins_itself) {
+        if smallest.is_infinite() || (some_known && unknown_reads < 2) {
             return false;
         }
         let share = EQUAL * EQUAL * if self.as_of { BELOW } else { 1.0 };

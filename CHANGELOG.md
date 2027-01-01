@@ -32,8 +32,6 @@ The manual has the details: [Upgrading to 1.23.0](docs/src/operations.md#10-upgr
   other roles, and entities that need a look.
 - There is no way back to 1.22.0 except a backup.  Replicas that read `mentat.edn`
   columns need the new library before the primary writes with it.
-- Run `ANALYZE` once on a small store.  Autovacuum analyzes a table of current values
-  only after 10,000 changes.
 - mentatd: update the extension first.  mentatd 1.23 refuses to work with an older one.
 - Docker: the image of the root `Dockerfile` needs `POSTGRES_PASSWORD` now.  A data
   directory that the old image made still lets everybody in: change `trust` to
@@ -161,6 +159,9 @@ aren't affected.
 - `mentat.query_timeout_ms` stops queries and pulls.  It had no effect.
 - Queries on data that is newer than the last `ANALYZE`, or was never analyzed, no longer
   take minutes: of 266 kinds of query, 50 that didn't end within 10 s on such data do now.
+- Autovacuum analyzes small stores.  It waited for 10,000 changes of a table of current
+  values, and 50,000 of one of the history, so PostgreSQL planned queries on small ones
+  by guesswork.  The update changes that for every store.
 - `mentat_index_health()`, `mentat_storage_stats()`, and `mentat_slow_queries()` failed or
   left rows out.
 - The short names (`mentat.q`, `mentat.t`, ...) work when the extension isn't in `public`,

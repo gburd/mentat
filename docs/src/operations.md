@@ -95,6 +95,9 @@ autovacuum_analyze_scale_factor = 0
 autovacuum_analyze_threshold    = 50000
 ```
 
+Since 1.23.0 the analyze settings of the `datoms_*_new` and `current_*` tables are 0.01 and
+250, so that small tables get statistics too.
+
 Scale-factor 0 + a fixed 50k-dead-tuple threshold means autovacuum
 fires on a **constant** amount of dead tuples regardless of table size.
 High-churn deployments can lower the threshold further per table:
@@ -1045,8 +1048,6 @@ fails:
 3. Run `ALTER EXTENSION pg_mentat UPDATE`.
 4. If you have subscriptions or `on_write` views, run
    `SELECT mentat.restore_triggers();` ([SQL functions](sql-functions.md)).
-5. Run `ANALYZE` if the store is small: autovacuum analyzes a table of current values only
-   after 10,000 changes.
 
 **A session that still has the old library after the update** can read, and every
 function that writes fails there with SQLSTATE 42883 and PostgreSQL's own message:
