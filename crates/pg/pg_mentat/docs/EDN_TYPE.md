@@ -32,11 +32,21 @@ The type is stored internally as a serialized EDN value. All functions that oper
 
 ### Values stored before 1.23.0
 
-Up to 1.22.0 the type stored strings without escaping the quotes in them.  1.23.0 reads such values, and changes nothing in the table.  A value can fit more than one reading if it has several strings with quotes, such as `"a" b" "c"`.  Then one is chosen, and each query that reads the value reports a warning, "a mentat.edn value stored before 1.23.0 can be read in more than one way", with the reading in its DETAIL.  Compare it with the source of the data.  To keep the reading and end the warning, store the value again:
+Up to 1.22.0 the type stored strings without escaping the quotes in them.  1.23.0 reads such values, and changes nothing in the table.  A value can fit more than one reading if it has several strings with quotes, such as `"a" b" "c"`.  Then one is chosen, and it can be the wrong one.  This query lists the rows of a table for which that is so, with the reading that is chosen:
 
 ```sql
-UPDATE docs SET d = d::text::mentat.edn;
+SELECT id, d FROM docs WHERE mentat.edn_is_uncertain(d);
 ```
+
+Compare them with the source of the data.  Most of them are read correctly: two sizes in inches, such as `"5""` and `"6""`, are enough for a second reading.  To keep the readings, store the values again:
+
+```sql
+UPDATE docs SET d = d::text::mentat.edn WHERE mentat.edn_is_uncertain(d);
+```
+
+A few values can't be read in any way.  They are shown as a string that holds the stored text, and `mentat.edn_is_uncertain` is true for them too.
+
+A session gets one warning, at the first such value that it reads: "a mentat.edn value stored before 1.23.0 can be read in more than one way".  The workers of a parallel query don't report any.  So a missing warning doesn't mean that a table has no such values; the query above does.
 
 ---
 
@@ -394,3 +404,4 @@ SELECT ('[' || repeat('[', 101) || repeat(']', 101) || ']')::edn;
 | `edn_contains` | `(edn, edn) -> bool` | Membership test |
 | `edn_keys` | `(edn) -> edn` | Map keys as vector |
 | `edn_values` | `(edn) -> edn` | Map values as vector |
+| `mentat.edn_is_uncertain` | `(edn) -> bool` | [Stored before 1.23.0](#values-stored-before-1230) and has more than one reading |

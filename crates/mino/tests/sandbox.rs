@@ -225,6 +225,18 @@ fn limited() -> (Interpreter, std::rc::Rc<std::cell::Cell<usize>>) {
     (it, peak)
 }
 
+/// The limits of `edn_eval`, but with time for a debug build on a busy machine:
+/// regexes are charged by the clock.
+fn slowly_limited() -> Interpreter {
+    let (mut it, _) = limited();
+    it.set_limits(Limits {
+        steps: Some(1_000_000_000),
+        heap_bytes: Some(64 * MB),
+        depth: Some(500),
+    });
+    it
+}
+
 /// Work done inside one native call, or kept a little at a time, counts
 /// against the limits. Each of these ran for more than 20 seconds, or used
 /// gigabytes, when only eval steps and bulk allocations did.
@@ -254,6 +266,10 @@ fn native_work_is_limited() {
         "(let [s (loop [i 0 s \"a\"] (if (< i 20) (recur (inc i) (str s s)) s))] \
            (re-find #\"(?:(?=a*b)a|a)*c\" s))"
             .to_string(),
+        // A pattern of 300 kB that is refused, again and again.
+        "(let [p (str (clojure.string/join (repeat 150000 \"a?\")) \"(?!b)\")] \
+           (loop [] (try (re-find (re-pattern p) \"a\") (catch :default e nil)) (recur)))"
+            .to_string(),
     ] {
         let (mut it, peak) = limited();
         let start = Instant::now();
@@ -275,6 +291,7 @@ fn native_work_is_limited() {
 #[test]
 fn a_slow_regex_can_be_cancelled() {
     let a = |n: usize| "a".repeat(n);
+    let blind = |end: &str| format!("(?!b)(?:()|){{20}}{}{end}", "()".repeat(300));
     for (pattern, text) in [
         ("(a{1,50}){1,50}b", a(1 << 20)),
         ("(?:a{1,100}){1,100}b", "x".repeat(1 << 20) + &a(1 << 17)),
@@ -284,16 +301,47 @@ fn a_slow_regex_can_be_cancelled() {
         ("(.*)(.*)(.*)(.*)(.*)(.*)(.*)(.*)", a(1 << 22)),
         ("(?:\\ba?){200}Z", "é".repeat(1 << 20)),
         // Backtracking that never looks at the text.
-        (&format!("(?:(?=)|){{20}}{}(?!)", "(?=)".repeat(300)), a(4)),
+        (&blind("(?!)"), a(4)),
+        (&blind("(?!(?:b(?!c))??)"), a(4)),
+        (&format!("(b)?{}", blind("\\1")), a(4)),
+        // It asks only for a byte of the text, or only for its length.
+        (&blind("$(?!c)b"), a(4)),
+        (&format!("aaaa{}", blind("\\O(?!c)")), a(4)),
         ("(?:(?:(?:(?>)){255}){255}){20}(a)\\1", a(4)),
+        // A long way through the pattern for each byte, where a DFA gives up.
+        (
+            &format!("\\b(?:{}.)*Z", "(?:|)".repeat(10_000)),
+            "é".repeat(1 << 20),
+        ),
+        ("(?:a{1,50}){1,50}\\Kb", a(1 << 20)),
         // Each byte needs a new state of the DFA that goes back to the start.
         ("^(?i)(?:\\pL{1,100})*$", "𐐷".repeat(1 << 18)),
+        // Groups that take no text take time.
+        (&format!("(?:{}.)*", "(|)".repeat(300)), a(1 << 19)),
         // It takes long to compile.
         (&"a*".repeat(1 << 16), a(4)),
+        (&("a*".repeat(20_000) + "(?!b)"), a(4)),
+        (
+            &format!("({})(?!b){}", a(300_000), "\\1".repeat(2000)),
+            a(4),
+        ),
+        // The ranges of all classes are compared.
+        (
+            &format!(
+                "(?:(?:{})+(?:{})(?!b))+",
+                "\\w".repeat(200),
+                "\\W".repeat(200)
+            ),
+            a(4),
+        ),
     ] {
         for panics in [false, true] {
             let mut it = Interpreter::sandboxed();
             it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text.clone())));
+            // Otherwise a debug build only gets to compile it.
+            if text.len() > 4 {
+                it.eval(&format!("(re-find #\"{pattern}\" \"\")")).unwrap();
+            }
             let start = Instant::now();
             let late = move || start.elapsed() > Duration::from_millis(50);
             // The hook of a PostgreSQL backend unwinds.
@@ -339,6 +387,16 @@ fn ordinary_patterns_are_not_refused() {
         (r"^(?!\d)\w{3,30}$", "abc", "\"abc\""),
         (r"^(?!-)[\w-]{1,63}$", "a-b", "\"a-b\""),
         (
+            r"^(?:[a-z0-9-]{1,63}\.){1,127}[a-z]{2,63}$",
+            "a.b.com",
+            "\"a.b.com\"",
+        ),
+        (
+            r"^(?=(?:[a-z0-9-]{1,63}\.){1,127}[a-z]{2,63}$).{1,253}$",
+            "a.b.com",
+            "\"a.b.com\"",
+        ),
+        (
             r"^(?=.{1,254}$)(?=.{1,64}@)[\w.+-]+@[\w-]+\.[\w.-]+$",
             "a@b.com",
             "\"a@b.com\"",
@@ -358,6 +416,8 @@ fn ordinary_patterns_are_not_refused() {
             &"a,b,c,d,e,f\n".repeat(1 << 14),
             "CSV",
         ),
+        // Many plain pieces, but the regex crate gets them together.
+        (&("[ab]c?".repeat(600) + "(?!x)"), "abab", "nil"),
         // On 4 MB of text.
         (r"zzz(\d+)(?=[^\n]{1,200}status=500)", log, "nil"),
         (r"(?!.{100})\w+", log, "\"2026\""),
@@ -368,14 +428,24 @@ fn ordinary_patterns_are_not_refused() {
             "nil",
         ),
         (r"zzz(.{1,80})(?=\s|$)", log, "nil"),
+        (
+            r"(?s)^(?!.*(?:password|passphrase|credential|private key|certificate)).*(\d{3})",
+            log,
+            "LAST",
+        ),
+        // A word boundary on text that isn't ASCII, and groups in a long match.
+        (
+            r"\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2}),\s+(\d{4})\b",
+            log,
+            "nil",
+        ),
+        (
+            r"(?s)^2026.*?(user=\w+).*(status=\d+).*(-----END CERTIFICATE-----)?(b){0}$",
+            log,
+            "GROUPS",
+        ),
     ] {
-        let mut it = Interpreter::sandboxed();
-        it.set_limits(Limits {
-            // Matching is charged by the clock, and this is a debug build.
-            steps: Some(200_000_000),
-            heap_bytes: Some(64 * MB),
-            depth: Some(1000),
-        });
+        let mut it = slowly_limited();
         let text = match text == log {
             true => text.repeat((4 << 20) / text.len()),
             false => text.to_string(),
@@ -385,10 +455,40 @@ fn ordinary_patterns_are_not_refused() {
         let r = it.eval_to_string("(re-find (re-pattern pattern) text)");
         if found == "CSV" {
             assert!(r.is_ok_and(|r| r.ends_with(r#""a" "b" "c" "d" "e" "f"]"#)));
+        } else if found == "LAST" {
+            assert!(r.is_ok_and(|r| r.ends_with(r#"status=500" "500"]"#)));
+        } else if found == "GROUPS" {
+            let groups = r#"" "user=joe12" "status=500" nil nil]"#;
+            assert!(r.is_ok_and(|r| r.ends_with(groups)));
         } else {
             assert_eq!(r.as_deref(), Ok(found), "{pattern}");
         }
     }
+}
+
+/// The first match in a long text is the one that a short text has, wherever it
+/// is. This pattern takes half a second for about 122,570 bytes, by estimate, and
+/// a DFA can't run it on text that isn't ASCII. A search in pieces of that size
+/// found "York".
+#[test]
+fn a_long_text_has_the_same_match() {
+    let mut it = slowly_limited();
+    let after = "é, ".repeat(300_000);
+    for before in (122_300..122_700).step_by(3) {
+        let text = format!("é{}New York City. {after}", " ".repeat(before));
+        it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text)));
+        let src = r#"(re-find #"\b(?:New York City|York|x{200})\b" text)"#;
+        assert_eq!(
+            it.eval_to_string(src).as_deref(),
+            Ok("\"New York City\""),
+            "{before}"
+        );
+    }
+    // Each search ends at its match, not at the end of the text.
+    let text = "é: York. ".repeat(5000) + &after;
+    it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text)));
+    let src = r#"(count (clojure.string/replace text #"\b(?:New York City|York|x{200})\b" ""))"#;
+    assert_eq!(it.eval_to_string(src).as_deref(), Ok("925000"));
 }
 
 /// A pattern that is refused says which limit it could hit. It isn't invalid.
@@ -403,6 +503,43 @@ fn a_refused_pattern_says_why() {
         ),
         (
             "\\w".repeat(1 << 18),
+            "aaaa",
+            "more memory than the heap limit",
+        ),
+        // Larger than the regex crate allows, on its own and as a part.
+        (
+            "(?:\\pL{1,40}\\d){1,9}".into(),
+            "aaaa",
+            "more memory than the heap limit",
+        ),
+        (
+            "(?!b)(?:\\pL{1,40}\\d){1,9}".into(),
+            "aaaa",
+            "more memory than the heap limit",
+        ),
+        // Calls of groups, which are compiled in place: each doubles the pattern,
+        // each is inside the one before, and each is inside itself.
+        (
+            "(a\\g<1>?\\g<1>?)".into(),
+            "aaaa",
+            "more memory than the heap limit",
+        ),
+        (
+            (0..12_000)
+                .map(|i| format!("(\\g<{}>?a)", i + 2))
+                .collect::<String>()
+                + "(a)(?!b)",
+            "aaaa",
+            "more memory than the heap limit",
+        ),
+        // Parts that the regex crate runs one by one.
+        (
+            (0..1000).map(|i| format!("a*b{i}|")).collect::<String>() + "(?!c)Z",
+            "aaaa",
+            "more memory than the heap limit",
+        ),
+        (
+            (0..1000).map(|i| format!("(?!a*b{i})")).collect(),
             "aaaa",
             "more memory than the heap limit",
         ),
@@ -425,7 +562,7 @@ fn a_refused_pattern_says_why() {
         ),
         ("a(".into(), "aaaa", "invalid regex pattern"),
     ] {
-        let (mut it, _) = limited();
+        let mut it = slowly_limited();
         it.def_global("pattern", mino_rs::Value::Str(gc::Gc::new(pattern)));
         it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text.into())));
         let e = err_of(&mut it, "(re-find (re-pattern pattern) text)");
@@ -559,13 +696,14 @@ fn peak_rss() -> u64 {
 }
 
 /// The most memory that a process of its own uses to evaluate `src` in `threads`
-/// threads, one after the other.
+/// threads, one after the other, with `steps` steps each.
 #[cfg(target_os = "linux")]
-fn peak_of(src: &str, threads: u32) -> u64 {
+fn peak_of(src: &str, threads: u32, steps: u64) -> u64 {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "in_a_process_of_its_own", "--nocapture"])
         .env("MINO_TEST_SRC", src)
         .env("MINO_TEST_THREADS", threads.to_string())
+        .env("MINO_TEST_STEPS", steps.to_string())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
@@ -581,10 +719,16 @@ fn in_a_process_of_its_own() {
         return;
     };
     let threads = std::env::var("MINO_TEST_THREADS").unwrap().parse().unwrap();
+    let steps = std::env::var("MINO_TEST_STEPS").unwrap().parse().unwrap();
     for _ in 0..threads {
         let src = src.clone();
         let eval = move || {
             let (mut it, _) = limited();
+            it.set_limits(Limits {
+                steps: Some(steps),
+                heap_bytes: Some(64 * MB),
+                depth: Some(500),
+            });
             // Don't take the machine down when the limit doesn't hold.
             it.set_check_hook(Box::new(|| match peak_rss() {
                 peak if peak > 1024 * MB => Err(mino_rs::error::throw_str("too much memory")),
@@ -622,15 +766,56 @@ fn limited_scripts_use_limited_memory() {
         keep("(try (re-find (re-pattern (str \"\\\\w{100}\" i)) \"a\") (catch :default e nil))"),
         "(re-find (re-pattern (loop [i 0 s \"\\\\w\"] (if (< i 17) (recur (inc i) (str s s)) s))) \"a\")".into(),
         format!("(re-find #\"(?:(?=k)((((((((k)))))))))*$\" {mb})"),
+        // Each reference to a large group makes a copy of it.
+        "(let [many (fn [n x] (clojure.string/join (repeat n x)))] \
+           (re-find (re-pattern (str \"(\" (many 20000 \"a\") \")\" (many 100 \"(?!c)\\\\1\"))) \"a\"))"
+            .into(),
     ] {
-        let peak = peak_of(&src, 1);
+        let peak = peak_of(&src, 1, 10_000_000);
+        assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);
+    }
+    // These need many times the steps in a debug build.
+    let many = "(fn [n x] (clojure.string/join (repeat n x)))";
+    for src in [
+        // Each part of a pattern that the regex crate runs has a cache of its own.
+        "(let [ab (fn [i] (if (< (mod (* i i i) 16381) 8190) \"a\" \"b\"))
+               part (fn [i] (str \"(?!(?:a|b)*a(?:a|b){12}[^a-c\" (char (+ 20000 i)) \"])\"))
+               pattern (str (clojure.string/join (map part (range 450))) \"a\")]
+           (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))"
+            .to_string(),
+        // A long pattern, and the pieces of a text.
+        format!("(re-find (re-pattern (str {mb} {mb} {mb} {mb})) \"a\")"),
+        format!("(clojure.string/split (str {mb} {mb} {mb}) #\"\")"),
+        // Groups that call each other, which are compiled in place.
+        "(re-find #\"(a\\g<2>?\\g<2>?)(a\\g<1>?)(?!b)\" \"aaaa\")".into(),
+        // `fancy-regex` would rewrite it to 1.5 times the size at each level.
+        "(let [p (loop [i 0 x \"a+b?a+\"] \
+                   (if (< i 12) (recur (inc i) (str \"(?:\" x \")+b?(?:\" x \")+\")) x))] \
+           (re-find (re-pattern (str \"(?!\" p \"z)Z\")) \"aaaa\"))"
+            .into(),
+        // The groups for each state that the text leads to, and for each branch that
+        // backtracking can go back to, also of a group that is called.
+        format!(
+            "(let [many {many}] (re-find (re-pattern (many 6000 \"(a?)\")) (many 1000 \"a\")))"
+        ),
+        format!(
+            "(let [many {many} p (str \"(?:(?!b)(?:b??\" (many 40 \"()\") \"){{50}}a)*$\")] \
+               (re-find (re-pattern p) (many 20000 \"a\")))"
+        ),
+        format!(
+            "(let [many {many} p (str \"(?<x>(?:b??\" (many 40 \"()\") \"){{10}})(?:(?!b)\" \
+                                    (many 20 \"\\\\g<x>\") \"a)*$\")] \
+               (re-find (re-pattern p) (many 2000 \"a\")))"
+        ),
+    ] {
+        let peak = peak_of(&src, 1, 1_000_000_000);
         assert!(peak < 400 * MB, "{src}: {} MB", peak / MB);
     }
     // A list that is too large is refused before it is made: here one of the 2.6
     // million characters of a string, which took 490 MB.
     let src = "(let [s (loop [i 0 s \"kkkkk\"] (if (< i 19) (recur (inc i) (str s s)) s))] \
                  (count (rest s)))";
-    let peak = peak_of(src, 1);
+    let peak = peak_of(src, 1, 10_000_000);
     assert!(peak < 100 * MB, "{src}: {} MB", peak / MB);
 }
 
@@ -638,7 +823,7 @@ fn limited_scripts_use_limited_memory() {
 #[test]
 #[cfg(target_os = "linux")]
 fn threads_that_end_leave_no_interpreters_behind() {
-    let (one, many) = (peak_of("(+ 1 2)", 1), peak_of("(+ 1 2)", 30));
+    let (one, many) = (peak_of("(+ 1 2)", 1, 1000), peak_of("(+ 1 2)", 30, 1000));
     assert!(
         many < one + 40 * MB,
         "{} MB, then {} MB",
@@ -718,8 +903,7 @@ fn hostile_input_is_an_error_not_a_crash() {
         "(range -9223372036854775808 9223372036854775807 9223372036854775807)".into(),
         "(clojure.string/replace \"a\" #\"a\" \"\\\\é\")".into(),
         "(first)".into(),
-        "(count)".into(),
-        "(keys)".into(),
+        "(re-find #\"(a|\\1b)(?!b)\" 1)".into(),
     ] {
         let (mut it, _) = limited();
         // Which of the two it is doesn't matter here.

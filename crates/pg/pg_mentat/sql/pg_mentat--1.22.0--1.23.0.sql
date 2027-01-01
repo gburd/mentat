@@ -11,6 +11,10 @@ CREATE FUNCTION mentat."edn_hash"("value" mentat.edn) RETURNS INT
 IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c
 AS 'MODULE_PATHNAME', 'edn_hash_wrapper';
 
+CREATE FUNCTION mentat."edn_is_uncertain"("value" mentat.edn) RETURNS bool
+IMMUTABLE STRICT PARALLEL SAFE LANGUAGE c
+AS 'MODULE_PATHNAME', 'edn_is_uncertain_wrapper';
+
 -- `=` and `<>` for mentat.edn, so that `WHERE doc = '{:a 1}'` works.
 --
 -- pgrx creates mentat.= and mentat.<>, which name their commutators and

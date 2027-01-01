@@ -6,6 +6,7 @@ pub mod numeric;
 pub mod reflection;
 pub mod regex;
 mod regex_cost;
+mod regex_vm;
 pub mod stateful;
 pub mod string;
 
