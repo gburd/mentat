@@ -10,6 +10,7 @@ use pgrx::pg_sys;
 use pgrx::pg_sys::panic::{CaughtError, ErrorReport};
 use pgrx::prelude::*;
 use pgrx::PgSqlErrorCode;
+use std::collections::BTreeMap;
 use std::ffi::{c_int, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -201,7 +202,8 @@ impl Drop for Timer {
 /// The tables a query reads and what its joins can start from.
 pub(crate) struct Reads {
     pub(crate) schema: String,
-    pub(crate) tables: Vec<String>,
+    /// How often it reads each.
+    pub(crate) tables: BTreeMap<String, usize>,
     /// With a limit on tx.
     pub(crate) as_of: bool,
     /// It joins patterns without a constant or given value in any of them.
@@ -231,10 +233,15 @@ impl Reads {
     /// same, and nested loops over whole attributes, which take minutes, look as
     /// good as an index lookup for each row. In larger tables it finds the
     /// lookups, if there is a constant to start from and it tries all orders.
+    ///
+    /// Autovacuum never analyzes a small table, so one without statistics beside
+    /// ones that have them is normal. Those find the lookups too, unless the query
+    /// joins it with itself.
     fn estimates_are_blind(&self) -> bool {
         let (mut smallest, mut largest) = (f64::INFINITY, 0.0f64);
         let mut some_known = false;
-        for table in &self.tables {
+        let mut joins_itself = false;
+        for (table, reads) in &self.tables {
             let Some(table) = Table::find(&self.schema, table) else {
                 return false;
             };
@@ -245,10 +252,11 @@ impl Reads {
             if table.statistics(c"a").is_some() {
                 some_known = true;
             } else if pages >= TINY_TABLE {
+                joins_itself |= *reads > 1;
                 smallest = smallest.min(rows);
             }
         }
-        if smallest.is_infinite() {
+        if smallest.is_infinite() || (some_known && !joins_itself) {
             return false;
         }
         let share = EQUAL * EQUAL * if self.as_of { BELOW } else { 1.0 };

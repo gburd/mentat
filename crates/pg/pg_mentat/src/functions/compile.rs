@@ -10,7 +10,7 @@
 use crate::cache::{AttributeInfo, SchemaCache};
 use crate::functions::limits::{Reads, StoreTable};
 use crate::functions::query::TemporalOption;
-use crate::functions::scope::{shown, Joins};
+use crate::functions::scope::{branch, shown, Joins};
 use crate::functions::term::{ColTy, Term, FALSE, TAG};
 use crate::functions::value::{Error, Lit, Scalar, Ty};
 use crate::types::instant::sql_micros_from_instant;
@@ -21,7 +21,7 @@ use edn::query::{
 };
 use pgrx::datum::{DatumWithOid, TimestampWithTimeZone};
 use serde_json::Value as Json;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Microseconds from 1970 to PostgreSQL's epoch, 2000-01-01.
 pub(crate) const PG_EPOCH: i64 = 946_684_800_000_000;
@@ -289,8 +289,8 @@ pub(crate) struct Compiler<'q> {
     range_uses: Vec<(i64, &'static str)>,
     typed_scans: usize,
     union_scans: usize,
-    /// The tables of datoms the statement reads, without the schema.
-    tables_read: std::cell::RefCell<BTreeSet<String>>,
+    /// The tables of datoms the statement reads, without the schema, and how often.
+    tables_read: std::cell::RefCell<BTreeMap<String, usize>>,
     /// For a table and a condition on it, whether PostgreSQL would expect far
     /// too few rows ([`StoreTable`]).
     unknown: std::cell::RefCell<HashMap<String, bool>>,
@@ -420,7 +420,7 @@ impl<'q> Compiler<'q> {
                 .trim_end_matches('.')
                 .trim_matches('"')
                 .to_string(),
-            tables: self.tables_read.borrow().iter().cloned().collect(),
+            tables: self.tables_read.borrow().clone(),
             as_of: self.as_of.is_some(),
             unanchored: self.unanchored,
             wide: self.joins.largest() > JOIN_COLLAPSE_LIMIT,
@@ -535,7 +535,10 @@ impl<'q> Compiler<'q> {
             &[],
         );
         let v = c.params.scalar(value);
+        // What is known of the attribute holds for the next lookup ref too.
+        c.unknown.swap(&self.unknown);
         let datoms = c.datoms(attr.ty, Some(attr.entid), false);
+        c.unknown.swap(&self.unknown);
         let sql = format!("SELECT e FROM ({datoms}) AS t WHERE v = {v} LIMIT 1");
         Ok(crate::functions::query::select_one_i64_ro(
             &sql,
@@ -622,7 +625,7 @@ impl<'q> Compiler<'q> {
             format!(" AND g.tx > {}", average(unknown, p))
         });
         let (a, since) = (a.unwrap_or_default(), since.unwrap_or_default());
-        self.tables_read.borrow_mut().insert(read);
+        *self.tables_read.borrow_mut().entry(read).or_default() += 1;
         if current {
             return format!(
                 "SELECT g.e, g.a, {value}, g.tx, true AS added FROM {prefix}current_{table} AS g \
@@ -801,12 +804,7 @@ impl<'q> Compiler<'q> {
     /// which is not what they are where a value can have any type.
     fn type_given(&self, b: &mut Body, clauses: &[WhereClause]) -> Result<(), Error> {
         for (var, given) in &mut b.lits {
-            let named = clauses.iter().find_map(|c| match c {
-                WhereClause::TypeAnnotation(t) if t.variable.as_str() == var => {
-                    annotated_type(t).ok().map(ColTy::One)
-                }
-                _ => None,
-            });
+            let named = named_type(var, clauses).map(ColTy::One);
             let here = self.bound_type(&Variable::from_valid_name(var), clauses);
             let around = b.env.get(var).map(Term::ty);
             for place in [named, around, here].into_iter().flatten() {
@@ -1023,7 +1021,7 @@ impl<'q> Compiler<'q> {
                     cells.push(None);
                     continue;
                 };
-                let mut cell = match bound.or(used) {
+                let mut cell = match bound.or(used).or_else(|| named_type(var, clauses)) {
                     Some(t) => self.lit_as(lit, t)?,
                     None => None,
                 };
@@ -1086,8 +1084,19 @@ impl<'q> Compiler<'q> {
     /// The type of the first place that uses `var`, in `clauses` or in a
     /// `not` in them; else that of a variable it is compared with.
     fn used_type(&self, var: &str, clauses: &[WhereClause]) -> Option<Ty> {
-        let compared = |c: &WhereClause| {
-            let WhereClause::Pred(p) = c else { return None };
+        fn predicates<'c>(c: &'c WhereClause, out: &mut Vec<&'c Predicate>) {
+            match c {
+                WhereClause::Pred(p) => out.push(p),
+                // One that is kept as a condition has the names of the query around it.
+                WhereClause::OrJoin(o) if matches!(&o.unify_vars, UnifyVars::Explicit(vars) if vars.is_empty()) =>
+                {
+                    let inner = o.clauses.iter().flat_map(branch);
+                    inner.for_each(|c| predicates(c, out));
+                }
+                _ => {}
+            }
+        }
+        let compared = |p: &Predicate| {
             let vars: Vec<&str> = p
                 .args
                 .iter()
@@ -1100,7 +1109,9 @@ impl<'q> Compiler<'q> {
         };
         // Numbers compare whatever their types, so one keeps its own.
         self.place_type(var, clauses).or_else(|| {
-            let mut types = clauses.iter().filter_map(compared);
+            let mut all = Vec::new();
+            clauses.iter().for_each(|c| predicates(c, &mut all));
+            let mut types = all.into_iter().filter_map(compared);
             types.find(|t| !matches!(t, Ty::Long | Ty::Double))
         })
     }
@@ -1927,6 +1938,14 @@ impl<'q> Compiler<'q> {
         rows.push(new);
         Ok(())
     }
+}
+
+/// The type that a type clause among `clauses` gives `var`.
+fn named_type(var: &str, clauses: &[WhereClause]) -> Option<Ty> {
+    clauses.iter().find_map(|c| match c {
+        WhereClause::TypeAnnotation(t) if t.variable.as_str() == var => annotated_type(t).ok(),
+        _ => None,
+    })
 }
 
 fn annotated_type(t: &TypeAnnotation) -> Result<Ty, Error> {
