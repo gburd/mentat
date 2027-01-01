@@ -473,8 +473,11 @@ async fn only_the_built_in_functions_run() {
 
     f.server = TestServer::start_with(|c| {
         let url = &mut c.database.connection_string;
-        let separator = if url.contains('?') { '&' } else { '?' };
-        *url += &format!("{separator}options=-csearch_path%3D{decoys},public");
+        *url += &match (url.contains("://"), url.contains('?')) {
+            (false, _) => format!(" options='-csearch_path={decoys},public'"),
+            (true, true) => format!("&options=-csearch_path%3D{decoys},public"),
+            (true, false) => format!("?options=-csearch_path%3D{decoys},public"),
+        };
     })
     .await;
     let alice = f.id_of("Alice").await;

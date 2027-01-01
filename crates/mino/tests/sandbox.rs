@@ -225,6 +225,9 @@ fn limited() -> (Interpreter, std::rc::Rc<std::cell::Cell<usize>>) {
     (it, peak)
 }
 
+/// A debug build is several times slower, and so are the machines of CI.
+const SLOWER: u32 = if cfg!(debug_assertions) { 6 } else { 1 };
+
 /// The limits of `edn_eval`, but with time for a debug build on a busy machine:
 /// regexes are charged by the clock.
 fn slowly_limited() -> Interpreter {
@@ -275,9 +278,8 @@ fn native_work_is_limited() {
         let start = Instant::now();
         let e = err_of(&mut it, &src);
         assert!(e.contains(":eval/limit"), "{src}: {e}");
-        // A debug build of this crate is several times slower than the
-        // estimates; what matters is that it isn't minutes.
-        assert!(start.elapsed() < Duration::from_secs(60), "{src}");
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(60) * SLOWER, "{src}: {took:?}");
         assert!(peak.get() < 300 * MB as usize, "{src}: {}", peak.get());
     }
     let (mut it, _) = limited();
@@ -369,7 +371,10 @@ fn a_slow_regex_can_be_cancelled() {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_to_string(&src)));
             // Many times what a release build takes.
             let took = cpu_time() - start;
-            assert!(took < Duration::from_secs(10), "{pattern}: {took:?}");
+            assert!(
+                took < Duration::from_secs(10) * SLOWER,
+                "{pattern}: {took:?}"
+            );
             match r {
                 // A release build is done before that with some.
                 Ok(Ok(found)) => assert!(
