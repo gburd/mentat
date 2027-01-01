@@ -933,12 +933,17 @@ REVOKE ALL ON FUNCTION mentat._as_table_owner(oid, text, bigint, bigint[], bigin
 -- mentat_excise, called again after the upgrade, deletes all these rows.
 --
 -- This runs as superuser over tables a store's owner owns, so each statement
--- runs as the owner of the table, in a security-restricted operation with a
--- pinned search_path (mentat._as_table_owner; #426).
+-- runs as the tables' owner, in a security-restricted operation with a pinned
+-- search_path (mentat._as_table_owner; #426).  One statement reads all tables
+-- of a store.  So a store is skipped, with a WARNING, unless it passes the
+-- checks of the 1.19.1 script: one owner for its schema and its tables, and
+-- nothing in them that runs another role's function.
 -- ---------------------------------------------------------------------------
 DO $excised$
 DECLARE
     st RECORD;
+    tabs TEXT[];
+    bad TEXT;
     found_ids BIGINT[];
     gone BIGINT[];
     texts BIGINT[];
@@ -948,13 +953,14 @@ DECLARE
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     FOR st IN
-        SELECT s.store_id, s.store_name, s.schema_name AS ns, pg_catalog.array_agg(DISTINCT xe) AS ids,
+        SELECT s.store_id, s.store_name, n.oid AS ns, n.nspname, pg_catalog.array_agg(DISTINCT xe) AS ids,
                pg_catalog.string_agg(DISTINCT pg_catalog.quote_literal(l.store_name), ' or ') AS names
           FROM mentat.stores s
           JOIN mentat.excision_log l
             ON (s.store_id = 0 AND l.store_name = 'default')
             OR (s.store_id <> 0 AND l.store_name <> 'default' AND l.excised_at >= s.created_at)
           CROSS JOIN LATERAL pg_catalog.unnest(l.entity_ids) AS xe
+          JOIN pg_namespace n ON n.nspname = s.schema_name
          WHERE xe >= 10000
            AND ((s.store_name = 'default' AND s.schema_name = 'mentat')
                 OR (s.schema_name = 'mentat_' || s.store_name
@@ -962,19 +968,99 @@ BEGIN
                     AND pg_catalog.length(s.store_name) <= 56
                     AND pg_catalog.lower(s.store_name) NOT IN ('default', 'information_schema')
                     AND pg_catalog.lower(s.store_name) NOT LIKE 'pg\_%'))
-         GROUP BY s.store_id, s.store_name, s.schema_name
+         GROUP BY s.store_id, s.store_name, n.oid, n.nspname
          ORDER BY s.store_id
     LOOP
         BEGIN
-            rel := pg_catalog.format('%I.current_text', st.ns)::pg_catalog.regclass;
+        tabs := ARRAY['schema', 'idents', 'fulltext']
+                || ARRAY(SELECT 'current_' || t FROM pg_catalog.unnest(types) AS t)
+                || ARRAY(SELECT 'datoms_' || t || '_new' FROM pg_catalog.unnest(types) AS t);
+        IF st.nspname = 'mentat' THEN
+            tabs := tabs || ARRAY(SELECT c.relname::TEXT FROM pg_class c
+                                   WHERE c.relnamespace = st.ns AND c.relkind = 'r'
+                                     AND c.relname ~ '^attr_[0-9]+_(vector|geom|tvec)$');
+        END IF;
+        SELECT pg_catalog.string_agg(tname, ', ' ORDER BY tname) INTO bad
+          FROM pg_catalog.unnest(tabs) AS tname
+          LEFT JOIN pg_class c ON c.relnamespace = st.ns AND c.relname = tname
+         WHERE c.oid IS NULL OR c.relkind <> 'r'
+            -- No partition and no inheritance (mentat makes neither): a row
+            -- trigger cloned onto a partition fires on DELETE FROM ONLY it
+            -- (on PostgreSQL 13 and 14 it is marked internal), and ONLY leaves
+            -- out a child's rows (a TimescaleDB hypertable's chunks).
+            OR c.relispartition
+            OR EXISTS (SELECT 1 FROM pg_inherits h WHERE c.oid IN (h.inhrelid, h.inhparent))
+            -- On the tables it deletes from: no DELETE trigger (an internal
+            -- one too) or rule, and no foreign key whose ON DELETE action
+            -- would reach another table.
+            OR (tname NOT LIKE 'datoms\_%' AND tname <> 'schema'
+                AND (EXISTS (SELECT 1 FROM pg_trigger g
+                              WHERE g.tgrelid = c.oid AND (g.tgtype & 8) <> 0)
+                     OR EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.ev_class = c.oid AND r.ev_type = '4')
+                     OR EXISTS (SELECT 1 FROM pg_constraint k WHERE k.confrelid = c.oid)))
+            -- No index expression or predicate, CHECK constraint or statistics
+            -- object that uses a function, operator or type a role other
+            -- than a superuser made: planning a statement on the table folds
+            -- an IMMUTABLE call with constant arguments, i.e. runs it.
+            OR EXISTS (SELECT 1 FROM pg_depend d
+                        WHERE ((d.classid = 'pg_class'::regclass
+                                AND d.objid IN (SELECT i.indexrelid FROM pg_index i WHERE i.indrelid = c.oid))
+                               OR (d.classid = 'pg_constraint'::regclass
+                                   AND d.objid IN (SELECT k.oid FROM pg_constraint k WHERE k.conrelid = c.oid))
+                               OR (d.classid = 'pg_statistic_ext'::regclass
+                                   AND d.objid IN (SELECT x.oid FROM pg_statistic_ext x WHERE x.stxrelid = c.oid)))
+                          AND EXISTS (SELECT 1 FROM pg_roles r
+                                       WHERE NOT r.rolsuper
+                                         AND r.oid IN (SELECT p.proowner FROM pg_proc p
+                                                        WHERE d.refclassid = 'pg_proc'::regclass AND p.oid = d.refobjid
+                                                       UNION ALL
+                                                       SELECT p.proowner FROM pg_operator o
+                                                         JOIN pg_proc p ON p.oid IN (o.oprcode, o.oprrest, o.oprjoin)
+                                                        WHERE d.refclassid = 'pg_operator'::regclass AND o.oid = d.refobjid
+                                                       UNION ALL
+                                                       SELECT o.oprowner FROM pg_operator o
+                                                        WHERE d.refclassid = 'pg_operator'::regclass AND o.oid = d.refobjid
+                                                       UNION ALL
+                                                       SELECT y.typowner FROM pg_type y
+                                                        WHERE d.refclassid = 'pg_type'::regclass AND y.oid = d.refobjid)))
+            OR EXISTS (SELECT 1 FROM pg_attribute a JOIN pg_type y ON y.oid = a.atttypid
+                        WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+                          AND a.attname IN ('store_id', 'e', 'a', 'v', 'tx', 'added', 'entid', 'text_value')
+                          AND NOT (a.attname = 'v' AND tname LIKE 'attr\_%')
+                          AND y.typnamespace <> 'pg_catalog'::regnamespace);
+        -- Its statements run as the tables' owner (mentat._as_table_owner, the
+        -- way VACUUM runs as a table's owner): all of them must have one, the
+        -- one that owns the store's schema.
+        IF bad IS NULL THEN
+            SELECT pg_catalog.string_agg(DISTINCT pg_catalog.pg_get_userbyid(o)::TEXT, ', ') INTO bad
+              FROM (SELECT c.relowner AS o FROM pg_catalog.unnest(tabs) AS tname
+                      JOIN pg_class c ON c.relnamespace = st.ns AND c.relname = tname
+                    UNION SELECT n.nspowner FROM pg_namespace n WHERE n.oid = st.ns) AS owners
+            HAVING pg_catalog.count(DISTINCT o) > 1;
+            IF bad IS NOT NULL THEN
+                bad := 'tables and schema owned by more than one role (' || bad || ')';
+            END IF;
+        END IF;
+        IF bad IS NOT NULL THEN
+            RAISE WARNING 'pg_mentat upgrade: entities excised from store "%" before 1.19.0 were not looked '
+                          'at: % in schema % (missing, not a plain table, a partition or inheritance, a '
+                          'DELETE trigger or rule, a column type of its own, or an index, constraint or '
+                          'statistics object that uses a function of its own). Their current values may '
+                          'still show. After the '
+                          'upgrade, run mentat_excise again on the ids mentat.excision_log lists.',
+                          st.store_name, bad, st.nspname;
+            CONTINUE;
+        END IF;
+
+            rel := pg_catalog.format('%I.current_text', st.nspname)::pg_catalog.regclass;
             -- Entities with a current value that no log row backs; attributes stay.
             found_ids := mentat._as_table_owner(rel,
                 (SELECT 'SELECT pg_catalog.array_agg(x.e) FROM (' || pg_catalog.string_agg(pg_catalog.format(
                             'SELECT c.e FROM %1$I.%2$I c WHERE c.store_id = $1 AND c.e = ANY ($2) '
                             'AND NOT EXISTS (SELECT 1 FROM %1$I.%3$I d WHERE d.store_id = c.store_id '
                             'AND d.e = c.e AND d.a = c.a AND d.v = c.v AND d.tx = c.tx)',
-                            st.ns, 'current_' || ty, 'datoms_' || ty || '_new'), ' UNION ')
-                        || pg_catalog.format(') x WHERE NOT EXISTS (SELECT 1 FROM %I.schema s WHERE s.entid = x.e)', st.ns)
+                            st.nspname, 'current_' || ty, 'datoms_' || ty || '_new'), ' UNION ')
+                        || pg_catalog.format(') x WHERE NOT EXISTS (SELECT 1 FROM %I.schema s WHERE s.entid = x.e)', st.nspname)
                    FROM pg_catalog.unnest(types) AS ty),
                 st.store_id, st.ids, NULL);
             -- Vectors and geometries of an entity with no log row.
@@ -983,7 +1069,7 @@ BEGIN
                     (SELECT 'SELECT pg_catalog.array_agg(x) FROM pg_catalog.unnest($2) AS x WHERE '
                             || pg_catalog.string_agg(pg_catalog.format(
                                 'NOT EXISTS (SELECT 1 FROM %I.%I d WHERE d.store_id = $1 AND d.e = x)',
-                                st.ns, 'datoms_' || ty || '_new'), ' AND ')
+                                st.nspname, 'datoms_' || ty || '_new'), ' AND ')
                        FROM pg_catalog.unnest(types) AS ty),
                     st.store_id, st.ids, NULL);
                 FOR rel IN
@@ -995,11 +1081,11 @@ BEGIN
                         'SELECT pg_catalog.array_agg(e) FROM %s WHERE e = ANY ($2)', rel::regclass), NULL, gone, NULL);
                 END LOOP;
             END IF;
-            rel := pg_catalog.format('%I.fulltext', st.ns)::pg_catalog.regclass;
+            rel := pg_catalog.format('%I.fulltext', st.nspname)::pg_catalog.regclass;
             texts := mentat._as_table_owner(rel, pg_catalog.format(
                 'SELECT ARRAY[pg_catalog.count(*)] FROM %1$I.fulltext f '
                 'WHERE NOT EXISTS (SELECT 1 FROM %1$I.datoms_text_new d WHERE d.store_id = $1 AND d.v = f.text_value) '
-                'AND NOT EXISTS (SELECT 1 FROM %1$I.current_text c WHERE c.store_id = $1 AND c.v = f.text_value)', st.ns),
+                'AND NOT EXISTS (SELECT 1 FROM %1$I.current_text c WHERE c.store_id = $1 AND c.v = f.text_value)', st.nspname),
                 st.store_id, NULL, NULL);
         EXCEPTION WHEN OTHERS THEN
             RAISE WARNING 'pg_mentat upgrade: could not look for what an excision before 1.19.0 left in store "%": %. '

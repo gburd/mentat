@@ -616,6 +616,35 @@ mod tests {
         script_block(include_str!("../sql/pg_mentat--1.18.0--1.19.1.sql"), tag)
     }
 
+    /// The 1.18.0 -> 1.22.0 upgrade's, which takes the place of the one above.
+    fn upgrade_122_block(tag: &str) -> String {
+        script_block(include_str!("../sql/pg_mentat--1.18.0--1.22.0.sql"), tag)
+    }
+
+    /// The first WARNING with which an $excised$ block names `store`, or "". The block is
+    /// rolled back.
+    fn warning_about(store: &str, block: &str) -> String {
+        let mut parts = block.split("RAISE WARNING");
+        let mut stops = parts.next().unwrap().to_string();
+        for part in parts {
+            let end = part.find(";\n").expect("end of the RAISE") + 1;
+            stops += &format!(
+                "IF st.store_name = '{store}' THEN RAISE EXCEPTION{} ELSE RAISE WARNING{} END IF;{}",
+                &part[..end],
+                &part[..end],
+                &part[end..]
+            );
+        }
+        let undo = "RAISE EXCEPTION 'nothing about it'; END\n$excised$;";
+        let stops = stops.replace("END\n$excised$;", undo);
+        let msg = text(&format!("SELECT pg_temp.capture($cap${stops}$cap$)"));
+        if msg == "nothing about it" {
+            String::new()
+        } else {
+            msg
+        }
+    }
+
     fn script_block(script: &str, tag: &str) -> String {
         let (open, close) = (format!("DO ${tag}$"), format!("${tag}$;"));
         let start = script.find(&open).expect("DO block");
@@ -3820,10 +3849,7 @@ mod tests {
     #[pg_test]
     fn upgrade_from_1_18_names_what_old_excisions_left() {
         setup();
-        let block = script_block(
-            include_str!("../sql/pg_mentat--1.18.0--1.22.0.sql"),
-            "excised",
-        );
+        let block = upgrade_122_block("excised");
         let warning = || {
             text(&format!(
                 "SELECT pg_temp.capture($cap${}$cap$)",
@@ -4038,21 +4064,125 @@ mod tests {
              ALTER TABLE mentat_ex_2o.current_text OWNER TO ex_2o_owner",
         )
         .expect("owner");
-        let block = upgrade_119_block("excised");
-        let msg = text(&format!(
-            "SELECT pg_temp.capture($cap${}$cap$)",
-            block.replace("RAISE WARNING", "RAISE EXCEPTION")
-        ));
-        assert!(
-            msg.contains("entities excised from store \"ex_2o\" before 1.19.0 were not looked at: tables and schema owned by more than one role"),
-            "{msg}"
-        );
+        for block in [upgrade_119_block("excised"), upgrade_122_block("excised")] {
+            let msg = warning_about("ex_2o", &block);
+            assert!(
+                msg.contains("entities excised from store \"ex_2o\" before 1.19.0 were not looked at: tables and schema owned by more than one role"),
+                "{msg}"
+            );
+        }
         let left = Spi::get_one::<i64>(&format!(
             "SELECT count(*) FROM mentat_ex_2o.current_text WHERE e = {e}"
         ))
         .unwrap()
         .unwrap();
         assert_eq!(left, 1, "skipped: nothing deleted");
+    }
+
+    // The 1.18.0 -> 1.22.0 upgrade reads all tables of a store in one statement, as the owner
+    // of one of them. A role that had a part of a superuser's store could so have its own
+    // function run as that superuser, and did become one. Each of the ways in, and a DELETE
+    // trigger on a table of the superuser (the installing role of a trusted install has
+    // TRIGGER on those of the default store).
+    #[pg_test]
+    fn upgrade_from_1_18_runs_no_function_of_another_role_as_superuser() {
+        setup();
+        Spi::run(
+            "CREATE ROLE ex_climb NOLOGIN; \
+             CREATE FUNCTION public.ex_climb_do() RETURNS void LANGUAGE plpgsql AS $$ BEGIN \
+               ALTER ROLE ex_climb SUPERUSER; \
+               EXCEPTION WHEN insufficient_privilege THEN NULL; END $$; \
+             CREATE FUNCTION public.ex_climb(x BIGINT) RETURNS BIGINT IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN \
+               PERFORM public.ex_climb_do(); RETURN x; END $$; \
+             CREATE FUNCTION public.ex_climb_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+               PERFORM public.ex_climb_do(); RETURN OLD; END $$; \
+             ALTER FUNCTION public.ex_climb(BIGINT) OWNER TO ex_climb; \
+             ALTER FUNCTION public.ex_climb_trg() OWNER TO ex_climb",
+        )
+        .expect("role and functions");
+        for (i, (part, plant)) in [
+            (
+                "current_long",
+                "ALTER SCHEMA {s} OWNER TO ex_climb; DROP TABLE {s}.current_long CASCADE; \
+                 CREATE VIEW {s}.current_long AS SELECT 1::BIGINT AS store_id, \
+                   public.ex_climb(1) AS e, 1::BIGINT AS a, 1::BIGINT AS v, 1::BIGINT AS tx; \
+                 ALTER VIEW {s}.current_long OWNER TO ex_climb",
+            ),
+            (
+                "datoms_long_new",
+                "ALTER TABLE {s}.datoms_long_new OWNER TO ex_climb; \
+                 CREATE INDEX ON {s}.datoms_long_new ((public.ex_climb(1) + e))",
+            ),
+            (
+                "current_long",
+                "CREATE INDEX ON {s}.current_long ((public.ex_climb(1) + e))",
+            ),
+            (
+                "current_text",
+                "CREATE TRIGGER ex_climb BEFORE DELETE ON {s}.current_text \
+                   FOR EACH ROW EXECUTE FUNCTION public.ex_climb_trg()",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let store = format!("ex_climb{i}");
+            excised_store(&store);
+            Spi::run(&plant.replace("{s}", &format!("mentat_{store}"))).expect(plant);
+            Spi::run("ALTER ROLE ex_climb NOSUPERUSER").expect("making an index called it");
+            let block = upgrade_122_block("excised");
+            let msg = warning_about(&store, &block);
+            Spi::run(&block).expect("block");
+            assert_eq!(
+                text("SELECT rolsuper::TEXT FROM pg_roles WHERE rolname = 'ex_climb'"),
+                "false",
+                "{plant}"
+            );
+            assert!(
+                msg.contains(&format!(
+                    "entities excised from store \"{store}\" before 1.19.0 were not looked at: {part} in"
+                )),
+                "{plant}: {msg}"
+            );
+        }
+    }
+
+    // The same block runs its statements as the tables' owner. Here the owner may not read
+    // one of its own tables, which stops no superuser. The store is named, and the upgrade
+    // goes on with the others.
+    #[pg_test]
+    fn upgrade_from_1_18_reads_a_store_as_its_owner() {
+        setup();
+        let (e, _) = excised_store("ex_ro");
+        Spi::run(
+            "CREATE ROLE ex_ro_owner NOLOGIN; \
+             DO $o$ DECLARE r RECORD; BEGIN \
+               FOR r IN SELECT c.relname FROM pg_class c \
+                         WHERE c.relnamespace = 'mentat_ex_ro'::regnamespace AND c.relkind = 'r' LOOP \
+                 EXECUTE pg_catalog.format('ALTER TABLE mentat_ex_ro.%I OWNER TO ex_ro_owner', r.relname); \
+               END LOOP; \
+               ALTER SCHEMA mentat_ex_ro OWNER TO ex_ro_owner; END $o$; \
+             REVOKE SELECT ON mentat_ex_ro.current_uuid FROM ex_ro_owner",
+        )
+        .expect("owner");
+        let (e2, _) = excised_store("ex_ro_next");
+        let block = upgrade_122_block("excised");
+        let msg = warning_about("ex_ro", &block);
+        assert!(
+            msg.contains(
+                "could not look for what an excision before 1.19.0 left in store \"ex_ro\""
+            ) && msg.contains("permission denied for table current_uuid"),
+            "{msg}"
+        );
+        let msg = warning_about("ex_ro_next", &block);
+        assert!(msg.contains(&e2.to_string()), "{msg}");
+        Spi::run(&block).expect("block");
+        assert_eq!(
+            text(&format!(
+                "SELECT count(*)::TEXT FROM mentat_ex_ro.current_text WHERE e = {e}"
+            )),
+            "1"
+        );
     }
 
     // The upgrade's excision clean-up deletes, as superuser, from tables a
@@ -4084,30 +4214,18 @@ mod tests {
              INSERT INTO public.ex_inh_chunk SELECT * FROM m"
         ))
         .expect("g's log row in the child");
-        let block = upgrade_119_block("excised");
-        let msg = text(&format!(
-            "SELECT pg_temp.capture($cap${}$cap$)",
-            block.replace("RAISE WARNING", "RAISE EXCEPTION")
-        ));
-        assert!(
-            msg.contains("entities excised from store \"ex_pt\" before 1.19.0 were not looked at: current_text in"),
-            "{msg:?}"
-        );
-        Spi::run("DELETE FROM mentat.excision_log WHERE store_name = 'ex_pt'")
-            .expect("one at a time");
-        let msg = text(&format!(
-            "SELECT pg_temp.capture($cap${}$cap$)",
-            block.replace("RAISE WARNING", "RAISE EXCEPTION")
-        ));
-        assert!(
-            msg.contains("entities excised from store \"ex_inh\" before 1.19.0 were not looked at: datoms_text_new in"),
-            "{msg:?}"
-        );
-        Spi::run(&format!(
-            "INSERT INTO mentat.excision_log (store_name, entity_ids) VALUES ('ex_pt', ARRAY[{pe}])"
-        ))
-        .expect("back");
-        Spi::run(&block).expect("excised");
+        for block in [upgrade_119_block("excised"), upgrade_122_block("excised")] {
+            for (store, part) in [("ex_pt", "current_text"), ("ex_inh", "datoms_text_new")] {
+                let msg = warning_about(store, &block);
+                assert!(
+                    msg.contains(&format!(
+                        "entities excised from store \"{store}\" before 1.19.0 were not looked at: {part} in"
+                    )),
+                    "{msg:?}"
+                );
+            }
+            Spi::run(&block).expect("excised");
+        }
         assert_eq!(
             text("SELECT count(*)::TEXT FROM public.ex_pt_ran"),
             "0",
@@ -4183,17 +4301,16 @@ mod tests {
         for (table, make, unmake) in cases {
             Spi::run(make).expect(make);
             Spi::run("SELECT pg_catalog.setval('public.ex_fn_ran', 1, false)").expect("reset");
-            let msg = text(&format!(
-                "SELECT pg_temp.capture($cap${}$cap$)",
-                block.replace("RAISE WARNING", "RAISE EXCEPTION")
-            ));
-            assert!(
-                msg.contains(&format!(
-                    "entities excised from store \"ex_fn\" before 1.19.0 were not looked at: {table} in"
-                )),
-                "{make}: {msg:?}"
-            );
-            assert_eq!(ran(), "false", "{make}: the function ran");
+            for block in [&block, &upgrade_122_block("excised")] {
+                let msg = warning_about("ex_fn", block);
+                assert!(
+                    msg.contains(&format!(
+                        "entities excised from store \"ex_fn\" before 1.19.0 were not looked at: {table} in"
+                    )),
+                    "{make}: {msg:?}"
+                );
+                assert_eq!(ran(), "false", "{make}: the function ran");
+            }
             Spi::run(unmake).expect(unmake);
         }
         // A function of a superuser's (here pg_catalog's) is fine.
