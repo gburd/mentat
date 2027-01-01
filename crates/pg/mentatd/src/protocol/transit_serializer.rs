@@ -91,7 +91,7 @@ fn value_to_transit_json(value: &ResponseValue, output: &mut String) {
         }
         ResponseValue::Keyword(k) => {
             // Keywords use the ~: prefix in Transit
-            write!(output, "\"~:{}\"", k).ok();
+            output.push_str(&json_string(&format!("~:{k}")));
         }
         ResponseValue::Instant(micros) => {
             // Transit instant: "~m<millis>" (milliseconds since epoch)
