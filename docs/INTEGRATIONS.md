@@ -449,18 +449,17 @@ problem we keep running into elsewhere.
   `create_gist_geometry_index`, `detach_geometry_attribute`. SRID
   auto-detected from `geometry_columns` so input WKT is coerced to
   the column's projection. See `docs/src/postgis.md`.
-- **PG19 SQL/PGQ** (Property Graph Queries) — vertex / edge view
+- **SQL/PGQ** (Property Graph Queries) — vertex / edge view
   helpers (`mentat.create_vertex_view`, `create_edge_view`,
   `drop_*`) that map narrow datom storage onto SQL/PGQ-compatible
   tables, plus a `mentat.create_property_graph_ddl` text generator.
-  Forward-looking: PG19 ships SQL/PGQ; the integration is
-  detect-only on PG13-PG18 today. See `docs/src/pg19_graph.md`.
-- **TimescaleDB** (Apache 2.0 OSS) — hypertable conversion for
-  `mentat.transactions(tx_instant)` and
-  `mentat.datoms_instant_new(v)`, plus retention policies. Helpers:
-  `mentat.has_timescaledb`, `timescale_attach_transactions`,
-  `timescale_attach_instant_datoms`,
-  `timescale_set_transaction_retention`. See
+  SQL/PGQ was taken out before PostgreSQL 19.0, so no released version can
+  run that text; the views work everywhere. See `docs/src/pg19_graph.md`.
+- **TimescaleDB** (Apache 2.0 OSS) — hypertable conversion for an
+  empty `mentat.datoms_instant_new(v)`. Helpers: `mentat.has_timescaledb`,
+  `timescale_attach_instant_datoms`. `timescale_attach_transactions` and
+  `timescale_set_transaction_retention` fail: the primary key of
+  `mentat.transactions` lacks the time column. See
   `docs/src/timescaledb.md`.
 - **pg_partman** (PostgreSQL license) — declarative partition
   management for `mentat.transactions` on `tx_instant`. Helpers:

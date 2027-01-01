@@ -84,7 +84,7 @@ From SQL:
 SELECT edn_t('[{:db/ident :person/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}]');
 -->
 
-```sql
+```sql,script
 SELECT edn_eval($$
   (let [conn (mentat.store/open)]
     (mentat.store/transact conn [{:person/name "Bob"}])

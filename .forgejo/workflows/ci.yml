@@ -348,6 +348,8 @@ jobs:
           { echo PGHOST=/tmp; echo PGPORT=5499; echo PGUSER=postgres; } >> $GITHUB_ENV
       - name: Concurrent writers
         run: bash crates/pg/pg_mentat/test/concurrent_writes.sh
+      - name: The SQL of the documentation
+        run: python3 scripts/pg/check-doc-sql.py
       - name: mentatd
         run: |
           createdb mentatd

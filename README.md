@@ -438,7 +438,11 @@ default in the SQLite and DuckDB extensions, where `(mentat.store/open)` with no
 argument opens the store you passed (a file path for SQLite, a store name in
 the current database for DuckDB).
 
-```sql
+<!-- doc-sql
+SELECT edn_t('[{:db/ident :person/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}]');
+-->
+
+```sql,script
 -- pg_mentat, built with --features script (off by default).
 SELECT edn_eval($$
   (let [conn (mentat.store/open)]
