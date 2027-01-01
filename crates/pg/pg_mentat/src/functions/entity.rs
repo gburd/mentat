@@ -4,6 +4,7 @@ use pgrx::prelude::*;
 use pgrx::JsonB;
 use serde_json::json;
 
+use crate::functions::value::{Scalar, Style};
 use crate::types::constants::type_tag;
 use crate::types::instant::sql_micros_from_instant;
 
@@ -36,6 +37,15 @@ pub fn entity(
     store: &str,
     entity_id: i64,
 ) -> Result<JsonB, Box<dyn std::error::Error + Send + Sync>> {
+    entity_json(store, entity_id, Style::Pull).map(JsonB)
+}
+
+/// [`entity`], with the values printed in `style`.
+pub(crate) fn entity_json(
+    store: &str,
+    entity_id: i64,
+    style: Style,
+) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
     let mut entity_map = serde_json::Map::new();
 
     // Always include the entity ID
@@ -161,7 +171,7 @@ pub fn entity(
                     None => json!({":db/id": ref_id}),
                 }
             } else {
-                decode_text_value(v_type_tag, &value_str)?
+                decode_text_value(v_type_tag, &value_str)?.json(style)
             };
 
             // For cardinality-many attributes, we need to accumulate values
@@ -183,60 +193,30 @@ pub fn entity(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     })?;
 
-    Ok(JsonB(serde_json::Value::Object(entity_map)))
+    Ok(serde_json::Value::Object(entity_map))
 }
 
-/// Decode a typed value from its text representation and type_tag.
+/// Decode a value other than a ref from its text representation and type_tag.
 fn decode_text_value(
     type_tag: i16,
     value_str: &str,
-) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-    match type_tag {
-        type_tag::REF => {
-            let ref_id: i64 = value_str.parse().map_err(|_| MentatError::DataCorruption {
-                message: format!("Invalid ref value: {}", value_str),
-            })?;
-            Ok(json!(ref_id))
+) -> Result<Scalar, Box<dyn std::error::Error + Send + Sync>> {
+    let value = match type_tag {
+        type_tag::BOOLEAN => value_str.parse().ok().map(Scalar::Bool),
+        type_tag::LONG => value_str.parse().ok().map(Scalar::Long),
+        type_tag::DOUBLE => value_str.parse().ok().map(Scalar::Double),
+        type_tag::INSTANT => value_str.parse().ok().map(Scalar::Instant),
+        type_tag::STRING => Some(Scalar::Str(value_str.to_string())),
+        type_tag::KEYWORD => Some(Scalar::Kw(value_str.to_string())),
+        type_tag::UUID => value_str.parse().ok().map(Scalar::Uuid),
+        // Hex-encoded by the SQL query
+        type_tag::BYTES => hex::decode(value_str).ok().map(Scalar::Bytes),
+        _ => return Err(MentatError::UnsupportedType { type_tag }.into()),
+    };
+    value.ok_or_else(|| {
+        MentatError::DataCorruption {
+            message: format!("Invalid value of type {type_tag}: {value_str}"),
         }
-        type_tag::BOOLEAN => {
-            // PostgreSQL text representation of boolean: 't'/'f' or 'true'/'false'
-            let b = match value_str {
-                "t" | "true" => true,
-                "f" | "false" => false,
-                _ => {
-                    return Err(MentatError::DataCorruption {
-                        message: format!("Invalid boolean value: {}", value_str),
-                    }
-                    .into())
-                }
-            };
-            Ok(json!(b))
-        }
-        type_tag::LONG => {
-            let n: i64 = value_str.parse().map_err(|_| MentatError::DataCorruption {
-                message: format!("Invalid long value: {}", value_str),
-            })?;
-            Ok(json!(n))
-        }
-        type_tag::DOUBLE => {
-            let f: f64 = value_str.parse().map_err(|_| MentatError::DataCorruption {
-                message: format!("Invalid double value: {}", value_str),
-            })?;
-            Ok(json!(f))
-        }
-        type_tag::STRING => Ok(json!(value_str)),
-        type_tag::KEYWORD => Ok(json!(format!(":{}", value_str))),
-        type_tag::INSTANT => {
-            let micros: i64 = value_str.parse().map_err(|_| MentatError::DataCorruption {
-                message: format!("Invalid instant value: {}", value_str),
-            })?;
-            Ok(json!(micros))
-        }
-        type_tag::UUID => Ok(json!(value_str)),
-        type_tag::BYTES => {
-            // Already hex-encoded by the SQL query
-            Ok(json!(value_str))
-        }
-        _ => Err(MentatError::UnsupportedType { type_tag }.into()),
-    }
+        .into()
+    })
 }

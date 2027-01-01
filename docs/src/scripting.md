@@ -61,6 +61,9 @@ registers `mentat.store/q-once` as an alias of `q`.
 when its only element is an aggregate (`[:find (count ?e) :where ...]` gives
 `#{[12]}`), and the bare value for a scalar (`[:find (count ?e) . :where ...]`
 gives `12`).  A double is a double, NaN and the infinities included.
+An instant and a UUID are the values of `#inst` and `#uuid`, and a string that
+starts with a colon is a string.  Up to 1.22.0 PostgreSQL gave a script such a
+string as a keyword, an instant as text or microseconds, and a UUID as text.
 
 ### Example
 

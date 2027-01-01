@@ -492,6 +492,61 @@ pub fn a_string_with_a_colon_is_an_input(it: &mut Interpreter) {
     assert_eq!(count(it, ":person/tag", r#"[":a/b"]"#), "0");
 }
 
+/// A value of every type is the same for a script on every engine, however it
+/// reads it: NaN isn't nil, and a string that starts with a colon is no keyword.
+pub fn a_value_of_every_type_keeps_it(it: &mut Interpreter) {
+    it.eval("(def c (mentat.store/open))").expect("open");
+    let values = [
+        ("boolean", "false"),
+        ("long", "5"),
+        ("double", "5.0"),
+        ("double", "##NaN"),
+        ("double", "##Inf"),
+        ("double", "##-Inf"),
+        ("string", "\":bob\""),
+        ("string", "\":\""),
+        ("string", "\"a \\\"b\\\"\""),
+        ("keyword", ":a/b"),
+        ("instant", "#inst \"1969-12-31T23:59:59.999999Z\""),
+        ("uuid", "#uuid \"550e8400-e29b-41d4-a716-446655440000\""),
+    ];
+    for (i, (ty, value)) in values.iter().enumerate() {
+        let attr = format!(":every/v{i}");
+        it.eval(&format!(
+            "(mentat.store/transact c [{{:db/ident {attr} :db/valueType :db.type/{ty} \
+                                         :db/cardinality :db.cardinality/one}}])"
+        ))
+        .expect(ty);
+        let stored = it.eval(&format!("(mentat.store/transact c [{{{attr} {value}}}])"));
+        match stored {
+            // Only PostgreSQL stores NaN.
+            Err(e) if *value == "##NaN" && e.to_string().contains("can't be stored") => continue,
+            stored => stored.unwrap_or_else(|e| panic!("{value}: {e}")),
+        };
+        let db = "(mentat.store/db c)";
+        let e = format!("(mentat.store/q {db} '[:find ?e . :where [?e {attr} _]])");
+        let as_of = format!("(mentat.store/as-of {db} (:mentat.store/basis-tx {db}))");
+        let printed = it.eval_to_string(value).expect(value);
+        for read in [
+            format!("(mentat.store/q {db} '[:find ?v . :where [_ {attr} ?v]])"),
+            format!("(first (mentat.store/q {db} '[:find [?v ...] :where [_ {attr} ?v]]))"),
+            format!("(ffirst (mentat.store/q {db} '[:find ?v :where [_ {attr} ?v]]))"),
+            format!(
+                "({attr} (mentat.store/q {db} '[:find (pull ?e [{attr}]) . :where [?e {attr} _]]))"
+            ),
+            format!("({attr} (mentat.store/pull {db} {e} [{attr}]))"),
+            format!("({attr} (mentat.store/entity {db} {e}))"),
+            format!("({attr} (mentat.store/entity {as_of} {e}))"),
+            format!("(mentat.store/read {db} {e} {attr})"),
+        ] {
+            let got = it
+                .eval_to_string(&read)
+                .unwrap_or_else(|e| panic!("{read}: {e}"));
+            assert_eq!(got, printed, "{value} by {read}");
+        }
+    }
+}
+
 /// A lookup ref names an entity by a value. A symbol isn't one: in a query it
 /// would match every value, and a transaction function would act on an entity
 /// that its caller couldn't name.
