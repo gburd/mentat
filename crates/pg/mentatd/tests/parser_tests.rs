@@ -391,18 +391,39 @@ fn test_parse_whitespace_tolerance() {
 }
 
 #[test]
-fn test_parse_extra_fields_ignored() {
-    let req = parse_request("{:op :list-dbs :extra-field 42 :another \"test\"}")
-        .expect("extra fields should be ignored");
-    assert!(matches!(req, Operation::ListDatabases));
-}
-
-#[test]
 fn test_parse_unicode_in_db_name() {
     let req =
         parse_request("{:op :create-db :args {:db-name \"日本語db\"}}").expect("parse failed");
     match req {
         Operation::CreateDatabase { db_name } => assert_eq!(db_name, "日本語db"),
         _ => panic!("Expected CreateDatabase"),
+    }
+}
+
+/// A store's name in the wrong place would send a write to the default store.
+#[test]
+fn unknown_keys_are_refused() {
+    for (request, key) in [
+        (
+            r#"{:op :transact :db-name "acme" :args {:tx-data []}}"#,
+            ":db-name",
+        ),
+        (r#"{:op :transact :args {:db "acme" :tx-data []}}"#, ":db"),
+        (
+            r#"{:op :transact :args {:x/db-name "acme" :tx-data []}}"#,
+            ":x/db-name",
+        ),
+        (
+            r#"{:op :transact :args {"db-name" "acme" :tx-data []}}"#,
+            "\"db-name\"",
+        ),
+        (
+            "{:op :q :args {:query [:find ?e :where [?e :a _]] :limt 2}}",
+            ":limt",
+        ),
+    ] {
+        let error = mentatd::protocol::parser::parse_request(request).unwrap_err();
+        let expected = format!("unknown key {key} in ");
+        assert!(error.to_string().contains(&expected), "{request}: {error}");
     }
 }

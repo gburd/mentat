@@ -49,8 +49,9 @@ struct KeyCache {
 
 impl KeyCache {
     const DIGITS: usize = 44;
-    /// Codes of two bytes can stand for a string of megabytes, over and over.
-    const MAX_EXPANDED: usize = crate::server::MAX_BODY_SIZE;
+    /// Codes of two bytes can stand for a string of megabytes, over and over. A big
+    /// transaction with long attribute names needs several times its own size.
+    const MAX_EXPANDED: usize = 4 * crate::server::MAX_BODY_SIZE;
 
     /// The string `s` stands for: itself, or the earlier one its code names.
     fn resolve(&mut self, s: &str, is_map_key: bool) -> Res<String> {

@@ -61,11 +61,50 @@ pub fn request_id(request: &Value) -> Option<String> {
     }
 }
 
+/// Every argument that some operation takes.
+const ARGUMENTS: &[&str] = &[
+    "args",
+    "attrid",
+    "components",
+    "connection-id",
+    "db-id",
+    "db-name",
+    "end",
+    "entid",
+    "entity-id",
+    "entity-ids",
+    "ident",
+    "index",
+    "limit",
+    "offset",
+    "pattern",
+    "query",
+    "start",
+    "t",
+    "timeout",
+    "tx-data",
+];
+
+/// Refuse keys that nothing reads. One that is misspelt or in the wrong map would be
+/// ignored otherwise, and without its `:db-name` a write goes to the default store.
+fn known_keys(map: &Args, known: &[&str], place: &str) -> Result<(), ParseError> {
+    let is_known = |key: &Value| matches!(key, Value::Keyword(k) if k.namespace().is_none() && known.contains(&k.name()));
+    match map.keys().find(|key| !is_known(key)) {
+        None => Ok(()),
+        Some(key) => Err(ParseError::Invalid(format!("unknown key {key} in {place}"))),
+    }
+}
+
 /// Turn a decoded request into an operation.
 pub fn parse_operation(request: &Value) -> Result<Operation, ParseError> {
     let Value::Map(map) = request else {
         return Err(ParseError::Invalid("the request must be a map".into()));
     };
+    known_keys(
+        map,
+        &["op", "args", "request-id"],
+        "the request; an operation's arguments go in :args",
+    )?;
     let op = match get(map, "op") {
         Some(Value::Keyword(k)) => k.name(),
         Some(_) => return Err(ParseError::Invalid(":op must be a keyword".into())),
@@ -77,6 +116,7 @@ pub fn parse_operation(request: &Value) -> Result<Operation, ParseError> {
         Some(_) => return Err(ParseError::Invalid(":args must be a map".into())),
         None => &no_args,
     };
+    known_keys(args, ARGUMENTS, ":args")?;
 
     Ok(match op {
         "health" => Operation::Health,

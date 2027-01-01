@@ -272,8 +272,8 @@ aren't affected.
   longer on PostgreSQL databases.
 - Unknown settings in `mentatd.toml` are errors.  The settings of the result cache give a
   warning.
-- `:db-id` outside queries and pulls is refused.  A write with one went to the default
-  store.
+- `:db-id` outside queries and pulls is refused, and so is a key that no operation takes,
+  such as `:db-name` beside `:op`.  A write with one went to the default store.
 - `:pull-many` has one time limit for all its entities.  SIGTERM stops mentatd.
 
 ### Faster and slower

@@ -92,7 +92,7 @@ curl http://localhost:8080/ \
 {:result [["Alice"]]}
 ```
 
-`:op` picks the operation.  `:request-id`, if present, comes back in the reply.  A namespace on the operation is ignored, so `:datomic.catalog/list-dbs` is `:list-dbs`.
+`:op` picks the operation.  `:request-id`, if present, comes back in the reply.  A namespace on the operation is ignored, so `:datomic.catalog/list-dbs` is `:list-dbs`.  A key that no operation takes is an error.
 
 `/api/query`, `/api/transact`, `/api/pull`, `/api/datoms`, `/api/db-stats`, `/api/list-dbs`, `/api/create-db`, and `/api/delete-db` are other names for `/`.
 
