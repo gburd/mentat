@@ -155,11 +155,16 @@ pub(crate) fn select_cached<'a>(
     execute_cached_query(client, sql, params, &QueryComplexity::default())
 }
 
-/// The plan cache key: the SQL text, then a NUL, the parameter type OIDs, a
-/// NUL and the user's OID.
+/// The plan cache key: the SQL text, then a NUL, the parameter type OIDs, a NUL,
+/// the user's OID, a NUL and enable_nestloop.  A query is planned with that off
+/// while its tables have rows but no statistics.  A plan made before, when they
+/// were empty, would join the rows in nested loops, and one made then would be
+/// kept without them.
 fn stmt_cache_key(sql: &str, arg_types: &[PgOid], user: u32) -> String {
     let oids: Vec<String> = arg_types.iter().map(|t| t.value().to_string()).collect();
-    format!("{sql}\0{}\0{user}", oids.join(","))
+    // SAFETY: the server's setting, a flag that only this backend changes.
+    let nested_loops = unsafe { pg_sys::enable_nestloop };
+    format!("{sql}\0{}\0{user}\0{nested_loops}", oids.join(","))
 }
 
 /// Run a single-column `SELECT` through *read-only* SPI and return the first

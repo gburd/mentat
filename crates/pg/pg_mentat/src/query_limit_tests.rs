@@ -482,6 +482,30 @@ mod tests {
         assert!(nested(&one, "{}"), "both known");
     }
 
+    /// A session does not keep the plan of a query that it made while the store
+    /// was empty.
+    #[pg_test]
+    fn a_plan_from_before_an_import_is_not_kept() {
+        own_store(0);
+        let query =
+            "[:find ?e ?f :in ?n :where [?e :o/a ?v] [?f :o/b ?v] [?f :o/a ?w] [(> ?w ?n)]]";
+        let ask = || own(query, "{\"inputs\": [5]}");
+        // PostgreSQL keeps a plan for all inputs from the sixth time on.
+        for _ in 0..7 {
+            assert_eq!(ask(), "[]");
+        }
+        // Another session's transaction doesn't empty this one's cache of plans.
+        Spi::run(
+            "INSERT INTO mentat_ql_s.current_long (store_id, e, a, v, tx) \
+             SELECT s.store_id, 5000000 + i, a.entid, i, 1 FROM generate_series(1, 1500) i, \
+             mentat.stores s, mentat_ql_s.schema a \
+             WHERE s.store_name = 'ql_s' AND a.ident IN (':o/a', ':o/b')",
+        )
+        .expect("rows");
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 3000").expect("guc");
+        assert_eq!(ask().matches("[").count(), 1 + 1495);
+    }
+
     /// mentat.temp_file_limit = '-1' is no limit, as the error's hint says.
     #[pg_test]
     fn temp_file_limit_can_be_turned_off() {
