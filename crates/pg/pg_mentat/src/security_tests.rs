@@ -758,6 +758,8 @@ mod tests {
             format!("SELECT * FROM edn_q_rows('{every}')"),
             format!("SELECT * FROM mentat_query_view('{every}', '{{}}')"),
             format!("SELECT mentat_explain('{every}', '{{}}')"),
+            "SELECT mentat_schema()".to_string(),
+            "SELECT schema('dc_s')".to_string(),
             "SELECT mentat_query_stats()".to_string(),
             "SELECT mentat_slow_queries()".to_string(),
             "SELECT mentat_storage_stats()".to_string(),
@@ -776,6 +778,8 @@ mod tests {
             .expect("control");
         let control = ["bigint > double precision", "count", "length", "type text"];
         assert_eq!(decoy_hits(), control);
+        // The first query of a session reads the schema.
+        crate::cache::invalidate_all_caches();
         Spi::run("SET LOCAL ROLE dc_reader").expect("role");
         for call in &calls {
             Spi::run(call).unwrap_or_else(|e| panic!("{call}: {e}"));
