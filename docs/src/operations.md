@@ -1048,3 +1048,47 @@ In one statement, the step to 1.18.0 takes locks that the next step can't let go
 writer waits for one of them and holds another, neither gets on. Then all writers wait for
 2 s, and the update fails with SQLSTATE 55P03 and a hint to use two statements, and changes
 nothing.
+
+### Functions and operators of other roles
+
+Until 1.22.0 the SQL of pg_mentat called PostgreSQL's functions and operators without their
+schema. A role that may create objects in a schema on your `search_path` could add one that
+fits better, and whoever used mentat ran it with their own rights. In a database made by
+PostgreSQL 14 or earlier, or upgraded or restored from one, that is every role, in `public`.
+1.23.0 names the schema, so no such object runs any more, and you need no change for that.
+There is one exception: with a `search_path` that lists `pg_catalog` after such a schema
+(`public, pg_catalog`), PostgreSQL takes an operator of that schema for its own, here and in
+your own queries. Leave `pg_catalog` out of the setting, and it comes first.
+
+The update also takes them out of what 1.22.0 and before had made with them: the views of
+named stores, `mentat.index_health`, `mentat.table_health`, and the full-text index on each
+store's log. A WARNING names each one and what it used:
+
+```text
+WARNING:  pg_mentat upgrade: view mentat_acme.entities used function public.count(bigint), which is neither PostgreSQL's nor pg_mentat's. It doesn't any more.
+```
+
+An index that you made with a function of your own is named too, and stays.
+
+To see whether somebody has tried this, list what has the name of something in PostgreSQL
+and doesn't belong to an extension, and look at the owner and the source of each. Run it
+before the update as well: it tells what the sessions of 1.22.0 could have run.
+
+```sql
+SELECT 'function' AS kind, p.oid::regprocedure::text AS name, p.proowner::regrole AS owner
+  FROM pg_proc p
+ WHERE p.pronamespace::regnamespace::text NOT IN ('pg_catalog', 'information_schema', 'mentat')
+   AND p.proname IN (SELECT proname FROM pg_proc WHERE pronamespace = 'pg_catalog'::regnamespace)
+   AND NOT EXISTS (SELECT FROM pg_depend d
+                    WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
+UNION ALL
+SELECT 'operator', o.oid::regoperator::text, o.oprowner::regrole
+  FROM pg_operator o
+ WHERE o.oprnamespace::regnamespace::text NOT IN ('pg_catalog', 'mentat')
+   AND NOT EXISTS (SELECT FROM pg_depend d
+                    WHERE d.classid = 'pg_operator'::regclass AND d.objid = o.oid AND d.deptype = 'e');
+```
+
+An empty result doesn't prove that there never was one: its owner can have dropped it. To
+close the door for all other code as well, run `REVOKE CREATE ON SCHEMA public FROM PUBLIC;`
+in each database, which is what PostgreSQL 15 and later start with.
