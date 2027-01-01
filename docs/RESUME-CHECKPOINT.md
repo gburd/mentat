@@ -778,3 +778,27 @@ DuckDB storage, test, qualify and re-release it. Don't change the README and reg
   edn_t / edn_q / create_gaps_view on nixpkgs' PostgreSQL 19.0. No new release
   needed (hound EC2 account not used). CI's nix-build job now builds
   pg_mentat-pg19 too (c4432e15; green, run 46643068946).
+
+## v1.23.0 released (2027-01-01): security fixes, correct history, right answers
+
+- Signed tag v1.23.0 on b7d738bff. Out: GitHub Release (8 assets, with the
+  security note on the release page), crates.io (22 crates), PGXN. DuckDB
+  registry: duckdb/community-extensions#4178, opened by hand; it needs the
+  maintainers' v1.5.6 dispatch after the merge. macOS arm64 was not built on the
+  fork (GitHub gave it no runner).
+- Gate: pgrx pg13-19 2395/0 each on the tagged commit; packages, upgrades from
+  1.18.0, 1.19.1, 1.21.1, and 1.22.0, live writers, and the DuckDB cross-version
+  test on e5edbf9f1, which differs from the tag in three test files only. The
+  published packages were installed and upgraded from 1.22.0 on 15-19.
+- CI on the tag is red in four jobs because of tests, not the product: time
+  limits that debug builds on GitHub's machines missed, and a test that took a
+  key=value DATABASE_URL for a URL. Fixed in 12d5a0e6c; CI on master is green.
+- Lessons: run the suites with CI's own commands (debug builds, its
+  DATABASE_URL) before the tag. Tests that read pg_locks must filter by pid, and
+  ones that read pg_indexes.indexdef must not look at other tests' schemas.
+  Statements that the manual gives a superuser need SET search_path first;
+  check-upgrade.sh runs them with functions of another role in place.
+- Closed: #337, #361, #363, #364, #368, #369, #407, #408, and those the commits
+  close. Still wrong in 1.23.0: #419.
+- Next: pgrx 0.20 needs Rust 1.99 and drops PostgreSQL 13 and 14 (undecided);
+  chrono's advisory is ignored in deny.toml until 2027-02-01 (#433).
