@@ -1,10 +1,11 @@
+use anyhow::Context;
 use mentatd::config::Config;
 use mentatd::metrics;
-use mentatd::pool::create_pool;
+use mentatd::pool::{create_pool, describe};
 use mentatd::server::{create_router, AppState};
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use tracing::{error, info};
+use tokio::signal::unix::{signal, SignalKind};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -16,11 +17,14 @@ async fn main() -> anyhow::Result<()> {
     metrics::register_metrics();
 
     info!("Starting mentatd server");
+    for warning in &config.warnings {
+        warn!("{warning}");
+    }
     info!("Configuration:");
     info!("  Server: {}:{}", config.server.host, config.server.port);
     info!(
         "  Database: {}",
-        mask_connection_string(&config.database.connection_string)
+        describe(&config.database.connection_string)
     );
     info!("  Pool size: {}", config.database.pool_size);
     info!(
@@ -40,12 +44,13 @@ async fn main() -> anyhow::Result<()> {
 
     info!("Testing database connection...");
     let client = pool.get().await.map_err(|e| {
-        error!("Failed to get database connection: {}", e);
-        anyhow::anyhow!("Database connection test failed: {}", e)
+        let e = anyhow::Error::new(e);
+        error!("Failed to get database connection: {e:#}");
+        e.context("Database connection test failed")
     })?;
 
     let version: String = client
-        .query_one("SELECT version()", &[])
+        .query_one("SELECT pg_catalog.version()", &[])
         .await
         .map_err(|e| {
             error!("Failed to query database: {}", e);
@@ -59,14 +64,22 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let state = AppState::new(pool, config.clone());
+    if let Err(e) = state.extension_schema(&client).await {
+        warn!("{e}");
+    }
+    // The pool would be one connection short for as long as this is held.
+    drop(client);
+
     let app = create_router(state);
 
-    let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
-        .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid server address: {}", e))?;
+    let host_port = (config.server.host.as_str(), config.server.port);
+    let listener = tokio::net::TcpListener::bind(host_port)
+        .await
+        .with_context(|| format!("can't listen on {}:{}", host_port.0, host_port.1))?;
+    let addr = listener.local_addr()?;
 
     if config.server.api_key.is_none() && !addr.ip().is_loopback() {
-        tracing::warn!(
+        warn!(
             "No API key is set and {} is reachable from other hosts: anyone who can \
              connect can read and change the data. Set MENTATD_API_KEY.",
             addr
@@ -78,10 +91,27 @@ async fn main() -> anyhow::Result<()> {
     info!("Health check: http://{}/health", addr);
     info!("Metrics: http://{}/metrics", addr);
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(stop_signal())
+        .await?;
 
     Ok(())
+}
+
+/// Waits for SIGTERM or SIGINT. In a container mentatd is process 1, for which
+/// the kernel ignores signals that have no handler.
+async fn stop_signal() {
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    info!("Stopping");
 }
 
 /// The file `MENTATD_CONFIG` names (an error if it can't be read), else
@@ -108,31 +138,5 @@ fn init_logging(level: &str, format: &str) {
         "json" => subscriber.json().init(),
         "pretty" => subscriber.pretty().init(),
         _ => subscriber.compact().init(),
-    }
-}
-
-fn mask_connection_string(s: &str) -> String {
-    if let Some(at_pos) = s.rfind('@') {
-        if let Some(colon_pos) = s[..at_pos].rfind(':') {
-            let mut masked = String::from(&s[..colon_pos + 1]);
-            masked.push_str("****");
-            masked.push_str(&s[at_pos..]);
-            return masked;
-        }
-    }
-    s.to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_mask_connection_string() {
-        let input = "postgresql://user:password@localhost:5432/db";
-        let output = mask_connection_string(input);
-        assert!(!output.contains("password"));
-        assert!(output.contains("****"));
-        assert!(output.contains("localhost"));
     }
 }

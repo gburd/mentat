@@ -14,21 +14,20 @@ pub enum PoolError {
 pub type DbPool = Pool;
 
 /// Create the connection pool. `statement_timeout` bounds every statement its
-/// connections run, and the wait for a free connection.
+/// connections run, and the wait for a free connection; 0 means no limit.
 pub fn create_pool(
     database: &DatabaseConfig,
     statement_timeout: Duration,
 ) -> Result<DbPool, PoolError> {
-    let invalid = |e: &dyn std::fmt::Display| PoolError::Config(e.to_string());
     let (connection, tls) = split_tls_options(&database.connection_string);
-    let config: tokio_postgres::Config = connection.parse().map_err(|e| invalid(&e))?;
+    let config: tokio_postgres::Config = connection.parse().map_err(invalid)?;
 
     let manager = Manager::new(config, tls_connector(&tls)?);
     let max_lifetime = Duration::from_secs(database.max_lifetime_secs);
     let set_timeout = format!("SET statement_timeout = {}", statement_timeout.as_millis());
     Pool::builder(manager)
         .max_size(database.pool_size)
-        .wait_timeout(Some(statement_timeout))
+        .wait_timeout((!statement_timeout.is_zero()).then_some(statement_timeout))
         .runtime(Runtime::Tokio1)
         .post_create(Hook::async_fn(move |client, _| {
             let set_timeout = set_timeout.clone();
@@ -49,7 +48,28 @@ pub fn create_pool(
             Ok(())
         }))
         .build()
-        .map_err(|e| invalid(&e))
+        .map_err(invalid)
+}
+
+/// The error with its causes, which name the option that is wrong.
+fn invalid(error: impl Into<anyhow::Error>) -> PoolError {
+    PoolError::Config(format!("{:#}", error.into()))
+}
+
+/// The connection string's target for the log, without the password, which can
+/// be in several places of the string.
+pub fn describe(connection: &str) -> String {
+    let (connection, _) = split_tls_options(connection);
+    match connection.parse::<tokio_postgres::Config>() {
+        Ok(c) => format!(
+            "{} at {:?} port {:?} as {}",
+            c.get_dbname().unwrap_or("(default)"),
+            c.get_hosts(),
+            c.get_ports(),
+            c.get_user().unwrap_or("(default)")
+        ),
+        Err(_) => "(unreadable connection string)".to_string(),
+    }
 }
 
 /// libpq's certificate options, which tokio-postgres doesn't parse.
@@ -132,8 +152,25 @@ mod tests {
         assert!(pool("postgresql://user:pass@localhost:5432/mentat").is_ok());
         assert!(pool("host=/var/run/postgresql dbname=mentat").is_ok());
         assert!(pool("not-a-valid-connection-string").is_err());
-        assert!(pool("host=localhost sslmode=nonsense").is_err());
+        let error = pool("host=localhost sslmode=nonsense").err().unwrap();
+        assert!(error.to_string().contains("sslmode"), "{error}");
         assert!(pool("host=localhost sslrootcert=/nonexistent.pem").is_err());
+    }
+
+    #[test]
+    fn the_log_shows_no_password() {
+        for connection in [
+            "postgresql://app:s3cret@db:5433/mentat",
+            "postgresql://app:s3cret@db:5433/mentat?sslmode=verify-full",
+            "postgresql://app@db:5433/mentat?password=s3cret",
+            "host=db port=5433 user=app password=s3cret dbname=mentat",
+            "host=db port=5433 user=app password='s3cret@x' dbname=mentat",
+        ] {
+            let shown = describe(connection);
+            let expected = r#"mentat at [Tcp("db")] port [5433] as app"#;
+            assert_eq!(shown, expected, "{connection}");
+        }
+        assert!(!describe("postgresql://app:s3cret@db:port").contains("s3cret"));
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use serde::Deserialize;
+use std::fmt::Display;
 use std::path::Path;
+use std::str::FromStr;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -11,15 +13,23 @@ pub enum ConfigError {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
     pub logging: LoggingConfig,
     #[serde(default)]
     pub circuit_breaker: CircuitBreakerConfig,
+    /// A section from before 1.23.0, which did away with the result cache.
+    #[serde(default)]
+    cache: Option<toml::Table>,
+    /// What to tell the operator about the configuration once logging runs.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     #[serde(default = "default_host")]
     pub host: String,
@@ -44,6 +54,7 @@ pub struct ServerConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DatabaseConfig {
     /// A PostgreSQL URL or `key=value` string. `sslmode` takes libpq's
     /// `disable`, `prefer`, `require`, `verify-ca` and `verify-full`.
@@ -55,6 +66,7 @@ pub struct DatabaseConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
@@ -63,6 +75,7 @@ pub struct LoggingConfig {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CircuitBreakerConfig {
     /// Error threshold before the circuit breaker opens. Default 50.
     #[serde(default = "default_cb_threshold")]
@@ -117,6 +130,21 @@ fn default_log_format() -> String {
     "compact".to_string()
 }
 
+/// The number in an environment variable. One that can't be read counts as
+/// unset, with a warning: Kubernetes sets `MENTATD_PORT=tcp://...` by itself for
+/// a service that is called mentatd.
+fn number<T: FromStr + Display>(name: &str, default: T, warnings: &mut Vec<String>) -> T {
+    let Ok(text) = std::env::var(name) else {
+        return default;
+    };
+    text.parse().unwrap_or_else(|_| {
+        warnings.push(format!(
+            "{name}={text:?} isn't a number here; using {default}"
+        ));
+        default
+    })
+}
+
 /// `MENTATD_API_KEY`; an empty value counts as unset.
 fn api_key_from_env() -> Option<String> {
     std::env::var("MENTATD_API_KEY")
@@ -131,21 +159,24 @@ impl Config {
         if let Some(key) = api_key_from_env() {
             config.server.api_key = Some(key);
         }
+        if config.cache.is_some() {
+            let warning = "the [cache] section has no effect: mentatd has no result cache";
+            config.warnings.push(warning.to_string());
+        }
         Ok(config)
     }
 
     pub fn from_env() -> Self {
+        let mut warnings = Vec::new();
+        if std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("MENTATD_CACHE_")) {
+            let warning = "MENTATD_CACHE_* has no effect: mentatd has no result cache";
+            warnings.push(warning.to_string());
+        }
         Self {
             server: ServerConfig {
                 host: std::env::var("MENTATD_HOST").unwrap_or_else(|_| default_host()),
-                port: std::env::var("MENTATD_PORT")
-                    .ok()
-                    .and_then(|p| p.parse().ok())
-                    .unwrap_or_else(default_port),
-                timeout: std::env::var("MENTATD_TIMEOUT")
-                    .ok()
-                    .and_then(|t| t.parse().ok())
-                    .unwrap_or_else(default_timeout),
+                port: number("MENTATD_PORT", default_port(), &mut warnings),
+                timeout: number("MENTATD_TIMEOUT", default_timeout(), &mut warnings),
                 api_key: api_key_from_env(),
                 allowed_origins: std::env::var("MENTATD_ALLOWED_ORIGINS")
                     .map(|v| {
@@ -159,29 +190,31 @@ impl Config {
             database: DatabaseConfig {
                 connection_string: std::env::var("DATABASE_URL")
                     .unwrap_or_else(|_| "postgresql://localhost/mentat".to_string()),
-                pool_size: std::env::var("DATABASE_POOL_SIZE")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(default_pool_size),
-                max_lifetime_secs: std::env::var("DATABASE_MAX_LIFETIME")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(default_max_lifetime),
+                pool_size: number("DATABASE_POOL_SIZE", default_pool_size(), &mut warnings),
+                max_lifetime_secs: number(
+                    "DATABASE_MAX_LIFETIME",
+                    default_max_lifetime(),
+                    &mut warnings,
+                ),
             },
             logging: LoggingConfig {
                 level: std::env::var("RUST_LOG").unwrap_or_else(|_| default_log_level()),
                 format: std::env::var("LOG_FORMAT").unwrap_or_else(|_| default_log_format()),
             },
             circuit_breaker: CircuitBreakerConfig {
-                error_threshold: std::env::var("MENTATD_CB_THRESHOLD")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(default_cb_threshold),
-                window_secs: std::env::var("MENTATD_CB_WINDOW_SECS")
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_else(default_cb_window_secs),
+                error_threshold: number(
+                    "MENTATD_CB_THRESHOLD",
+                    default_cb_threshold(),
+                    &mut warnings,
+                ),
+                window_secs: number(
+                    "MENTATD_CB_WINDOW_SECS",
+                    default_cb_window_secs(),
+                    &mut warnings,
+                ),
             },
+            cache: None,
+            warnings,
         }
     }
 }
@@ -278,6 +311,34 @@ mod tests {
         assert_eq!(config.server.host, "127.0.0.1");
         assert_eq!(config.server.port, 8080);
         assert_eq!(config.database.pool_size, 100);
+    }
+
+    #[test]
+    fn unknown_settings_are_refused_and_old_ones_named() {
+        let base = "[database]\nconnection_string = \"host=h\"\n[logging]\n";
+        // A misspelt key must not start a server without one.
+        for bad in [
+            "[server]\napikey = \"k\"",
+            "[server]\n[databse]\npool_size = 5",
+        ] {
+            let parsed = toml::from_str::<Config>(&format!("{base}{bad}"));
+            assert!(parsed.unwrap_err().to_string().contains("unknown field"));
+        }
+        let path = std::env::temp_dir().join(format!("mentatd-{}.toml", uuid::Uuid::new_v4()));
+        std::fs::write(&path, format!("{base}[server]\n[cache]\nenabled = true")).unwrap();
+        let config = Config::from_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(config.unwrap().warnings[0].contains("[cache]"));
+    }
+
+    #[test]
+    fn an_unreadable_number_gives_a_warning() {
+        let mut warnings = Vec::new();
+        // PATH is the one variable that is surely set, and no number.
+        assert_eq!(number("PATH", 30, &mut warnings), 30);
+        assert!(warnings[0].starts_with("PATH="), "{warnings:?}");
+        assert_eq!(number("MENTATD_NO_SUCH", 7, &mut warnings), 7);
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]
