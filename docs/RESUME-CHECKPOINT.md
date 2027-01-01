@@ -800,5 +800,6 @@ DuckDB storage, test, qualify and re-release it. Don't change the README and reg
   check-upgrade.sh runs them with functions of another role in place.
 - Closed: #337, #361, #363, #364, #368, #369, #407, #408, and those the commits
   close. Still wrong in 1.23.0: #419.
-- Next: pgrx 0.20 needs Rust 1.99 and drops PostgreSQL 13 and 14 (undecided);
+- Next: the next release drops PostgreSQL 13 and 14 (the user decided it on
+  2027-01-01), which pgrx 0.20 requires, and so does Rust 1.99;
   chrono's advisory is ignored in deny.toml until 2027-02-01 (#433).
