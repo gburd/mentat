@@ -102,6 +102,32 @@ CREATE OPERATOR CLASS @extschema@.edn_hash_ops FOR TYPE mentat.edn USING hash AS
 END
 $ops$;
 
+-- === sweep: what an object uses ===
+-- A view or an index keeps the functions and operators that it was made with.  Until 1.22.0
+-- a few were made with names looked up through the search_path, so they can hold one that
+-- another role made (see "sweep: functions" below).  This lists the views and indexes of all
+-- stores that use a function, operator or type which belongs neither to PostgreSQL nor to an
+-- extension, with the first such object.  PostgreSQL doesn't record the use of its own.
+-- Dropped again below.
+CREATE FUNCTION mentat._upgrade_foreign()
+RETURNS TABLE (rel OID, uses TEXT)
+LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT c.oid, min(pg_describe_object(d.refclassid, d.refobjid, 0))
+      FROM mentat.stores s
+      JOIN pg_namespace n ON n.nspname = s.schema_name
+      JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('v', 'i')
+      LEFT JOIN pg_rewrite r ON r.ev_class = c.oid
+      JOIN pg_depend d ON (d.classid, d.objid) = (CASE c.relkind WHEN 'v' THEN 'pg_rewrite'::regclass ELSE 'pg_class'::regclass END,
+                                                  CASE c.relkind WHEN 'v' THEN r.oid ELSE c.oid END)
+     WHERE (s.schema_name = 'mentat' OR s.schema_name = 'mentat_' || s.store_name)
+       AND d.refclassid IN ('pg_proc'::regclass, 'pg_operator'::regclass, 'pg_type'::regclass)
+       AND NOT EXISTS (SELECT 1 FROM pg_depend m
+                        WHERE m.classid = d.refclassid AND m.objid = d.refobjid AND m.deptype = 'e')
+     GROUP BY c.oid;
+$$;
+
 -- === pgw: transaction id sequences ===
 -- Transaction ids must be handed out in order (#412), so every store's
 -- partition_tx_seq gets CACHE 1.  ALTER SEQUENCE also throws away the ids that
@@ -121,12 +147,13 @@ $ops$;
 --
 -- After 30 s it stops with SQLSTATE 55P03 and has changed nothing.  Once it has the
 -- locks, new writes wait until the upgrade commits, holding what they have read:
--- nothing after this may lock a store's tables.  Add such locks to this block
--- instead.
+-- nothing after this may lock a store's tables or views.  Add such locks to this block
+-- instead.  ALTER VIEW ... OWNER TO its own owner changes nothing and locks just the view.
 DO $txseq$
 DECLARE
-    seq REGCLASS;
-    seqs REGCLASS[];
+    stmt TEXT;
+    stmts TEXT[];
+    foreign_ OID[];
     tries INT := 0;
     started TIMESTAMPTZ;
     patience INT := 1;  -- ms, for one try
@@ -159,17 +186,27 @@ BEGIN
             ELSE
                 LOCK TABLE mentat.stores IN SHARE MODE;
             END IF;
-            SELECT pg_catalog.array_agg(c.oid::regclass ORDER BY s.store_id) INTO seqs
+            foreign_ := ARRAY(SELECT rel FROM mentat._upgrade_foreign());
+            SELECT pg_catalog.array_agg(CASE c.relkind
+                       WHEN 'S' THEN pg_catalog.format('ALTER SEQUENCE %s CACHE 1', c.oid::regclass)
+                       WHEN 'v' THEN pg_catalog.format('ALTER VIEW %s OWNER TO %s', c.oid::regclass, c.relowner::regrole)
+                       ELSE pg_catalog.format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', c.oid::regclass)
+                       END ORDER BY c.relkind, s.store_id, c.oid) INTO stmts
               FROM mentat.stores s
               JOIN pg_namespace n ON n.nspname = s.schema_name
-              JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'partition_tx_seq'
-                             AND c.relkind = 'S'
-             WHERE s.schema_name = 'mentat' OR s.schema_name = 'mentat_' || s.store_name;
-            FOREACH seq IN ARRAY seqs LOOP
+              JOIN pg_class c ON c.relnamespace = n.oid
+             WHERE (s.schema_name = 'mentat' OR s.schema_name = 'mentat_' || s.store_name)
+               AND (c.relkind = 'S' AND c.relname = 'partition_tx_seq'
+                    OR c.relkind = 'v' AND s.schema_name = 'mentat'
+                       AND c.relname IN ('index_health', 'table_health', 'store_overview')
+                    OR c.relkind = 'v' AND c.oid = ANY (foreign_)
+                    OR c.relkind = 'r' AND c.oid IN (SELECT i.indrelid FROM pg_index i
+                                                      WHERE i.indexrelid = ANY (foreign_)));
+            FOREACH stmt IN ARRAY stmts LOOP
                 -- What is left of this try.
                 PERFORM pg_catalog.set_config('lock_timeout', greatest(1, patience - pg_catalog.date_part(
                     'epoch', pg_catalog.clock_timestamp() - started) * 1000)::INT || 'ms', true);
-                EXECUTE pg_catalog.format('ALTER SEQUENCE %s CACHE 1', seq);
+                EXECUTE stmt;
             END LOOP;
             EXIT;
         EXCEPTION WHEN lock_not_available THEN
@@ -2736,6 +2773,225 @@ $$;
     END;
     $$ LANGUAGE plpgsql;
 -- === sweep: end of functions ===
+
+-- === sweep: existing stores ===
+-- Each named store has 20 views and 5 functions of its own.  The functions call PostgreSQL's
+-- by name each time they run, so all get their definition of 1.23.0.  A view is replaced if it
+-- holds something that isn't PostgreSQL's or an extension's.  CREATE OR REPLACE keeps the
+-- owner, the privileges and the views that somebody built on it.  A function also keeps what
+-- its owner set with ALTER FUNCTION.  In an extension's script it refuses an object that isn't
+-- the extension's (CVE-2022-2625), so each is one while it is replaced.
+--
+-- What can't be replaced, because its owner changed its columns or its result, stays as it is,
+-- and a WARNING names it.
+DO $stores$
+DECLARE
+    st RECORD;
+    obj RECORD;
+    idx RECORD;
+    oid_ OID;
+    ident TEXT;
+    member NAME;
+    foreign_ JSONB := (SELECT pg_catalog.jsonb_object_agg(rel, uses) FROM mentat._upgrade_foreign());
+    found_ TEXT;
+    old_def TEXT;
+    old_tag TEXT;
+    new_def TEXT;
+    old_path TEXT := pg_catalog.current_setting('search_path');
+BEGIN
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
+    FOR st IN
+        SELECT s.store_name, n.oid AS ns, n.nspname
+          FROM mentat.stores s
+          JOIN pg_namespace n ON n.nspname = s.schema_name
+         WHERE s.schema_name = 'mentat_' || s.store_name
+           AND s.store_name ~ '^[A-Za-z_][A-Za-z0-9_]*$'
+           AND pg_catalog.length(s.store_name) <= 56
+           AND pg_catalog.lower(s.store_name) NOT IN ('default', 'information_schema')
+           AND pg_catalog.lower(s.store_name) NOT LIKE 'pg\_%'
+           -- Not a store that the upgrade to 1.18.0 couldn't convert.
+           AND EXISTS (SELECT 1 FROM pg_class c WHERE c.relnamespace = n.oid AND c.relname = 'current_text')
+         ORDER BY s.store_id
+    LOOP
+        FOR obj IN SELECT * FROM mentat._store_virtual_tables(st.store_name) LOOP
+            found_ := NULL;
+            IF obj.kind = 'VIEW' THEN
+                oid_ := (SELECT c.oid FROM pg_class c
+                          WHERE c.relnamespace = st.ns AND c.relname = obj.name AND c.relkind = 'v');
+                found_ := foreign_ ->> oid_::text;
+                CONTINUE WHEN found_ IS NULL;
+                ident := pg_catalog.format('%I.%I', st.nspname, obj.name);
+            ELSE
+                oid_ := (SELECT p.oid FROM pg_proc p WHERE p.prokind = 'f' AND p.oid = pg_catalog.to_regprocedure(
+                             pg_catalog.format('%I.%I(%s)', st.nspname, obj.name, obj.args)));
+                CONTINUE WHEN oid_ IS NULL;
+                ident := oid_::regprocedure::TEXT;
+                -- All but the body, which comes last between two equal tags.  Not found by what
+                -- it says: the owner can have put the same text in front of it.
+                SELECT pg_catalog.left(def, pg_catalog.length(def) - pg_catalog.length(tag) - pg_catalog.length(p.prosrc)),
+                       tag INTO old_def, old_tag
+                  FROM pg_proc p
+                  JOIN pg_language l ON l.oid = p.prolang AND l.lanname = 'plpgsql',
+                       pg_catalog.pg_get_functiondef(p.oid) AS def,
+                       pg_catalog.substring(def, '\$functionx*\$\n$') AS tag
+                 WHERE p.oid = oid_;
+            END IF;
+            member := (SELECT e.extname FROM pg_depend d JOIN pg_extension e ON e.oid = d.refobjid
+                        WHERE d.objid = oid_ AND d.deptype = 'e' AND d.refclassid = 'pg_extension'::regclass
+                          AND d.classid = CASE obj.kind WHEN 'VIEW' THEN 'pg_class' ELSE 'pg_proc' END::regclass);
+            IF member <> 'pg_mentat' THEN
+                RAISE WARNING 'pg_mentat upgrade: % % of store "%" not replaced: it belongs to extension %.',
+                    pg_catalog.lower(obj.kind), ident, st.store_name, member;
+                CONTINUE;
+            END IF;
+            BEGIN
+                IF member IS NULL THEN
+                    EXECUTE pg_catalog.format('ALTER EXTENSION pg_mentat ADD %s %s', obj.kind, ident);
+                END IF;
+                EXECUTE obj.sql;
+                IF obj.kind = 'FUNCTION' THEN
+                    -- The old definition with the new body, if that differs from what there is now.
+                    SELECT old_def || p.prosrc || old_tag, pg_catalog.pg_get_functiondef(p.oid)
+                      INTO old_def, new_def FROM pg_proc p WHERE p.oid = oid_;
+                    IF old_def <> new_def THEN
+                        EXECUTE old_def;
+                    END IF;
+                END IF;
+                IF member IS NULL THEN
+                    EXECUTE pg_catalog.format('ALTER EXTENSION pg_mentat DROP %s %s', obj.kind, ident);
+                END IF;
+                IF found_ IS NOT NULL THEN
+                    RAISE WARNING 'pg_mentat upgrade: view % used %, which is neither PostgreSQL''s nor pg_mentat''s. It doesn''t any more.',
+                        ident, found_ USING HINT = 'Find out who made that, and when: whoever read the view ran it.';
+                END IF;
+            EXCEPTION WHEN invalid_table_definition OR invalid_function_definition THEN
+                RAISE WARNING 'pg_mentat upgrade: % % of store "%" not replaced (%: %). %',
+                    pg_catalog.lower(obj.kind), ident, st.store_name, SQLSTATE, SQLERRM,
+                    CASE WHEN found_ IS NULL THEN 'It calls functions by name only: put "SET search_path = pg_catalog, pg_temp" on it.'
+                         ELSE 'It uses ' || found_ || ', which is neither PostgreSQL''s nor pg_mentat''s.' END;
+            END;
+        END LOOP;
+    END LOOP;
+
+    -- The full-text index that every store has on its log is made again if it holds such a
+    -- function.  Others are only named: somebody made them.
+    FOR idx IN
+        SELECT i.indexrelid::regclass::text AS name, c.relname, i.indrelid::regclass AS tab, f.uses AS found_
+          FROM mentat._upgrade_foreign() f
+          JOIN pg_index i ON i.indexrelid = f.rel
+          JOIN pg_class c ON c.oid = f.rel
+         ORDER BY 1
+    LOOP
+        IF idx.relname = 'idx_datoms_text_new_fts'
+           AND (SELECT pg_catalog.count(*) FROM pg_attribute a
+                 WHERE a.attrelid = idx.tab AND NOT a.attisdropped
+                   AND (a.attname, a.atttypid) IN (('v', 'text'::regtype), ('added', 'boolean'::regtype))) = 2 THEN
+            EXECUTE pg_catalog.format('DROP INDEX %s', idx.name);
+            EXECUTE pg_catalog.format('CREATE INDEX %I ON %s USING gin (pg_catalog.to_tsvector(''english''::pg_catalog.regconfig, v)) '
+                                      'WHERE added', idx.relname, idx.tab);
+            RAISE WARNING 'pg_mentat upgrade: index % used %, which is neither PostgreSQL''s nor pg_mentat''s. It doesn''t any more.',
+                idx.name, idx.found_ USING HINT = 'Find out who made that, and when: whoever wrote a text to the store ran it.';
+        ELSE
+            RAISE WARNING 'pg_mentat upgrade: index % uses %, which is neither PostgreSQL''s nor an extension''s.',
+                idx.name, idx.found_ USING HINT = 'Whoever writes to the table runs it. If you don''t know it, drop the index and make it again.';
+        END IF;
+    END LOOP;
+    FOR idx IN
+        SELECT f.rel::regclass::text AS name, f.uses AS found_ FROM mentat._upgrade_foreign() f
+         WHERE f.rel IN ('mentat.index_health'::regclass, 'mentat.table_health'::regclass, 'mentat.store_overview'::regclass)
+    LOOP
+        RAISE WARNING 'pg_mentat upgrade: view % used %, which is neither PostgreSQL''s nor pg_mentat''s. It doesn''t any more.',
+            idx.name, idx.found_ USING HINT = 'Find out who made that, and when: whoever read the view ran it.';
+    END LOOP;
+    PERFORM pg_catalog.set_config('search_path', old_path, true);
+END
+$stores$;
+
+DROP FUNCTION mentat._upgrade_foreign();
+
+-- sql/monitoring_views.sql
+-- mentat.index_health: Per-index statistics including bloat estimates
+CREATE OR REPLACE VIEW mentat.index_health AS
+SELECT
+    i.schemaname::pg_catalog.text || '.' || i.relname::pg_catalog.text AS table_name,
+    i.indexrelname AS index_name,
+    pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.indexrelid)) AS index_size,
+    pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(i.relid)) AS table_size,
+    i.idx_scan AS index_scans,
+    i.idx_tup_fetch AS rows_fetched,
+    t.n_dead_tup AS dead_tuples,
+    t.n_live_tup AS live_tuples,
+    CASE
+        WHEN t.n_live_tup + t.n_dead_tup > 0 THEN
+            pg_catalog.round(
+                (t.n_dead_tup::NUMERIC / (t.n_live_tup + t.n_dead_tup)::NUMERIC) * 100::NUMERIC,
+                1
+            )
+        ELSE 0
+    END AS bloat_estimate_pct,
+    t.last_vacuum,
+    t.last_autovacuum,
+    t.last_analyze,
+    t.last_autoanalyze
+FROM pg_catalog.pg_stat_user_indexes i
+JOIN pg_catalog.pg_stat_user_tables t ON t.relid = i.relid
+WHERE i.schemaname = 'mentat'
+ORDER BY pg_catalog.pg_relation_size(i.indexrelid) DESC;
+
+-- mentat.table_health: Per-table statistics and maintenance status
+CREATE OR REPLACE VIEW mentat.table_health AS
+SELECT
+    schemaname::pg_catalog.text || '.' || relname::pg_catalog.text AS table_name,
+    n_live_tup AS live_tuples,
+    n_dead_tup AS dead_tuples,
+    CASE
+        WHEN n_live_tup + n_dead_tup > 0 THEN
+            pg_catalog.round(
+                (n_dead_tup::NUMERIC / (n_live_tup + n_dead_tup)::NUMERIC) * 100::NUMERIC,
+                1
+            )
+        ELSE 0
+    END AS dead_pct,
+    pg_catalog.pg_size_pretty(pg_catalog.pg_relation_size(relid)) AS table_size,
+    pg_catalog.pg_size_pretty(pg_catalog.pg_total_relation_size(relid)) AS total_size,
+    last_vacuum,
+    last_autovacuum,
+    last_analyze,
+    last_autoanalyze,
+    vacuum_count,
+    autovacuum_count,
+    analyze_count,
+    autoanalyze_count
+FROM pg_catalog.pg_stat_user_tables
+WHERE schemaname = 'mentat'
+ORDER BY pg_catalog.pg_total_relation_size(relid) DESC;
+
+-- mentat.store_overview: Per-store datom counts by value type.
+--
+-- Aggregates the default store's live datoms (`mentat.current_datoms`, the
+-- current_<type> projections) grouped by `value_type_tag`. Not the log: it
+-- keeps a replaced or retracted value's added = true row (#395).
+CREATE OR REPLACE VIEW mentat.store_overview AS
+WITH counts AS (
+    SELECT value_type_tag, pg_catalog.count(*) AS cnt
+    FROM mentat.current_datoms
+    GROUP BY value_type_tag
+)
+SELECT
+    s.store_name,
+    s.store_id,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 0), 0)::BIGINT  AS ref_datoms,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 1), 0)::BIGINT  AS boolean_datoms,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 2), 0)::BIGINT  AS long_datoms,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 3), 0)::BIGINT  AS double_datoms,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 4), 0)::BIGINT  AS instant_datoms,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 7), 0)::BIGINT  AS text_datoms,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 8), 0)::BIGINT  AS keyword_datoms,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 10), 0)::BIGINT AS uuid_datoms,
+    COALESCE((SELECT cnt FROM counts WHERE value_type_tag = 11), 0)::BIGINT AS bytes_datoms,
+    COALESCE((SELECT pg_catalog.sum(cnt) FROM counts), 0)::BIGINT                      AS total_datoms
+FROM mentat.stores s
+ORDER BY s.store_name;
 
 -- src/functions/script.rs.  Only builds with the feature `script` have it.
 DO $eval$

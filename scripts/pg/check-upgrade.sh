@@ -10,7 +10,9 @@
 # the last one before the newest upgrade script's target, and 1.18.0) it
 # installs that release's own files, creates a default store and a store
 # "acme" with data, installs the current files again, updates, compares the
-# catalog with a fresh install's, and reads and writes both stores.
+# catalog with a fresh install's, and reads and writes both stores. Functions
+# that another role made in public are there from the start: until 1.22.0 some
+# views, an index and the functions of a store took them for PostgreSQL's own.
 #
 # Needs curl; downloads go to $CACHE (default: a temporary directory).
 set -euo pipefail
@@ -63,6 +65,13 @@ seed="[{:db/ident :p/name :db/valueType :db.type/string :db/cardinality :db.card
 rows="[{:p/name \"ann\" :p/age 1 :p/tag [:t/x :t/y]} {:p/name \"bob\" :p/age 2}]"
 people="[:find ?n ?a :where [?e :p/name ?n] [?e :p/age ?a] :order (asc ?n)]"
 
+# What another role can make, if it may create objects in public.
+decoys="CREATE FUNCTION public.decoy_step(bigint, bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint';
+CREATE AGGREGATE public.count(bigint) (sfunc = public.decoy_step, stype = bigint, initcond = '0');
+CREATE FUNCTION public.to_tsvector(text, text) RETURNS tsvector LANGUAGE sql IMMUTABLE AS \$\$SELECT ''::tsvector\$\$;
+CREATE FUNCTION public.decoy_concat(name, text) RETURNS text LANGUAGE sql IMMUTABLE AS \$\$SELECT 'decoy'::text\$\$;
+CREATE OPERATOR public.|| (leftarg = name, rightarg = text, function = public.decoy_concat);"
+
 failed=0
 check() { # <what> <expected> <actual>
     [ "$2" = "$3" ] && return
@@ -80,7 +89,9 @@ for v in "${versions[@]}"; do
     pg restart
     db=from_${v//./_}
     sql postgres -c "CREATE DATABASE $db"
-    sql "$db" -c 'CREATE EXTENSION pg_mentat' -c "SELECT create_store('acme')" >/dev/null
+    sql "$db" <<<"$decoys"
+    sql "$db" -c 'CREATE EXTENSION pg_mentat' -c "SELECT create_store('acme')" \
+        -c 'CREATE VIEW on_store AS SELECT * FROM mentat_acme.schema_summary' >/dev/null
     for store in default acme; do
         for tx in "$seed" "$rows" '[[:db/add [:p/name "ann"] :p/age 3]]'; do
             sql "$db" -v s="$store" -v tx="$tx" <<<"SELECT t(:'s', :'tx')" >/dev/null
@@ -102,6 +113,12 @@ for v in "${versions[@]}"; do
         sql "$db" -v s="$store" <<<"SELECT t(:'s', '[[:db/add [:p/name \"ann\"] :p/age 4]]')" >/dev/null
         check "$v $store: data after a write" '[["ann", 4], ["bob", 2]]' "$(q "$people")"
     done
+    check "$v: a view on a view of the store" ':p/age 2' \
+        "$(sql "$db" -F ' ' -c "SELECT ident, entity_count FROM on_store WHERE ident = ':p/age'")"
+    check "$v: objects that use a decoy" '' "$(sql "$db" -c "SELECT DISTINCT pg_describe_object(classid, objid, 0)
+        FROM pg_depend WHERE refobjid IN (SELECT oid FROM pg_proc WHERE pronamespace = 'public'::regnamespace
+             AND (proname LIKE 'decoy%' OR oid::regprocedure::text ~ '^(public\\.)?(count\\(bigint|to_tsvector\\(text)'))
+          AND deptype = 'n' AND classid IN ('pg_rewrite'::regclass, 'pg_class'::regclass)")"
     check "$v: projection mismatches" 0 "$(sql "$db" -c 'SELECT mentat.verify_current_projection(0)')"
     echo "checked $v -> $newest on PostgreSQL $major"
 done

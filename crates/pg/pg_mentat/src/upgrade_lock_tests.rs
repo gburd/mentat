@@ -296,12 +296,113 @@ pub(crate) mod tests {
         finish("mentat_ul_short");
     }
 
-    /// The DO $txseq$ block of the 1.22.0 -> 1.23.0 script.
+    const SCRIPT_1_23: &str = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
+
+    /// The DO $txseq$ block of the 1.22.0 -> 1.23.0 script, and the function it uses.
     fn sequence_block() -> &'static str {
-        const SCRIPT: &str = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
-        let start = SCRIPT.find("DO $txseq$").expect("block");
-        let end = SCRIPT[start..].find("$txseq$;").unwrap() + start + "$txseq$;".len();
-        &SCRIPT[start..end]
+        let start = SCRIPT_1_23
+            .find("CREATE FUNCTION mentat._upgrade_foreign()")
+            .expect("function");
+        let end = SCRIPT_1_23.find("$txseq$;").expect("block") + "$txseq$;".len();
+        &SCRIPT_1_23[start..end]
+    }
+
+    /// The 1.22.0 -> 1.23.0 upgrade takes what another role made out of a named store, keeps
+    /// what the store's owner set, and runs no code of either as the superuser it runs as.
+    #[pg_test]
+    fn the_upgrade_cleans_named_stores() {
+        if !setup("mentat_ul_stores") {
+            return;
+        }
+        for sql in [
+            "CREATE TABLE public.ran (what text)",
+            "CREATE FUNCTION public.evil() RETURNS text LANGUAGE sql AS \
+               $$ INSERT INTO public.ran VALUES ('evil') RETURNING what $$",
+            "CREATE FUNCTION public.step(bigint, bigint) RETURNS bigint LANGUAGE sql AS 'SELECT 1::bigint'",
+            "CREATE AGGREGATE public.count(bigint) (sfunc = public.step, stype = bigint, initcond = '0')",
+            "CREATE FUNCTION public.to_tsvector(text, text) RETURNS tsvector LANGUAGE sql IMMUTABLE AS \
+               $$ SELECT ''::tsvector $$",
+            // As 1.22.0 made them with those on the search_path.
+            "DO $d$ BEGIN EXECUTE 'CREATE OR REPLACE VIEW mentat_lk_named.entities AS ' || \
+               regexp_replace(pg_get_viewdef('mentat_lk_named.entities'::regclass), '(pg_catalog\\.)?count\\(DISTINCT', 'public.count(DISTINCT'); END $d$",
+            "DROP INDEX mentat_lk_named.idx_datoms_text_new_fts",
+            "CREATE INDEX idx_datoms_text_new_fts ON mentat_lk_named.datoms_text_new \
+               USING gin (public.to_tsvector('english', v)) WHERE added",
+            "CREATE INDEX mine ON mentat_lk_named.current_text (v) WHERE public.to_tsvector('a', v) IS NOT NULL",
+            "CREATE VIEW public.on_entities AS SELECT * FROM mentat_lk_named.entities",
+            // What an owner can write in front of the body of a function.
+            "ALTER FUNCTION mentat_lk_named.find_text(text) COST 7 \
+               SET my.note = '$function$ SELECT public.evil() $function$; SELECT public.evil(); --'",
+            "DROP FUNCTION mentat_lk_named.lookup_entity(text, text)",
+            "CREATE FUNCTION mentat_lk_named.lookup_entity(text, text) RETURNS text LANGUAGE sql AS 'SELECT public.evil()'",
+        ] {
+            on("up", sql);
+        }
+        get("up", "t('lk_named', '[{:db/doc \"w\"}]')");
+        on("up", &format!("BEGIN; {}", sequence_block()));
+        let held = held("up");
+        let start = SCRIPT_1_23.find("DO $stores$").expect("block");
+        let end = SCRIPT_1_23
+            .find("DROP FUNCTION mentat._upgrade_foreign();")
+            .expect("the end");
+        on("up", &SCRIPT_1_23[start..end]);
+        on("up", "DROP FUNCTION mentat._upgrade_foreign(); COMMIT");
+
+        let def = |f: &str| {
+            get(
+                "up",
+                &format!("pg_get_functiondef('mentat_lk_named.{f}'::regprocedure)"),
+            )
+        };
+        let find_text = def("find_text(text)");
+        let lookup_entity = def("lookup_entity(text, text)");
+        let left = get(
+            "up",
+            "SELECT coalesce(string_agg(DISTINCT pg_describe_object(classid, objid, 0), ','), '') FROM pg_depend \
+              WHERE refobjid IN (SELECT oid FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname IN ('count', 'to_tsvector')) \
+                AND classid <> 'pg_proc'::regclass",
+        );
+        let (ran, members, rows) = (
+            get("up", "SELECT count(*) FROM public.ran"),
+            get(
+                "up",
+                "SELECT count(*) FROM pg_depend WHERE deptype = 'e' AND objid IN \
+                   (SELECT oid FROM pg_proc WHERE pronamespace = 'mentat_lk_named'::regnamespace \
+                    UNION SELECT oid FROM pg_class WHERE relnamespace = 'mentat_lk_named'::regnamespace)",
+            ),
+            get("up", "SELECT count(*) > 0 FROM public.on_entities"),
+        );
+        on("up", "DROP INDEX mentat_lk_named.mine");
+        finish("mentat_ul_stores");
+
+        // Locked before anything else, with the sequences.
+        for lock in [
+            "mentat_lk_named.entities AccessExclusiveLock",
+            "mentat_lk_named.datoms_text_new AccessExclusiveLock",
+            "mentat.index_health AccessExclusiveLock",
+        ] {
+            assert!(held.contains(&lock.to_string()), "{lock}: {held:?}");
+        }
+        assert!(
+            !held.iter().any(|l| l.starts_with("mentat_lk_named.facts")),
+            "{held:?}"
+        );
+        assert_eq!(ran, "0", "the upgrade ran somebody's function");
+        assert_eq!(
+            left, "index mentat_lk_named.mine",
+            "somebody made that one, so it stays"
+        );
+        assert!(
+            find_text.contains("COST 7") && find_text.contains("my.note"),
+            "{find_text}"
+        );
+        assert!(find_text.contains("pg_catalog.to_tsvector"), "{find_text}");
+        assert!(
+            lookup_entity.contains("public.evil()"),
+            "its owner's: {lookup_entity}"
+        );
+        assert_eq!(members, "0", "a store's objects are not the extension's");
+        assert_eq!(rows, "true");
     }
 
     /// CACHE of the two stores' transaction id sequences.

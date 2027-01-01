@@ -174,8 +174,8 @@ fn the_1_23_0_edge_has_the_fresh_edn_operators() {
     }
 }
 
-/// The 1.22.0 -> 1.23.0 upgrade gives each function that it replaces the definition a
-/// fresh install has.  scripts/pg/check-upgrade.sh finds one that it forgets.
+/// The 1.22.0 -> 1.23.0 upgrade gives each function and view that it replaces the definition
+/// a fresh install has.  scripts/pg/check-upgrade.sh finds one that it forgets.
 #[test]
 fn the_1_23_0_edge_has_the_fresh_definitions() {
     let edge = include_str!("../sql/pg_mentat--1.22.0--1.23.0.sql");
@@ -201,6 +201,9 @@ fn the_1_23_0_edge_has_the_fresh_definitions() {
         functions += 1;
     }
     assert!(functions > 90, "{functions}");
+    let views = include_str!("../sql/monitoring_views.sql");
+    let views = &views[views.find("-- mentat.index_health").unwrap()..];
+    assert!(edge.contains(views));
 }
 
 /// The upgrade to 1.23.0 gives the functions that write their new C symbols as a fresh
