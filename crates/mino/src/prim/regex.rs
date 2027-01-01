@@ -25,7 +25,7 @@ use crate::prim::regex_cost::{define_once, levels, Cost};
 use crate::prim::regex_vm::Vm;
 use crate::value::{RegexVal, Value};
 use crate::work;
-use fancy_regex::{CompileError, Expr, Regex, RegexInput};
+use fancy_regex::{CompileError, Expr, LookAround, Regex, RegexInput};
 use gc::Gc;
 use regex_automata::hybrid::{dfa, regex as lazy, LazyStateID};
 use regex_automata::meta;
@@ -185,6 +185,15 @@ fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<
     it.charge_time(start.elapsed())?;
     let (levels, tree) = tree.map_err(|_| invalid(ctx))?;
     check_levels(it, levels, ctx)?;
+    // `uses_unsupported` doesn't see one with a space in it, as in `(?x)( ?<=a)`. Going
+    // back in the text fails at its start without a look at it, and can take long.
+    let behind = |expr: &Expr| {
+        use LookAround::{LookBehind, LookBehindNeg};
+        matches!(expr, Expr::LookAround(_, LookBehind | LookBehindNeg))
+    };
+    if tree.expr.has_descendant_or_self(behind) {
+        return Err(invalid(ctx));
+    }
     let start = Instant::now();
     let cost = Cost::new(&source, &tree.expr);
     drop(tree);
@@ -1276,6 +1285,8 @@ mod tests {
         // Lookbehind and scoped flag groups still throw MCT001.
         for e in [
             r#"(re-find #"(?<=a)b" "ab")"#,
+            r#"(re-find #"(?x)( ?<=a)b" "ab")"#,
+            r#"(re-matches #"(?x)a( (?#-)?<!b)b" "ab")"#,
             r#"(re-find #"(?i:foo)" "FOO")"#,
         ] {
             assert!(it.eval_str(e).is_err(), "expected throw: {e}");
