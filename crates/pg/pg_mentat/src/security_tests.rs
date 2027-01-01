@@ -798,7 +798,8 @@ mod tests {
         let hits = Spi::get_one::<Vec<String>>(
             "SELECT pg_catalog.array_agg(d.name ORDER BY d.name COLLATE \"C\") \
                FROM pg_catalog.pg_locks l JOIN public.decoys d ON d.id = l.objid::bigint::integer \
-              WHERE l.locktype = 'advisory' AND l.classid::bigint = 20231",
+              WHERE l.locktype = 'advisory' AND l.classid::bigint = 20231 \
+                AND l.pid = pg_catalog.pg_backend_pid()",
         );
         Spi::run("SELECT pg_catalog.pg_advisory_unlock_all()").expect("unlock");
         hits.expect("hits").unwrap_or_default()
@@ -1107,7 +1108,8 @@ SELECT mentat.partman_run_maintenance()"#,
                PERFORM pg_catalog.set_config('search_path', 'pg_catalog', false); \
                SELECT string_agg(d.name, ', ') INTO hits \
                  FROM pg_locks l JOIN public.decoys d ON d.id = l.objid::bigint::integer \
-                WHERE l.locktype = 'advisory' AND l.classid::bigint = 20231; \
+                WHERE l.locktype = 'advisory' AND l.classid::bigint = 20231 \
+                  AND l.pid = pg_backend_pid(); \
                RETURN err || COALESCE(' RAN ' || hits, ''); END $$",
         );
         let data = [
