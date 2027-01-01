@@ -506,6 +506,49 @@ mod tests {
         assert_eq!(ask().matches("[").count(), 1 + 1495);
     }
 
+    /// The time grows with the store, not with its square, also where PostgreSQL
+    /// expects too few rows: a wide or runs once, not for each row beside it, the
+    /// ors of a not are joined with each other, and so are nots inside nots.
+    #[pg_test]
+    fn no_clause_is_run_for_each_row() {
+        own_store(1000);
+        schema(&[("n/ok", "boolean")]);
+        let analyze = || {
+            Spi::run(
+                "ANALYZE mentat_ql_s.current_long, mentat_ql_s.current_text, \
+                 mentat_ql_s.current_boolean",
+            )
+            .expect("analyze");
+        };
+        let count = |clauses: &str, limit_ms: i32| {
+            Spi::run(&format!("SET LOCAL mentat.query_timeout_ms = {limit_ms}")).expect("guc");
+            let query = format!("[:find (count ?e) . :where [?e :o/a ?a] {clauses}]");
+            own(&query, "{}")
+        };
+        analyze();
+        // PostgreSQL takes each of the two for true of one row in 200.
+        let few = "[(- ?a ?a) ?x] [(= ?x 0)] [(* ?a 0) ?y] [(= ?y 0)]";
+        let arms: String = (500..1100).map(|i| format!("[?e :o/b {i}] ")).collect();
+        assert_eq!(count(&format!("{few} (or {arms})"), 8000), "500");
+        entities(1000..5000, |i| {
+            format!(":o/a {i} :o/b {i} :n/ok {}", i % 2 == 0)
+        });
+        analyze();
+        let pairs: String = (0..6)
+            .map(|i| {
+                format!(
+                    "(or [?e :o/b {}] [?e :n/ok true] [?e :n/ok false]) ",
+                    9000 + i
+                )
+            })
+            .collect();
+        assert_eq!(count(&format!("(not {pairs})"), 2000), "1000");
+        let nots = (0..14).fold("[?e :n/ok true]".to_string(), |inner, _| {
+            format!("(not [?e _ ?a] {inner})")
+        });
+        assert_eq!(count(&nots, 2000), "2000");
+    }
+
     /// mentat.temp_file_limit = '-1' is no limit, as the error's hint says.
     #[pg_test]
     fn temp_file_limit_can_be_turned_off() {
