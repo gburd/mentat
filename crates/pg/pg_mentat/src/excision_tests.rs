@@ -368,6 +368,18 @@ mod tests {
                 "{store}"
             );
         }
+
+        // What an excision left in the log of the default store stays out of the current
+        // state. The WARNING about excised entities says so, and the one about facts to
+        // settle with repair_tx_order doesn't name it as well.
+        Spi::run(
+            "SELECT t('default', '[{:x/plan \"left\"}]'); \
+             INSERT INTO mentat.excision_log (entity_ids) \
+             SELECT ARRAY[e] FROM mentat.current_text WHERE v = 'left'; \
+             DELETE FROM mentat.current_text WHERE v = 'left'",
+        )
+        .expect("left");
+        assert_eq!(text("SELECT pg_temp.warning(0)"), "");
     }
 
     /// A store can have the name of another one that is gone, and the same entity ids. A
@@ -436,6 +448,24 @@ mod tests {
         )
         .expect("an excision before the store was made");
         assert_eq!(named("exn_live"), (String::new(), String::new()));
+
+        // One that happened since, under a name that the store can have had then. The default
+        // store always had its own.
+        Spi::run(
+            "SELECT t('default', '[{:db/ident :x/n :db/valueType :db.type/string \
+                                   :db/cardinality :db.cardinality/one}]'); \
+             SELECT t('default', '[{:x/n \"lost in default\"}]'); \
+             DELETE FROM mentat.current_text WHERE v = 'lost in default'; \
+             INSERT INTO mentat.excision_log (store_name, entity_ids) \
+             SELECT 'exn_then', array_agg(e) FROM (SELECT e FROM ids UNION ALL \
+                    SELECT e FROM mentat.datoms_text_new WHERE v = 'lost in default') x",
+        )
+        .expect("another name");
+        assert_eq!(
+            named("exn_live"),
+            ("lost".to_string(), "exn_then".to_string())
+        );
+        assert_eq!(named("default"), (String::new(), String::new()));
     }
 
     /// A rebuild that waited for an open transaction knows what that one wrote on an
