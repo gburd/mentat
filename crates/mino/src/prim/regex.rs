@@ -1116,6 +1116,27 @@ mod tests {
         }
     }
 
+    /// Groups that refer to themselves and to each other, more than once, aren't too
+    /// large.
+    #[test]
+    fn references_inside_their_group_are_not_refused() {
+        let mut it = Interp::new();
+        it.limits.heap_bytes = Some(64 << 20);
+        let mut ev = |src: &str| it.eval_str(src).map(|v| print_str(&v)).ok();
+        let found = ev(r#"(re-find #"(a|\1b|\1c)+(?!a)" "aabaab")"#);
+        assert_eq!(found.as_deref(), Some(r#"["aa" "a"]"#));
+        let all: String = (1..40).map(|i| format!("\\{i}")).collect();
+        let source = format!("({all}|a)").repeat(39);
+        let found = ev(&format!(
+            r#"(first (re-find #"{source}" "{}"))"#,
+            "a".repeat(50)
+        ));
+        assert_eq!(found, Some(format!("{:?}", "a".repeat(39))));
+        let source = format!(r"({}|\1b|\1c|a)(?!a)", "a".repeat(3000));
+        let found = ev(&format!(r#"(re-find #"{source}" "aab")"#));
+        assert_eq!(found.as_deref(), Some(r#"["a" "a"]"#));
+    }
+
     #[test]
     fn re_find_no_group_returns_string() {
         // Verified: mino `(re-find #"\d+" "a12b")` => "12".

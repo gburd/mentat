@@ -532,16 +532,6 @@ fn a_refused_pattern_says_why() {
             "aaaa",
             "more memory than the heap limit",
         ),
-        // References to a group of references, and so on.
-        (
-            "(a)".to_string()
-                + &(1..25)
-                    .map(|i| format!("({})", format!("\\{i}").repeat(4)))
-                    .collect::<String>()
-                + "(?!b)",
-            "aaaa",
-            "more memory than the heap limit",
-        ),
         // Parts that the regex crate runs one by one.
         (
             (0..1000).map(|i| format!("a*b{i}|")).collect::<String>() + "(?!c)Z",

@@ -17,9 +17,9 @@ const LARGE_CLASS: u64 = 350;
 /// place and by recursion.
 const MAX_CALLS: usize = 50;
 
-/// The most groups inside each other that `fancy-regex` copies for references to
-/// them. See [`Copies`].
-const MAX_COPIES: usize = 19;
+/// The most groups inside each other, and in all, that `fancy-regex` copies for
+/// references to them. See [`Copies`].
+const MAX_COPIES: (usize, usize) = (19, 1024);
 
 pub struct Cost {
     /// The pattern in the syntax of the `regex` crate, if it is plain.
@@ -56,7 +56,7 @@ impl Cost {
         let mut memory = whole.states.saturating_mul(500 + 32 * whole.groups);
         if !whole.plain {
             let mut copies = Copies::default();
-            copies.count(expr, &groups.called, 0);
+            copies.count(expr, &groups.called);
             memory = memory.saturating_add(300 * copies.nodes);
             // They take up to five times as much while they run.
             memory = memory.saturating_add(whole.parts.saturating_mul(1 << 16));
@@ -478,11 +478,13 @@ fn needs_backtracking(a: &Assertion) -> bool {
 #[derive(Default)]
 struct Copies {
     nodes: u64,
+    references: usize,
+    /// The groups that this is in the place of. None of them is copied into itself.
+    inside: Vec<usize>,
 }
 
 impl Copies {
-    /// Add the copy of `expr`, which is inside `depth` references.
-    fn count(&mut self, expr: &Expr, groups: &[&Expr], depth: usize) {
+    fn count(&mut self, expr: &Expr, groups: &[&Expr]) {
         // That is 5 GB: more than any limit allows.
         if self.nodes > 1 << 24 {
             return;
@@ -492,12 +494,17 @@ impl Copies {
             _ => 1,
         };
         if let Expr::Backref { group, .. } | Expr::SubroutineCall(group) = expr {
-            if depth < MAX_COPIES && *group < groups.len() {
-                self.count(groups[*group], groups, depth + 1);
+            let (deepest, most) = MAX_COPIES;
+            let copied = self.inside.len() < deepest && self.references < most;
+            if copied && *group < groups.len() && !self.inside.contains(group) {
+                self.references += 1;
+                self.inside.push(*group);
+                self.count(groups[*group], groups);
+                self.inside.pop();
             }
         }
         expr.children_iter()
-            .for_each(|child| self.count(child, groups, depth));
+            .for_each(|child| self.count(child, groups));
     }
 }
 
