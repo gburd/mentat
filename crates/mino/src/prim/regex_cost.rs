@@ -54,7 +54,6 @@ impl Cost {
             expr.to_str(&mut plain, 0);
         }
         if groups.recurs {
-            whole.parts = whole.parts.saturating_mul(INSIDE_ITSELF as u64);
             whole.looped = whole.looped.max(groups.looped());
             if whole.recursion == Recursion::Together && whole.looped > 0 {
                 let saves = groups.known.iter().flatten().map(|piece| piece.saves);
@@ -355,7 +354,7 @@ impl Piece {
                 let mut all = Piece::all(pieces, true);
                 (all.looks, all.empty, all.path) = (looks, empty, path);
                 all.between = all.between.saturating_add(alternatives.len() as u64);
-                all.parts += alternatives.len() as u64;
+                all.parts += alternatives.iter().filter(|expr| !is_native(expr)).count() as u64;
                 all.node(2)
             }
             Expr::Group(_) => {
@@ -528,6 +527,18 @@ impl Piece {
         self.steps = self.steps.saturating_add(2);
         self.looks &= lo > 0;
         self.node(2)
+    }
+}
+
+/// Whether `fancy-regex` runs this itself, and not by the `regex` crate, when it is an
+/// alternative of its own.
+fn is_native(expr: &Expr) -> bool {
+    match expr {
+        Expr::Empty | Expr::Any { .. } | Expr::Delegate { .. } | Expr::Literal { .. } => true,
+        Expr::Concat(exprs) => exprs
+            .iter()
+            .all(|expr| matches!(expr, Expr::Literal { .. })),
+        _ => false,
     }
 }
 
@@ -869,6 +880,9 @@ impl<'a> Groups<'a> {
         piece.groups = 0;
         // Each call has its own copy of what the `regex` crate runs.
         piece.parts = piece.parts.max(1);
+        if piece.recursion > Recursion::None {
+            piece.parts = piece.parts.saturating_mul(INSIDE_ITSELF as u64);
+        }
         if piece.recursion == Recursion::Open {
             piece.recursion = Recursion::Together;
         }
