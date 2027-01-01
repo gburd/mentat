@@ -273,3 +273,40 @@ fn tempids_that_share_a_new_identity_value_are_one_entity() {
         r#"[{:mv/id "ann" :mv/mail "m"} {:mv/id "bob" :mv/mail "m"}]"#,
     );
 }
+
+/// An identity ref can name its entity by entid in one place and by a tempid in another.  That
+/// these are one value is known only once the tempid has resolved.
+#[test]
+fn an_identity_ref_by_entid_and_by_tempid_is_one_value() {
+    let mut s = Store::open("").expect("opened");
+    s.transact(
+        "[{:db/ident :mv/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/key :db/valueType :db.type/ref :db/cardinality :db.cardinality/one
+           :db/unique :db.unique/identity :db/index true}
+          {:db/ident :mv/n :db/valueType :db.type/long :db/cardinality :db.cardinality/one}]",
+    )
+    .unwrap();
+    let r = s
+        .transact(
+            r#"[{:db/id "a" :mv/id "ann"} {:db/id "b" :mv/id "bob"} {:db/id "c" :mv/id "cat"}]"#,
+        )
+        .unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|t| r.tempids[t]);
+    // Neither "x" nor "y" exists.
+    let r = s
+        .transact(&format!(
+            r#"[{{:db/id "x" :mv/key {b}}} {{:db/id "y" :mv/key "r" :mv/n 1}}
+                {{:db/id "r" :mv/id "bob"}}]"#
+        ))
+        .unwrap();
+    assert_eq!(r.tempids["x"], r.tempids["y"]);
+    // "x" does, and so "y" does.
+    let r = s
+        .transact(&format!(
+            r#"[{{:db/id "x" :mv/id "ann" :mv/key {c}}} {{:db/id "y" :mv/key "r" :mv/n 2}}
+                {{:db/id "r" :mv/id "cat"}}]"#
+        ))
+        .unwrap();
+    assert_eq!([r.tempids["x"], r.tempids["y"]], [a, a]);
+}
