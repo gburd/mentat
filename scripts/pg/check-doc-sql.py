@@ -21,6 +21,9 @@ Fence options say what else to expect of a block:
 
 A page that uses an extension this server doesn't have is skipped from that
 point on, and reported as such.
+
+Some pages create roles and a database. If one of that name exists already,
+nothing runs; what the pages created is dropped at the end.
 """
 
 import pathlib
@@ -44,10 +47,22 @@ def psql(database, sql):
     return run.stderr if run.returncode else ""
 
 
-def server_major():
-    """The server's major version."""
-    command = ["psql", "-XAt", "-d", "postgres", "-c", "SHOW server_version_num"]
-    return int(subprocess.run(command, capture_output=True, text=True, check=True).stdout) // 10000
+def ask(sql):
+    """The lines that a query on the server prints."""
+    command = ["psql", "-XAt", "-d", "postgres", "-c", sql]
+    return subprocess.run(command, capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+def made_for_the_server(paths):
+    """What the pages create outside their own database, as (kind, name)."""
+    text = "\n".join(path.read_text() for path in paths)
+    made = set(re.findall(r"^ *CREATE (DATABASE|ROLE) (\w+)", text, re.M))
+    exist = ask("SELECT 'DATABASE ' || datname FROM pg_database")
+    exist += ask("SELECT 'ROLE ' || rolname FROM pg_roles")
+    taken = sorted(f"{kind} {name}" for kind, name in made if f"{kind} {name}" in exist)
+    if taken:
+        sys.exit(f"the pages create these, and the server has them already: {', '.join(taken)}")
+    return sorted(made)
 
 
 def check(path, major):
@@ -71,7 +86,11 @@ def check(path, major):
         sql = block["setup"] or block["sql"]
         error = psql(database, sql.replace("CREATE EXTENSION pg_", "CREATE EXTENSION IF NOT EXISTS pg_"))
         ran += 1
-        missing = re.search(r'extension "\w+" is not available|:db.error/missing-extension.*', error)
+        missing = re.search(
+            r'extension "\w+" is not available|could not open extension control file.*'
+            r"|:db.error/missing-extension.*",
+            error,
+        )
         if missing:
             print(f"{path.relative_to(ROOT)}:{line}: skipped from here: {missing[0]}")
             break
@@ -79,7 +98,8 @@ def check(path, major):
             if not error:
                 failures.append((line, "expected an error, got none"))
         elif error:
-            failures.append((line, next(m for m in error.splitlines() if "ERROR" in m)))
+            errors = [m for m in error.splitlines() if "ERROR" in m or "FATAL" in m]
+            failures.append((line, errors[0] if errors else error.strip()))
     if not failures:
         psql("postgres", f"DROP DATABASE {database}")
     return ran, failures
@@ -88,7 +108,8 @@ def check(path, major):
 def main():
     paths = [pathlib.Path(p).resolve() for p in sys.argv[1:]]
     paths = paths or [*sorted(ROOT.glob("docs/src/*.md")), ROOT / "README.md"]
-    major = server_major()
+    major = int(ask("SHOW server_version_num")[0]) // 10000
+    made = made_for_the_server(paths)
     total = failed = 0
     for path in paths:
         ran, failures = check(path, major)
@@ -96,6 +117,10 @@ def main():
         failed += len(failures)
         for line, message in failures:
             print(f"{path.relative_to(ROOT)}:{line}: {message}")
+    for kind, name in made:
+        error = psql("postgres", f"DROP {kind} IF EXISTS {name}")
+        if error:
+            print(f"left on the server: {kind} {name}: {error.splitlines()[0]}")
     print(f"{total} SQL blocks ran, {failed} failed")
     sys.exit(1 if failed else 0)
 

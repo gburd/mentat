@@ -99,7 +99,7 @@ REFRESH MATERIALIZED VIEW CONCURRENTLY remote_open_issues;   -- on a schedule
 
 ### Combine it with a local Datalog query
 
-Side by side:
+The local store needs `:issue/title` and `:issue/status` too.  Side by side:
 
 ```sql,ignore
 SELECT title FROM remote_open_issues

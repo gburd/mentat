@@ -88,7 +88,6 @@ To give another role access to just one store:
 
 <!-- doc-sql
 SELECT create_store('acme');
-DROP ROLE IF EXISTS acme_app, reporting, tenant_alice, tenant_bob;
 CREATE ROLE acme_app;
 CREATE ROLE reporting;
 CREATE ROLE tenant_alice;
@@ -375,11 +374,6 @@ What this does **not** protect against:
 pg_mentat is a trusted extension (since 1.17.0; #331). A role with `CREATE`
 on the database (for example the database owner) can install it without
 being a superuser:
-
-<!-- doc-sql
-DROP DATABASE IF EXISTS appdb;
-DROP ROLE IF EXISTS app;
--->
 
 ```sql
 -- as postgres:

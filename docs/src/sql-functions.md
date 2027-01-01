@@ -262,7 +262,7 @@ SELECT mentat_query_sql('[:find ?name :where [?e :person/name ?name]]', '{}')->>
 
 ### `mentat.create_datalog_view(name, query [, inputs])` — Create SQL VIEW from Datalog
 
-Create a PostgreSQL view of a Datalog query. Its columns have the names of the variables and the types of their values. `mentat.create_datalog_materialized_view` makes a materialized one, and `mentat.drop_datalog_view(name)` drops either (pass `materialized => true` for that).
+Create a PostgreSQL view of a Datalog query. Its columns have the names of the variables, and are all of type `text`: write `age::bigint` to compare numbers. `mentat.create_datalog_materialized_view` makes a materialized one, and `mentat.drop_datalog_view(name)` drops either (pass `materialized => true` for that).
 
 ```sql
 SELECT mentat.create_datalog_view('people_over_30', '
@@ -657,7 +657,7 @@ These operate on EDN-formatted text values and are installed in the `public` sch
 | `edn_keys(edn)` | Keys of an EDN map as a vector |
 | `edn_values(edn)` | Values of an EDN map as a vector |
 | `edn_contains(edn, key)` | Check if a map contains a key |
-| `edn_type(edn)` | Type of an EDN value |
+| `mentat.edn_typeof(edn)` | Type of an EDN value |
 | `edn_pretty(edn, width)` | Pretty-print EDN with indentation |
 
 ---
