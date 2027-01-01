@@ -2,9 +2,13 @@
 
 pg_mentat exposes its configuration through PostgreSQL's Grand Unified Configuration (GUC) system. All parameters use the `mentat.` prefix and can be set at the session, transaction, or system level.
 
+The settings exist once a session has loaded pg_mentat's library: by its first call of one of the functions, by `LOAD 'pg_mentat';`, or from the start with `shared_preload_libraries`.  Before that, `SHOW` doesn't know them, and neither does `ALTER SYSTEM` up to PostgreSQL 16.  `SET` takes any name that starts with `mentat.`, so a misspelled one gives no error.
+
 ## Setting Parameters
 
 ```sql
+LOAD 'pg_mentat';  -- if the session hasn't used it yet
+
 -- Session level
 SET mentat.query_timeout_ms = 60000;
 
@@ -18,9 +22,15 @@ SELECT pg_reload_conf();
 -- Per-query (via SET LOCAL in a transaction block)
 BEGIN;
 SET LOCAL mentat.enable_optimizer_hints = true;
-SELECT edn_q('...', '{}');
+SELECT edn_q('[:find ?ident :where [_ :db/ident ?ident]]', '{}');
 COMMIT;
 ```
+
+<!-- doc-sql
+LOAD 'pg_mentat';
+ALTER SYSTEM RESET mentat.slow_query_threshold_ms;
+SELECT edn_t('[{:db/ident :person/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}]');
+-->
 
 ## Query Execution Parameters
 
@@ -305,6 +315,7 @@ droppable at the next run.
 
 ```sql
 -- postgresql.conf or ALTER SYSTEM
+LOAD 'pg_mentat';
 
 -- Prevent runaway queries
 ALTER SYSTEM SET mentat.query_timeout_ms = 30000;
@@ -323,6 +334,18 @@ ALTER SYSTEM SET mentat.default_work_mem = '64MB';
 SELECT pg_reload_conf();
 ```
 
+<!-- doc-sql
+LOAD 'pg_mentat';
+ALTER SYSTEM RESET mentat.query_timeout_ms;
+ALTER SYSTEM RESET mentat.max_result_rows;
+ALTER SYSTEM RESET mentat.max_recursion_depth;
+ALTER SYSTEM RESET mentat.temp_file_limit;
+ALTER SYSTEM RESET mentat.slow_query_threshold_ms;
+ALTER SYSTEM RESET mentat.log_all_queries;
+ALTER SYSTEM RESET mentat.enable_optimizer_hints;
+ALTER SYSTEM RESET mentat.default_work_mem;
+-->
+
 ## Recommended Development Configuration
 
 ```sql
@@ -338,6 +361,7 @@ SET mentat.explain_format = 'json';       -- structured plans
 ## Viewing Current Settings
 
 ```sql
+LOAD 'pg_mentat';
 SHOW mentat.query_timeout_ms;
 SHOW mentat.enable_optimizer_hints;
 

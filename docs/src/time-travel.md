@@ -44,6 +44,13 @@ The "current" value of an attribute is determined by finding the most recent ass
 
 ## As-Of Queries
 
+<!-- doc-sql
+SELECT edn_t('[{:db/ident :person/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                {:db/ident :person/age :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                {:db/ident :person/friend :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}]');
+SELECT edn_t('[{:db/id 10001 :person/name "Alice" :person/age 30}]');
+-->
+
 Query the database as it appeared at a specific transaction. Only datoms with `tx <= target` are visible, and retracted datoms are excluded.
 
 ### Via Query Input

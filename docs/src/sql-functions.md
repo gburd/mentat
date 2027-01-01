@@ -1,12 +1,21 @@
 # SQL Function Reference
 
-All pg_mentat functions live in the `mentat` schema. After `CREATE EXTENSION pg_mentat`, they are accessible as `mentat.function_name()`.
+`CREATE EXTENSION pg_mentat` makes functions in two schemas. The short names (`mentat.t`, `mentat.q`, ...) and most helpers are in the schema `mentat`. The `edn_*` and `mentat_*` functions and those that take a store (`t(store, ...)`, `q(store, ...)`, `create_store`, `subscribe`, ...) are in the schema you install the extension in, `public` by default.
 
 ## Function Naming Convention
 
 pg_mentat provides two sets of function names:
 
-**Convenience aliases** (recommended for everyday use in the default `mentat` schema):
+**Convenience aliases** for the default store, in the schema `mentat`:
+
+<!-- doc-sql
+SELECT edn_t('[{:db/ident :person/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                {:db/ident :person/age :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                {:db/ident :person/email :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                {:db/ident :person/active :db/valueType :db.type/boolean :db/cardinality :db.cardinality/one}]');
+SELECT edn_t('[{:db/id 10001 :person/name "Alice" :person/age 30 :person/email "a@b.com"}
+                {:db/id 1000042 :person/name "Carol"} {:db/id 1000043 :person/name "Dave"}]');
+-->
 
 ```sql
 SELECT mentat.t('[{:person/name "Alice"}]');
@@ -21,6 +30,9 @@ and DuckDB extensions (since 1.9.0):
 SELECT edn_t('[{:person/name "Alice"}]');
 SELECT edn_q('[:find ?e :where [?e :person/name "Alice"]]', '{}');
 SELECT edn_pull('[*]', 10001);
+```
+
+```sql,script
 SELECT edn_eval('(+ 1 2)');   -- only in builds with the `script` feature
 ```
 
@@ -91,8 +103,13 @@ cas fails). Under SERIALIZABLE it may get a serialization failure instead;
 retry. Avoid REPEATABLE READ. There a racing replacement or cas fails with a
 serialization error, but two first assertions of one attribute on one entity,
 two new entities claiming one unique value, or a write racing a many-to-one
-alteration can both commit and leave two live values. See "Transaction
-isolation" in `crates/pg/pg_mentat/sql/README.md`.
+alteration can both commit and leave two live values.
+
+The locks are advisory ones, which `pg_locks` shows with `classid` 1299084336 to
+1299084340. Each locked value takes a slot in PostgreSQL's shared lock table. A
+transaction that writes more values than `max_locks_per_transaction` (64 by default)
+locks the whole attribute instead, so other writers of that attribute wait until it
+ends. Raise the setting if large transactions run beside other writers.
 
 The entity a lookup ref (`[:attr value]`) or an upsert names is looked up under
 those locks (since 1.23.0): it still has that value when the transaction commits.
@@ -143,10 +160,15 @@ SELECT mentat.t('[
 ]');
 ```
 
-The `t` alias transacts against the default store. Use the full function with a store argument for named stores:
+`mentat.t(edn)` and `edn_t(edn)` transact against the default store. For a [named store](multi-tenancy.md), give its name first:
+
+<!-- doc-sql
+SELECT create_store('shop');
+SELECT t('shop', '[{:db/ident :event/type :db/valueType :db.type/string :db/cardinality :db.cardinality/one}]');
+-->
 
 ```sql
-SELECT mentat.mentat_transact_store('analytics', '[{:event/type "click"}]');
+SELECT t('shop', '[{:event/type "click"}]');
 ```
 
 ### `mentat_with(edn)` — Speculative Transaction
@@ -154,7 +176,7 @@ SELECT mentat.mentat_transact_store('analytics', '[{:event/type "click"}]');
 Execute a transaction without persisting it. Returns the same report format, but writes nothing. Useful for validation or "what-if" analysis.
 
 ```sql
-SELECT mentat.mentat_with('[
+SELECT mentat_with('[
   {:person/name "Test" :person/age 99}
 ]');
 ```
@@ -183,14 +205,12 @@ SELECT mentat.q('
    :where [?e :person/name ?name]
           [?e :person/age ?age]
           [(>= ?age ?min-age)]]
-', '[25]');
+', '{"inputs": [25]}');
 ```
 
-The `inputs` parameter is a JSON value:
-- Simple array for positional bindings: `'[25]'`
-- Empty for no inputs: `'{}'` or `'[]'`
-- An object with the [query options](datalog.md#query-options): `inputs`,
-  `asOf`, `since`, `history`, `limit`, `offset`, `tagged`. Since 1.18.0 any other key,
+The `inputs` parameter is a JSON object, empty (`'{}'`) for none:
+- `inputs` has one value for each binding in `:in`, in order;
+- the other [query options](datalog.md#query-options) are `asOf`, `since`, `history`, `limit`, `offset`, `tagged`. Since 1.18.0 any other key,
   or a non-integer `asOf` / `since`, is an error; before, it was ignored and
   the query read current state (`{"as_of": T}` returned today's values).
 
@@ -232,20 +252,20 @@ Show the generated SQL and PostgreSQL's EXPLAIN output without executing the que
 SELECT mentat.explain('[:find ?name :where [?e :person/name ?name]]');
 ```
 
-### `mentat_query_sql(query)` — Generated SQL
+### `mentat_query_sql(query, inputs)` — Generated SQL
 
-Return only the generated SQL string (no execution, no EXPLAIN).
+Return the generated SQL, without running or explaining it, as JSON with the keys `sql`, `columns`, and `datalog`.
 
 ```sql
-SELECT mentat.mentat_query_sql('[:find ?name :where [?e :person/name ?name]]');
+SELECT mentat_query_sql('[:find ?name :where [?e :person/name ?name]]', '{}')->>'sql';
 ```
 
-### `mentat_query_view(name, query)` — Create SQL VIEW from Datalog
+### `mentat.create_datalog_view(name, query [, inputs])` — Create SQL VIEW from Datalog
 
-Create a PostgreSQL VIEW backed by a Datalog query:
+Create a PostgreSQL view of a Datalog query. Its columns have the names of the variables and the types of their values. `mentat.create_datalog_materialized_view` makes a materialized one, and `mentat.drop_datalog_view(name)` drops either (pass `materialized => true` for that).
 
 ```sql
-SELECT mentat.mentat_query_view('people_over_30', '
+SELECT mentat.create_datalog_view('people_over_30', '
   [:find ?name ?age ?email
    :where [?e :person/name ?name]
           [?e :person/age ?age]
@@ -254,7 +274,7 @@ SELECT mentat.mentat_query_view('people_over_30', '
 ');
 
 -- Now use it like any SQL view
-SELECT * FROM mentat.people_over_30 WHERE name LIKE 'A%';
+SELECT * FROM people_over_30 WHERE name LIKE 'A%';
 ```
 
 ---
@@ -335,23 +355,23 @@ SELECT mentat.schema();
 
 ## Store Management
 
-### `mentat.create_store(name, description)`
+### `create_store(name [, description])`
 
 Create a new isolated store with its own schema, tables, and indexes.
 
 ```sql
-SELECT mentat.create_store('analytics', 'Event tracking store');
+SELECT create_store('analytics', 'Event tracking store');
 ```
 
-### `mentat.drop_store(name)`
+### `drop_store(name)`
 
 Drop a store and all its data (irreversible).
 
-### `mentat.list_stores()`
+### `list_stores()`
 
 List all stores with metadata.
 
-### `mentat.rename_store(old_name, new_name)`
+### `rename_store(old_name, new_name)`
 
 Rename an existing store.
 
@@ -359,31 +379,32 @@ Rename an existing store.
 
 ## Time Travel Functions
 
-### `mentat.log(store, from_tx, to_tx)`
+### `log(store, from_tx, to_tx)`
 
 Return the transaction log for a range of transactions.
 
 ```sql
-SELECT mentat.log('default', 1000001, 1000010);
+SELECT log('default', 1000000000001, 1000000000010);
 ```
 
-### `mentat.diff(store, from_tx, to_tx)`
+### `diff(store, from_tx, to_tx, query, inputs)`
 
-Compute the diff between two points in time — what was added and retracted.
+Run a query as of two transactions and compare: which rows of its result are new at the second, and which are gone.
 
 ```sql
-SELECT mentat.diff('default', 1000003, 1000007);
+SELECT diff('default', 1000000000003, 1000000000007,
+            '[:find ?name :where [_ :person/name ?name]]', '{}');
 ```
 
 ### Time-travel via query parameters
 
-Pass `as_of_tx` or `since_tx` to query functions:
+`asOf`, `since`, and `history` are [query options](datalog.md#query-options):
 
 ```sql
--- Query the database as of transaction 1000005
+-- The database as of transaction 1000000000005
 SELECT mentat.q('
   [:find ?name :where [?e :person/name ?name]]
-', '[]', 1000005, NULL);
+', '{"asOf": 1000000000005}');
 ```
 
 ---
@@ -393,6 +414,14 @@ SELECT mentat.q('
 ### `mentat_excise(entity_ids, store, reason)`
 
 Permanently remove entities from the database, including all history. This is the only operation that truly deletes data (GDPR compliance). The entities' partition must have `allow_excision = true`, and no other entity may still refer to them.
+
+<!-- doc-sql
+UPDATE mentat.partitions SET allow_excision = true;
+SELECT create_store('acme');
+UPDATE mentat_acme.partitions SET allow_excision = true;
+SELECT t('acme', '[{:db/ident :p/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}]');
+SELECT t('acme', '[{:db/id 1000042 :p/name "Eve"}]');
+-->
 
 ```sql
 -- Remove all data for two entities of the default store
@@ -439,7 +468,7 @@ which can include the excised values, until a later transaction sent a new one.
 
 ## Subscription Functions
 
-### `mentat.subscribe(store, name, query [, token_only])`
+### `subscribe(store, name, query [, token_only])`
 
 Subscribe to changes matching a Datalog query pattern. Uses PostgreSQL `LISTEN`/`NOTIFY`:
 the channel is `mentat_<name>`. After each transaction that can change it (see
@@ -457,7 +486,7 @@ a token instead (`{"tx": T, "hash": H, "too_large": true}`, see below), so the
 write still succeeds and the listener re-runs the query.
 
 ```sql
-SELECT mentat.subscribe('default', 'new_people',
+SELECT subscribe('default', 'new_people',
   '[:find ?e :where [?e :person/name]]');
 
 -- In another session:
@@ -509,7 +538,7 @@ reaches roles that have no `USAGE` on the store's schema. To keep it to
 the roles that can read the store, subscribe with `token_only => true`:
 
 ```sql
-SELECT mentat.subscribe('acme', 'payroll', '[:find ?n :where [_ :p/name ?n]]',
+SELECT subscribe('acme', 'payroll', '[:find ?n :where [_ :p/name ?n]]',
   token_only => true);
 -- payload: {"tx": 1000000000105, "hash": "9a0364b9e99bb480dd25e1f0284c8555"}
 ```
@@ -555,7 +584,7 @@ stores in another order can deadlock with it (SQLSTATE 40P01): retry the one tha
 The caller must own the functions (whoever called `subscribe` and
 `materialize`), or be a superuser.
 
-### `mentat.unsubscribe(store, name)`
+### `unsubscribe(store, name)`
 
 Remove a subscription.
 
@@ -563,7 +592,7 @@ Remove a subscription.
 
 ## Materialized View Functions
 
-### `mentat.materialize(store, name, query [, refresh_policy])`
+### `materialize(store, name, query [, refresh_policy])`
 
 Create a materialized view from a Datalog query for faster repeated access.
 With the policy `'manual'` (the default) it keeps its rows until you call
@@ -578,11 +607,11 @@ trigger, so one of them was never refreshed. `restore_triggers()` names the
 views from before that do.
 
 ```sql
-SELECT mentat.materialize('default', 'active_users',
+SELECT materialize('default', 'active_users',
   '[:find ?e ?name :where [?e :person/name ?name] [?e :person/active true]]');
 ```
 
-### `mentat.refresh(store, name)`
+### `refresh(store, name)`
 
 Refresh a materialized view with current data.
 
@@ -635,6 +664,6 @@ These operate on EDN-formatted text values and are installed in the `public` sch
 
 ## Bootstrap Functions
 
-### `mentat.bootstrap_schema()`
+### `bootstrap_schema()`
 
 Re-run the bootstrap schema installation. Called automatically during `CREATE EXTENSION` but can be invoked to repair a corrupted schema.

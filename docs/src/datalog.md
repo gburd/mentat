@@ -18,6 +18,16 @@ A query has the general form:
 
 ## Find Specifications
 
+<!-- doc-sql
+SELECT edn_t('[{:db/ident :person/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                {:db/ident :person/age :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                {:db/ident :person/email :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                {:db/ident :person/city :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                {:db/ident :person/parent :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}]');
+SELECT edn_t('[{:db/id 10001 :person/name "Alice" :person/age 30 :person/email "a@b.com" :person/city "NYC" :person/parent 10002}
+                {:db/id 10002 :person/name "Bob" :person/age 55}]');
+-->
+
 The `:find` clause determines the shape of the result.  The answer is always under the key `"result"`.  A relation also has it under `"results"`, with the names of its `"columns"`.
 
 ### Relation (default)

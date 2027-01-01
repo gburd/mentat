@@ -4,8 +4,8 @@
     scripts/pg/check-doc-sql.py [FILE.md ...]      (default: docs/src/*.md, README.md)
 
 Each file gets a new database with pg_mentat installed, on the server the
-PG* environment variables name; its ```sql blocks run there in order, in one
-session. A page that needs data its text doesn't show can set it up in a
+PG* environment variables name; its ```sql blocks run there in order, each in
+a session of its own. A page that needs data its text doesn't show can set it up in a
 comment readers don't see:
 
     <!-- doc-sql
@@ -17,6 +17,7 @@ Fence options say what else to expect of a block:
     ```sql,ignore     don't run it (it needs another server, say)
     ```sql,error      it must fail
     ```sql,pg19       run it on PostgreSQL 19 and later only
+    ```sql,script     run it only if pg_mentat was built with `script`
 
 A page that uses an extension this server doesn't have is skipped from that
 point on, and reported as such.
@@ -58,12 +59,13 @@ def check(path, major):
     if error:
         sys.exit(f"can't install pg_mentat: {error}")
 
+    script = not psql(database, "SELECT edn_eval('1')")
     text = path.read_text()
     ran, failures = 0, []
     for block in BLOCK.finditer(text):
         options = (block["options"] or "").strip(" ,").split(",")
         newer = [o for o in options if re.fullmatch(r"pg\d+", o) and int(o[2:]) > major]
-        if "ignore" in options or newer:
+        if "ignore" in options or newer or ("script" in options and not script):
             continue
         line = text.count("\n", 0, block.start()) + 1
         sql = block["setup"] or block["sql"]

@@ -4,6 +4,15 @@ The Pull API provides a declarative way to retrieve structured data from entitie
 
 ## Basic Usage
 
+<!-- doc-sql
+SELECT edn_t('[{:db/ident :person/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one}
+                {:db/ident :person/age :db/valueType :db.type/long :db/cardinality :db.cardinality/one}
+                {:db/ident :person/friends :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}
+                {:db/ident :person/manager :db/valueType :db.type/ref :db/cardinality :db.cardinality/one}]');
+SELECT edn_t('[{:db/id 10001 :person/name "Alice" :person/age 30 :person/friends 10002}
+                {:db/id 10002 :person/name "Bob" :person/age 25 :person/manager 10001}]');
+-->
+
 ```sql
 -- Pull specific attributes
 SELECT edn_pull('[:person/name :person/age]', 10001);

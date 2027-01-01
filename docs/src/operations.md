@@ -35,7 +35,7 @@ call. The per-call overhead is paid once; the per-datom cost scales
 linearly and is cheap. A 250k-fact backfill batched at, say, 5,000
 facts/tx is 50 calls — not 1,250.
 
-```sql
+```sql,ignore
 -- Good: 5000 facts, ONE tx, ONE tx-allocation overhead.
 SELECT mentat.t($edn$[
   {:db/id "c1" :contribution/key "..." :contribution/kind :commit ...}
@@ -49,8 +49,8 @@ is no fixed upper bound other than statement memory; batches of several
 thousand facts are routinely fine.
 
 A transaction locks each cardinality-one value and `:db/unique` value it
-writes, so concurrent writers can't break those rules (see "Transaction
-isolation" in `crates/pg/pg_mentat/sql/README.md`). Past
+writes, so concurrent writers can't break those rules (see
+[`edn_t`](sql-functions.md#transaction-functions)). Past
 `max_locks_per_transaction` such values (64 by default) it locks those
 attributes whole instead, so a big backfill makes other writers of them
 wait until it commits.
@@ -109,17 +109,19 @@ ALTER TABLE mentat.datoms_instant_new
 Storage params change *future* triggering; they do not shrink a table
 that is already bloated. To reclaim:
 
-```sql
--- Online, no exclusive lock, needs pg_repack installed:
+```bash
+# Online, no exclusive lock, needs pg_repack installed:
 pg_repack -t mentat.datoms_instant_new -d yourdb
+```
 
+```sql
 -- Or, during a maintenance window (takes an ACCESS EXCLUSIVE lock):
 VACUUM FULL mentat.datoms_instant_new;
 ```
 
 Schedule a periodic VACUUM via [pg_cron](./pg_cron.md):
 
-```sql
+```sql,ignore
 SELECT mentat.cron_schedule_vacuum_datoms('0 4 * * *');
 ```
 
@@ -173,9 +175,9 @@ the prior value in the log (and the projection) instead of appending a
 retraction + assertion. The log holds exactly the current value:
 
 ```sql
--- After 10 updates to a noHistory :host/last-seen:
+-- After 10 updates of the noHistory :host/last-seen of entity 12345:
 SELECT count(*) FROM mentat.datoms_instant_new
-  WHERE e = :host AND a = mentat.attr_id(':host/last-seen');
+  WHERE e = 12345 AND a = mentat.attr_id(':host/last-seen');
 -- => 1   (a normal attribute would have ~20 rows: 10 asserts + 10 retracts)
 ```
 
@@ -205,7 +207,7 @@ typically looks like:
 ```sql
 SELECT DISTINCT ON (e) e, v
 FROM mentat.datoms_text_new
-WHERE a = <attr> AND added
+WHERE a = mentat.attr_id(':person/name') AND added
 ORDER BY e, tx DESC
 ```
 
@@ -234,7 +236,7 @@ SELECT mentat.current(12345, mentat.attr_id(':person/canonical-email'));
 Use it in a view to replace the DISTINCT ON / LATERAL machinery:
 
 ```sql
-CREATE VIEW community.persons AS
+CREATE VIEW persons AS
 SELECT
     e AS person_id,
     mentat.current(e, ':person/canonical-email') AS email,
@@ -250,24 +252,6 @@ FROM (
 Each `mentat.current()` call is an index lookup; the planner folds the
 STABLE function once per row. This is dramatically cheaper than a
 per-attribute LATERAL on a large fan-out.
-
-### A maintained current-state index
-
-For the absolute hottest read paths, back `mentat.current()` with a
-covering index per attribute type (most projections read text/keyword):
-
-```sql
--- Already shipped: the *_tx covering index supports the lookup:
---   (store_id, tx DESC) INCLUDE (e, a, v) WHERE added
--- For a per-attribute hot path, add a partial index:
-CREATE INDEX idx_person_email_current
-  ON mentat.datoms_text_new (e, tx DESC)
-  WHERE a = <:person/canonical-email entid> AND added;
-```
-
-A fully maintained "current datoms" table (kept in sync on `t()`) is on
-the roadmap; today the covering-index + `mentat.current()` combination
-gives index-backed reads without it.
 
 ### `mentat.attr_id()`
 
@@ -648,6 +632,10 @@ have data that somebody wrote on it after the excision, on purpose, and in a nam
 can be another entity than the one that was excised. If the data is left from before the
 excision:
 
+<!-- doc-sql
+UPDATE mentat.partitions SET allow_excision = true;
+-->
+
 ```sql
 SELECT mentat_excise(ARRAY[1000004], 'default');
 ```
@@ -729,7 +717,7 @@ calls and by `mentat_tune_indexes()` itself.
 hits and at least `mentat.auto_index_min_rows` rows in its history table
 gets
 
-```sql
+```sql,ignore
 CREATE INDEX mentat_auto_datoms_<type>_new_a<entid>
   ON mentat.datoms_<type>_new (store_id, v, e, tx) WHERE a = <entid> AND added;
 ```
@@ -980,6 +968,10 @@ deleted rows of the wrong store: those of `idents` which
 ident then fails with `:db.error/ident-not-found`. Queries still find it, so this lists the
 idents that have no row, for a store `acme`:
 
+<!-- doc-sql
+SELECT create_store('acme');
+-->
+
 ```sql
 SELECT ':' || k.v AS ident, k.e AS entity
   FROM mentat_acme.current_keyword k
@@ -1073,7 +1065,7 @@ maintenance window. A long autovacuum of a store's table keeps it out as well.
 **From 1.17.2 or earlier, beside writers, update in two statements**, each in its own
 transaction:
 
-```sql
+```sql,ignore
 ALTER EXTENSION pg_mentat UPDATE TO '1.18.0';
 ALTER EXTENSION pg_mentat UPDATE;
 ```

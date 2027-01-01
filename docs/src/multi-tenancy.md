@@ -86,6 +86,15 @@ with the same grant option (`mentat._store_grants`). On a trusted install
 that is the installing role, and anyone it granted to. PUBLIC gets nothing.
 To give another role access to just one store:
 
+<!-- doc-sql
+SELECT create_store('acme');
+DROP ROLE IF EXISTS acme_app, reporting, tenant_alice, tenant_bob;
+CREATE ROLE acme_app;
+CREATE ROLE reporting;
+CREATE ROLE tenant_alice;
+CREATE ROLE tenant_bob;
+-->
+
 ```sql
 GRANT USAGE ON SCHEMA mentat_acme TO acme_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA mentat_acme TO acme_app;
@@ -136,7 +145,7 @@ any table in it with a view; reading it would run that view as superuser.
 If the old store holds rows you want, copy them yourself, as the store's
 owner (shown for a store named `acme`):
 
-```sql
+```sql,ignore
 BEGIN;
 INSERT INTO mentat_acme.schema
     SELECT entid, ident, value_type, cardinality, unique_constraint,
@@ -245,6 +254,7 @@ overhead. Two steps arm it:
    intent:
 
    ```sql
+   LOAD 'pg_mentat';  -- PostgreSQL 16 and older don't know the setting without it
    ALTER SYSTEM SET mentat.enable_multi_tenant_rls = on;
    SELECT pg_reload_conf();
    ```
@@ -366,6 +376,11 @@ pg_mentat is a trusted extension (since 1.17.0; #331). A role with `CREATE`
 on the database (for example the database owner) can install it without
 being a superuser:
 
+<!-- doc-sql
+DROP DATABASE IF EXISTS appdb;
+DROP ROLE IF EXISTS app;
+-->
+
 ```sql
 -- as postgres:
 CREATE ROLE app LOGIN;
@@ -401,7 +416,12 @@ restore too. A superuser restoring it instead must re-run the `GRANT`s for
 
 ### A worked example
 
-```sql
+<!-- doc-sql
+DROP OWNED BY tenant_alice, tenant_bob;
+DROP ROLE tenant_alice, tenant_bob;
+-->
+
+```sql,error
 -- One-time install and arming
 CREATE EXTENSION pg_mentat;
 SELECT mentat.enable_multi_tenant_rls(true);
@@ -440,6 +460,11 @@ SELECT count(*) FROM mentat.datoms_long_new;   -- only alice's rows
 INSERT INTO mentat.datoms_long_new (store_id, e, a, v, tx, added)
 VALUES (2, 1, 1, 1, 1, true);                  -- ERROR: WITH CHECK violation
 ```
+
+<!-- doc-sql
+LOAD 'pg_mentat';
+ALTER SYSTEM RESET mentat.enable_multi_tenant_rls;
+-->
 
 ### Caveats
 

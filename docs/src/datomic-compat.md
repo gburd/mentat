@@ -194,7 +194,7 @@ function. Its value is mino (a Clojure dialect) source for
 `(fn [db & args] ...)` returning tx-data, which is spliced into the calling
 transaction (and may itself invoke tx-functions, built-ins, or lookup refs):
 
-```sql
+```sql,script
 SELECT edn_t('[{:db/ident :acct/id :db/valueType :db.type/string
                 :db/cardinality :db.cardinality/one :db/unique :db.unique/identity}
                {:db/ident :acct/balance :db/valueType :db.type/long
