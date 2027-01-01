@@ -392,6 +392,8 @@ fn a_slow_regex_can_be_cancelled() {
 /// `edn_eval`, on short and on long texts.
 #[test]
 fn ordinary_patterns_are_not_refused() {
+    let words = (0..150).map(|i| format!("w{i}")).collect::<Vec<_>>();
+    let words = words.join("|");
     let log = "2026-12-31 user=joe12 mail=joe.smith@example.com ip=10.0.0.12 status=500 é\n";
     for (pattern, text, found) in [
         (
@@ -441,6 +443,17 @@ fn ordinary_patterns_are_not_refused() {
             r"(\((?:[^()]++|\g<1>)*\))$",
             &format!("({})", "(a (b) c) ".repeat(1 << 15)),
             "BRACKETS",
+        ),
+        // Many words, before such a loop and in it.
+        (
+            &format!(r"\b(?:{words})\s*(?<p>\((?:[^()]++|\g<p>)*\))"),
+            "a w7 (b (c)) d",
+            r#"["w7 (b (c))" "(b (c))"]"#,
+        ),
+        (
+            &format!(r"(?<p>\((?:{words}|[^()]|\g<p>)*\))"),
+            "a (w7 (b) c) d",
+            r#"["(w7 (b) c)" "(w7 (b) c)"]"#,
         ),
         // Many plain pieces, but the regex crate gets them together.
         (&("[ab]c?".repeat(600) + "(?!x)"), "abab", "nil"),
