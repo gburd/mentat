@@ -305,6 +305,38 @@ fn rule_variables_are_local() {
     assert!(e.contains("?a var in a rule head is duplicated"), "{e}");
 }
 
+/// An `or` and a `not` share their variables with the query, but not those local to a rule in them.
+#[test]
+fn rules_in_or_and_not() {
+    let mut s = setup();
+    s.transact(r#"[{:v/id "one" :v/ft "a fox"} {:v/id "five" :v/ft "a hen"}]"#)
+        .expect("texts");
+    let rules = r#"[(fox ?f) [(fulltext $ :v/ft "fox") [[?f ?v]]]]
+                   [(hen ?f) [(fulltext $ :v/ft "hen") [[?f ?v]]]]
+                   [(l ?f) [?f :v/l ?v]]
+                   [(l2 ?f) [?f :v/l2 ?w]]
+                   [(any ?f) [?x :v/l ?v]]
+                   [(fox-or-l2 ?f) (or (fox ?f) (l2 ?f))]
+                   [(name ?n) [(like ?n "o%")] [_ :v/l ?v]]"#;
+    for (clause, want) in [
+        ("(or (fox ?e) (hen ?e))", &["five", "one"][..]),
+        ("(or (l ?e) (l2 ?e))", &["five", "one"]),
+        ("(or (fox ?e) [?e :v/l 7])", &["one"]),
+        ("(or (fox-or-l2 ?e) [?e :v/l 7])", &["one"]),
+        ("(not (fox ?e))", &["five"]),
+        ("(not (l2 ?e))", &["five"]),
+        ("(not (l ?e) (l2 ?e))", &["five"]),
+        ("(not (fox-or-l2 ?e))", &["five"]),
+        // One arm can only compare a variable.
+        ("(or (name ?v))", &["one"]),
+        // No variable is shared.
+        ("(not (any ?e))", &[]),
+    ] {
+        let query = format!("[:find [?v ...] :rules [{rules}] :where [?e :v/id ?v] {clause}]");
+        expect(&s, &query, want);
+    }
+}
+
 /// A variable of a `not-join` or `or-join` that only a nested one mentions, as a variable of its
 /// own, is no condition on the body.
 #[test]

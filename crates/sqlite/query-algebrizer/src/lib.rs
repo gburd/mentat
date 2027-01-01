@@ -36,10 +36,10 @@ use mentat_core::{parse_query, CachedAttributes, SQLValueTypeSet, Schema};
 use mentat_core::counter::RcCounter;
 
 use edn::query::{
-    Binding, Element, FindSpec, FnArg, Limit, NotJoin, Offset, OrJoin, OrWhereClause, Order,
-    ParsedQuery, Pattern, PatternNonValuePlace, PatternValuePlace, PlainSymbol, Predicate, Rule,
-    RuleInvocation, SrcVar, TypeAnnotation, UnifyVars, Variable, VariableOrPlaceholder,
-    WhereClause, WhereFn,
+    Binding, ContainsVariables, Element, FindSpec, FnArg, Limit, NotJoin, Offset, OrJoin,
+    OrWhereClause, Order, ParsedQuery, Pattern, PatternNonValuePlace, PatternValuePlace,
+    PlainSymbol, Predicate, Rule, RuleInvocation, SrcVar, TypeAnnotation, UnifyVars, Variable,
+    VariableOrPlaceholder, WhereClause, WhereFn,
 };
 
 use query_algebrizer_traits::errors::{AlgebrizerError, Result};
@@ -531,6 +531,7 @@ fn expand_clause(clause: WhereClause, rules: &[Rule], depth: usize) -> Result<Ve
     match clause {
         WhereClause::RuleExpr(inv) => expand_invocation(&inv, rules, depth),
         WhereClause::OrJoin(o) => {
+            let written = o.collect_mentioned_variables();
             let OrJoin {
                 unify_vars,
                 clauses,
@@ -540,19 +541,42 @@ fn expand_clause(clause: WhereClause, rules: &[Rule], depth: usize) -> Result<Ve
             for owc in clauses {
                 new_clauses.push(expand_or_where_clause(owc, rules, depth)?);
             }
-            Ok(vec![WhereClause::OrJoin(OrJoin::new(
-                unify_vars,
-                new_clauses,
-            ))])
+            let mut expanded = OrJoin::new(unify_vars, new_clauses);
+            // One arm is the same as its clauses without the `or`, where it can also compare a
+            // variable that only other clauses bind.
+            if expanded.clauses.len() > 1 {
+                let vars = expanded.collect_mentioned_variables();
+                expanded.unify_vars = without_rule_locals(expanded.unify_vars, &written, &vars);
+            }
+            Ok(vec![WhereClause::OrJoin(expanded)])
         }
         WhereClause::NotJoin(n) => {
+            let written = n.collect_mentioned_variables();
             let mut body = Vec::with_capacity(n.clauses.len());
             for c in n.clauses {
                 body.extend(expand_clause(c, rules, depth)?);
             }
-            Ok(vec![WhereClause::NotJoin(NotJoin::new(n.unify_vars, body))])
+            let mut expanded = NotJoin::new(n.unify_vars, body);
+            let vars = expanded.collect_mentioned_variables();
+            expanded.unify_vars = without_rule_locals(expanded.unify_vars, &written, &vars);
+            Ok(vec![WhereClause::NotJoin(expanded)])
         }
         other => Ok(vec![other]),
+    }
+}
+
+/// An `or` or `not` shares every variable in it with the query around it, but not those that are
+/// local to a rule.  If putting in the rules has added some to the `written` ones, it needs a list.
+fn without_rule_locals(
+    unify_vars: UnifyVars,
+    written: &BTreeSet<Variable>,
+    expanded: &BTreeSet<Variable>,
+) -> UnifyVars {
+    match unify_vars {
+        UnifyVars::Implicit if !expanded.is_subset(written) => {
+            UnifyVars::Explicit(expanded.intersection(written).cloned().collect())
+        }
+        unify_vars => unify_vars,
     }
 }
 
