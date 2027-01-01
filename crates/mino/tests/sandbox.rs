@@ -285,6 +285,18 @@ fn native_work_is_limited() {
     assert!(e.contains("too large to print"), "{e}");
 }
 
+/// The time that this thread has run, which other processes don't add to. Where the
+/// system doesn't tell, the time since the first call.
+fn cpu_time() -> Duration {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").ok();
+    let ran = stat.and_then(|stat| stat.split(' ').next()?.parse().ok());
+    ran.map_or_else(
+        || START.get_or_init(Instant::now).elapsed(),
+        Duration::from_nanos,
+    )
+}
+
 /// A pattern that takes long can be stopped while it runs, or is refused, in
 /// whatever part of the text the slow part is. The first took 33 seconds in one
 /// native call.
@@ -344,8 +356,8 @@ fn a_slow_regex_can_be_cancelled() {
             if text.len() > 4 {
                 it.eval(&format!("(re-find #\"{pattern}\" \"\")")).unwrap();
             }
-            let start = Instant::now();
-            let late = move || start.elapsed() > Duration::from_millis(50);
+            let start = cpu_time();
+            let late = move || cpu_time() - start > Duration::from_millis(50);
             // The hook of a PostgreSQL backend unwinds.
             it.set_check_hook(Box::new(move || match late() {
                 true if panics => std::panic::resume_unwind(Box::new("cancelled")),
@@ -356,13 +368,14 @@ fn a_slow_regex_can_be_cancelled() {
             let r =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| it.eval_to_string(&src)));
             // Many times what a release build takes.
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "{pattern}: {:?}",
-                start.elapsed()
-            );
+            let took = cpu_time() - start;
+            assert!(took < Duration::from_secs(10), "{pattern}: {took:?}");
             match r {
-                Ok(Ok(found)) => assert!(matches!(&*found, "nil" | "\"aaaa\""), "{found}"),
+                // A release build is done before that with some.
+                Ok(Ok(found)) => assert!(
+                    matches!(&*found, "nil" | "\"aaaa\"" | "[\"aa\" \"a\"]"),
+                    "{pattern}: {found}"
+                ),
                 Ok(Err(e)) => assert!(
                     ["cancelled", "could take more", "too much backtracking"]
                         .iter()
@@ -674,8 +687,8 @@ fn a_long_replacement_can_be_cancelled() {
     let mut it = Interpreter::sandboxed();
     let text = "ab ".repeat(2_000_000);
     it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text)));
-    let start = Instant::now();
-    it.set_check_hook(Box::new(move || match start.elapsed() {
+    let start = cpu_time();
+    it.set_check_hook(Box::new(move || match cpu_time() - start {
         t if t > Duration::from_millis(20) => Err(mino_rs::error::throw_str("cancelled")),
         _ => Ok(()),
     }));
@@ -684,11 +697,8 @@ fn a_long_replacement_can_be_cancelled() {
         "(count (clojure.string/replace text #\"\\w+\" \"x\"))",
     );
     assert!(e.contains("cancelled"), "{e}");
-    assert!(
-        start.elapsed() < Duration::from_millis(400),
-        "{:?}",
-        start.elapsed()
-    );
+    let took = cpu_time() - start;
+    assert!(took < Duration::from_millis(400), "{took:?}");
 }
 
 /// Splitting or replacing in a text of ordinary size is a small part of the
