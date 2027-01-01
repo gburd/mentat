@@ -4224,6 +4224,63 @@ mod tests {
         }
     }
 
+    // An ident row that 1.18.0's rebuild left stays if the log says that somebody used the
+    // entity since. If it goes, other sessions have to forget the ident.
+    #[pg_test]
+    fn upgrade_from_1_18_keeps_the_ident_of_an_excised_entity_used_since() {
+        setup_alone_in_default();
+        let block = upgrade_122_block("excised");
+        for store in ["default", "ex_used"] {
+            let sch = store_from_1_18(store);
+            let r = tx(
+                store,
+                "[{:db/id \"ref\" :db/ident :ex/ref} {:db/id \"own\" :db/ident :ex/own}]",
+            );
+            let id = |r: &serde_json::Value, t: &str| r["tempids"][t].as_i64().unwrap();
+            let (by_ref, own) = (id(&r, "ref"), id(&r, "own"));
+            excise_as_1_18(store, &[by_ref, own]);
+            Spi::run(&format!(
+                "DELETE FROM {sch}.current_keyword WHERE e IN ({by_ref}, {own})"
+            ))
+            .expect("1.18.0's rebuild");
+            let r = tx(
+                store,
+                &format!("[{{:db/id \"car\" :ex/r {by_ref}}} [:db/add {own} :ex/name \"n\"]]"),
+            );
+            let car = id(&r, "car");
+            tx(
+                store,
+                &format!("[[:db/retract {car} :ex/r {by_ref}] [:db/retract {own} :ex/name \"n\"]]"),
+            );
+            let gen = || {
+                text(&format!(
+                    "SELECT gen::text FROM mentat.cache_generation WHERE store_name = '{store}'"
+                ))
+            };
+            let before = gen();
+            Spi::run(&block).expect("block");
+            let rows = fact_rows(&sch);
+            assert!(rows.contains(&format!("i {by_ref} :ex/ref")), "{store}");
+            assert!(rows.contains(&format!("i {own} :ex/own")), "{store}");
+            assert_eq!(gen(), before, "{store}");
+
+            let r = tx(store, "[{:db/id \"lone\" :db/ident :ex/lone}]");
+            let lone = id(&r, "lone");
+            excise_as_1_18(store, &[lone]);
+            Spi::run(&format!(
+                "DELETE FROM {sch}.current_keyword WHERE e = {lone}"
+            ))
+            .expect("1.18.0's rebuild");
+            let before = gen();
+            Spi::run(&block).expect("block");
+            assert!(
+                !fact_rows(&sch).contains(&format!("i {lone} :ex/lone")),
+                "{store}"
+            );
+            assert_ne!(gen(), before, "{store}: other sessions reload the idents");
+        }
+    }
+
     // Without the disk space or memory to look at a store, the upgrade fails: it could not
     // be run again once it has ended.
     #[pg_test]
