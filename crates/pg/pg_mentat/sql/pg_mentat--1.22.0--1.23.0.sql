@@ -3043,22 +3043,26 @@ $eval$;
 
 -- === statistics of small tables ===
 -- Autovacuum analyzed a table of current values only after 10,000 changes, and one of
--- the log after 50,000, so small ones never got statistics.  ALTER TABLE ... SET waits
--- for no reader or writer, only for a VACUUM, ANALYZE, or CREATE INDEX of the table.
--- Such a table is left as it is, with a WARNING, since this holds up all writers.  So is
--- one for which somebody chose other settings.
+-- the log after 50,000, so small ones never got statistics.
+--
+-- Only the default store's tables are changed here.  Each one takes a lock until the end
+-- of the transaction, and with hundreds of named stores the lock table would overflow and
+-- the upgrade fail.  The WARNING names the step for the others.  ALTER TABLE ... SET waits
+-- for no reader or writer, only for a VACUUM, ANALYZE, or CREATE INDEX of the table.  Such
+-- a table is left for that step too, since this script holds up all writers.  One for which
+-- somebody chose other settings stays as it is.
 DO $analyze$
 DECLARE
     rel REGCLASS;
-    busy TEXT[] := '{}';
-    options TEXT := 'autovacuum_analyze_scale_factor = 0.01, autovacuum_analyze_threshold = 250';
+    is_default BOOLEAN;
+    n_left INT := 0;
     old_timeout TEXT := pg_catalog.current_setting('lock_timeout');
     old_path TEXT := pg_catalog.current_setting('search_path');
 BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     PERFORM pg_catalog.set_config('lock_timeout', '10ms', true);
-    FOR rel IN
-        SELECT c.oid
+    FOR rel, is_default IN
+        SELECT c.oid, s.schema_name = 'mentat'
           FROM mentat.stores s
           JOIN pg_namespace n ON n.nspname = s.schema_name
           JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind = 'r'
@@ -3067,17 +3071,23 @@ BEGIN
            AND CASE WHEN c.relname LIKE 'current\_%' THEN 'autovacuum_analyze_threshold=10000'
                     WHEN c.relname LIKE 'datoms\_%\_new' THEN 'autovacuum_analyze_threshold=50000'
                END = ANY (c.reloptions)
-         ORDER BY s.store_id, c.relname
+         ORDER BY c.oid
     LOOP
         BEGIN
-            EXECUTE pg_catalog.format('ALTER TABLE %s SET (%s)', rel, options);
+            IF is_default THEN
+                EXECUTE pg_catalog.format('ALTER TABLE %s SET (autovacuum_analyze_scale_factor = 0.001, '
+                                          'autovacuum_analyze_threshold = 250)', rel);
+            ELSE
+                n_left := n_left + 1;
+            END IF;
         EXCEPTION WHEN lock_not_available THEN
-            busy := busy || pg_catalog.format('ALTER TABLE %s SET (%s);', rel, options);
+            n_left := n_left + 1;
         END;
     END LOOP;
-    IF busy <> '{}' THEN
-        RAISE WARNING 'pg_mentat upgrade: tables that were being vacuumed, analyzed, or indexed keep their old '
-                      'settings for autovacuum. Run this later: %', pg_catalog.array_to_string(busy, ' ');
+    IF n_left > 0 THEN
+        RAISE WARNING 'pg_mentat upgrade: % tables keep their old settings for autovacuum, which never analyzes '
+                      'small tables. Run the statements under "Statistics after the update" in '
+                      'docs/src/operations.md.', n_left;
     END IF;
     PERFORM pg_catalog.set_config('lock_timeout', old_timeout, true);
     PERFORM pg_catalog.set_config('search_path', old_path, true);

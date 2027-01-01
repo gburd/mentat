@@ -18,7 +18,9 @@ The manual has the details: [Upgrading to 1.23.0](docs/src/operations.md#10-upgr
 - pg_mentat: in this order, no write fails.  Install the package, reconnect every
   session (or restart the server if pg_mentat is in `shared_preload_libraries`),
   run `ALTER EXTENSION pg_mentat UPDATE` in a new session, then
-  `SELECT mentat.restore_triggers()` if you have subscriptions or `on_write` views.
+  `SELECT mentat.restore_triggers()` if you have subscriptions or `on_write` views,
+  and the statements under
+  [Statistics after the update](docs/src/operations.md#statistics-after-the-update).
   A session that still has the old library after that can read, but its writes fail
   until it reconnects.
 - Subscriptions and `on_write` views whose query is an error now make every write to
@@ -161,7 +163,8 @@ aren't affected.
   take minutes: of 266 kinds of query, 50 that didn't end within 10 s on such data do now.
 - Autovacuum analyzes small stores.  It waited for 10,000 changes of a table of current
   values, and 50,000 of one of the history, so PostgreSQL planned queries on small ones
-  by guesswork.  The update changes that for every store.
+  by guesswork.  The update changes that for the default store; for named stores, run
+  the statements under "Statistics after the update" in the manual.
 - `mentat_index_health()`, `mentat_storage_stats()`, and `mentat_slow_queries()` failed or
   left rows out.
 - The short names (`mentat.q`, `mentat.t`, ...) work when the extension isn't in `public`,

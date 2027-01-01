@@ -101,6 +101,15 @@ for v in "${versions[@]}"; do
     install_files "$work/current"
     pg restart
     sql "$db" -c "ALTER EXTENSION pg_mentat UPDATE TO '$newest'"
+    # What the manual says to run then.
+    sed -n '/^### Statistics after the update/,/^### /{/^```sql/,/^```/{/^```/!p}}' \
+        "$root/docs/src/operations.md" >"$work/statistics.sql"
+    [ -s "$work/statistics.sql" ]
+    sql "$db" -f "$work/statistics.sql"
+    check "$v: tables without statistics" '' "$(sql "$db" -c "SELECT c.oid::regclass
+        FROM pg_class c JOIN mentat.stores s ON c.relnamespace = s.schema_name::regnamespace
+        WHERE c.relname ~ '^(current|datoms)_(text|long)(_new)?\$' AND c.relkind = 'r'
+          AND NOT EXISTS (SELECT FROM pg_statistic WHERE starelid = c.oid)")"
     sql "$db" -f "$root/scripts/pg/catalog.sql" >"$work/$v/catalog"
     if ! diff "$work/fresh" "$work/$v/catalog" >"$work/$v/diff"; then
         echo "FAIL $v -> $newest: < fresh install, > after the update"

@@ -95,7 +95,7 @@ autovacuum_analyze_scale_factor = 0
 autovacuum_analyze_threshold    = 50000
 ```
 
-Since 1.23.0 the analyze settings of the `datoms_*_new` and `current_*` tables are 0.01 and
+Since 1.23.0 the analyze settings of the `datoms_*_new` and `current_*` tables are 0.001 and
 250, so that small tables get statistics too.
 
 Scale-factor 0 + a fixed 50k-dead-tuple threshold means autovacuum
@@ -1048,6 +1048,7 @@ fails:
 3. Run `ALTER EXTENSION pg_mentat UPDATE`.
 4. If you have subscriptions or `on_write` views, run
    `SELECT mentat.restore_triggers();` ([SQL functions](sql-functions.md)).
+5. Collect statistics, [as below](#statistics-after-the-update).
 
 **A session that still has the old library after the update** can read, and every
 function that writes fails there with SQLSTATE 42883 and PostgreSQL's own message:
@@ -1115,6 +1116,36 @@ In one statement, the step to 1.18.0 takes locks that the next step can't let go
 writer waits for one of them and holds another, neither gets on. Then all writers wait for
 2 s, and the update fails with SQLSTATE 55P03 and a hint to use two statements, and changes
 nothing.
+
+### Statistics after the update
+
+PostgreSQL needs the statistics of `ANALYZE` to plan joins. Up to 1.22.0 autovacuum never
+analyzed a table of current values with fewer than 10,000 changes, so a small store, or a value
+type with few values, has none. The update changes that for the default store. Run this in
+psql, as the owner of the stores or a superuser, for the named ones, and to get the statistics
+of all of them now:
+
+```sql
+SELECT format('ALTER TABLE %s SET (autovacuum_analyze_scale_factor = 0.001, autovacuum_analyze_threshold = 250)',
+              c.oid::regclass)
+  FROM mentat.stores s
+  JOIN pg_class c ON c.relnamespace = s.schema_name::regnamespace AND c.relkind = 'r'
+ WHERE 'autovacuum_analyze_scale_factor=0' = ANY (c.reloptions)
+   AND (c.relname LIKE 'current\_%' OR c.relname LIKE 'datoms\_%\_new')
+\gexec
+
+SELECT format('ANALYZE %s', c.oid::regclass)
+  FROM mentat.stores s
+  JOIN pg_class c ON c.relnamespace = s.schema_name::regnamespace AND c.relkind = 'r'
+ WHERE c.relname LIKE 'current\_%' OR c.relname LIKE 'datoms\_%\_new' OR c.relname = 'idents'
+\gexec
+```
+
+psql runs each statement in a transaction of its own, so this holds up nobody and needs few
+locks, however many stores there are. Run it also after you restore a dump that an earlier
+version made: such a dump has the old settings of named stores. And run the second part after
+`pg_upgrade`, and after any restore, because they don't keep the statistics or the count of
+changes by which autovacuum goes.
 
 ### Functions and operators of other roles
 

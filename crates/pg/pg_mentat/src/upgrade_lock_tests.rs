@@ -424,8 +424,9 @@ pub(crate) mod tests {
         finish("mentat_ul_iso");
     }
 
-    /// The update makes autovacuum analyze small tables too, in every store. It leaves
-    /// settings that somebody chose, and a table that is being vacuumed, which it names.
+    /// The update makes autovacuum analyze small tables of the default store too. It leaves
+    /// settings that somebody chose, a table that is being vacuumed, and named stores, whose
+    /// number would decide how many locks it takes. It counts the last two.
     #[pg_test]
     fn the_upgrade_lets_autovacuum_analyze_small_tables() {
         if !setup("mentat_ul_analyze") {
@@ -462,20 +463,19 @@ pub(crate) mod tests {
         on("rd", "BEGIN");
         on(
             "rd",
-            "LOCK TABLE mentat_lk_named.current_ref IN SHARE UPDATE EXCLUSIVE MODE",
+            "LOCK TABLE mentat.current_ref IN SHARE UPDATE EXCLUSIVE MODE",
         );
         let named = capture("up", &block.replace("RAISE WARNING", "RAISE EXCEPTION"));
-        assert!(
-            named.ends_with(
-                "Run this later: ALTER TABLE mentat_lk_named.current_ref SET \
-                 (autovacuum_analyze_scale_factor = 0.01, autovacuum_analyze_threshold = 250);"
-            ),
-            "{named}"
-        );
+        assert!(named.contains("upgrade: 19 tables keep"), "{named}");
         on("rd", "ROLLBACK");
+        let locks = "SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() \
+                        AND relation::regclass::text LIKE 'mentat\\_lk\\_named.%'";
+        on("up", "BEGIN");
         on("up", block);
+        assert_eq!(get("up", locks), "0", "locks on a named store");
+        on("up", "COMMIT");
         let now = get("up", settings);
-        assert_eq!(now.matches("threshold=250").count(), 35, "{now}");
+        assert_eq!(now.matches("threshold=250").count(), 17, "{now}");
         assert_eq!(now.matches("threshold=77").count(), 1, "{now}");
         assert_eq!(get("up", "current_setting('lock_timeout')"), "0");
         finish("mentat_ul_analyze");
