@@ -34,7 +34,8 @@ postgres-native-tls = "0.5.3"
 
 # Serialization
 serde = { version = "1.0.221", features = ["derive"] }
-serde_json = "1.0.144"
+# float_roundtrip: without it, parsing gets the last digit of some doubles wrong.
+serde_json = { version = "1.0.144", features = ["float_roundtrip"] }
 toml = "1.2"
 
 # EDN parsing (from workspace)

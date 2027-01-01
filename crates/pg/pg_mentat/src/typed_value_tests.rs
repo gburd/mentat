@@ -152,6 +152,25 @@ mod tests {
         assert!((v_double - 3.14).abs() < 0.001);
     }
 
+    /// serde_json's fast parser gets the last digit of this double wrong, so a
+    /// query given it as an input found nothing.
+    #[pg_test]
+    fn a_double_from_json_keeps_every_digit() {
+        setup();
+        for tx in [
+            "[{:db/ident :test/score :db/valueType :db.type/double
+               :db/cardinality :db.cardinality/one}]",
+            "[{:test/score 0.9073038322028689}]",
+        ] {
+            Spi::run(&format!("SELECT edn_t('{tx}')")).expect("transaction failed");
+        }
+        let found = Spi::get_one::<f64>(
+            "SELECT (edn_q('[:find ?v . :in ?v :where [_ :test/score ?v]]',
+                           '{\"inputs\": [0.9073038322028689]}')->'result')::float8",
+        );
+        assert_eq!(found, Ok(Some(0.907_303_832_202_868_9)));
+    }
+
     /// Verify that keyword values are stored in v_keyword column
     #[pg_test]
     fn test_keyword_stored_in_v_keyword() {

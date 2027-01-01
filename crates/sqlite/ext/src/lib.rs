@@ -581,6 +581,23 @@ mod tests {
         );
     }
 
+    /// serde_json's fast parser gets the last digit of this double wrong.
+    #[test]
+    fn a_double_from_json_keeps_every_digit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let db = path.to_str().unwrap();
+        let attribute = "{:db/ident :p/score :db/valueType :db.type/double
+                          :db/cardinality :db.cardinality/one}";
+        transact_json(db, &format!("[{attribute}]")).unwrap();
+        transact_json(db, "[{:p/score 0.9073038322028689}]").unwrap();
+        let options = r#"{"inputs": [0.9073038322028689]}"#;
+        let query = "[:find ?v . :in ?v :where [_ :p/score ?v]]";
+        let found: Json =
+            serde_json::from_str(&query_json(db, query, Some(options)).unwrap()).unwrap();
+        assert_eq!(found["result"], json!(0.907_303_832_202_868_9));
+    }
+
     /// End to end over a real store file: tx-report, every result shape, the
     /// inputs contract, as-of, pull and eval.
     #[test]

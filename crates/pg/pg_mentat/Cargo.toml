@@ -32,7 +32,8 @@ pg_test = []
 [dependencies]
 pgrx = "=0.19.5"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# float_roundtrip: without it, parsing gets the last digit of some doubles wrong.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 hex = "0.4"
 tracing = "0.1"
 uuid = "1"

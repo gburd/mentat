@@ -10,7 +10,9 @@ repository = "https://codeberg.org/gregburd/mentat"
 sqlcipher = ["rusqlite/sqlcipher"]
 
 [dependencies]
-serde_json = "1"
+# float_roundtrip, for everything that takes options as JSON text: without it,
+# parsing gets the last digit of some doubles wrong.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [dependencies.rusqlite]
 version = "~0.44"
