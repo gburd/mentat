@@ -101,9 +101,8 @@ fn self_ref_atom_prints() {
     it.eval("(reset! a a)").expect("reset! self-ref");
     // Printing a self-referencing atom must terminate with a cycle marker,
     // not overflow the stack. An error is also acceptable (no overflow).
-    match it.eval_to_string("(pr-str a)") {
-        Ok(s) => assert!(s.contains("#<cycle>"), "no cycle marker in: {s}"),
-        Err(_) => {} // an error is fine too — just no overflow
+    if let Ok(s) = it.eval_to_string("(pr-str a)") {
+        assert!(s.contains("#<cycle>"), "no cycle marker in: {s}");
     }
 }
 

@@ -57,6 +57,7 @@ fn are_corpus_passes() {
 ///     push+pop-thread-bindings + `*ns*` thread-binding: Phase 4 (dynamic
 ///     vars, namespaces, `ns`/`in-ns`/`alias`).
 ///   - `try`/`catch`/`throw`/`finally` + `eval`: Task 3.2 (control) / Phase 4.
+///
 /// The kept deftests (def-then-read, def-redefine, let-binding,
 /// var-redef-closure) exercise def + let + sequential/testing only.
 const BINDING_SKIP: &[&str] = &[
