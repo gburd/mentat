@@ -44,7 +44,7 @@ Compare them with the source of the data.  Most of them are read correctly: two 
 UPDATE docs SET d = d::text::mentat.edn WHERE mentat.edn_is_uncertain(d);
 ```
 
-A few values can't be read in any way.  They are shown as a string that holds the stored text, and `mentat.edn_is_uncertain` is true for them too.
+A few values can't be read in any way, and a value with a number of more than 10,000 characters, which 1.22.0 accepted, isn't read either.  They are shown as a string that holds the stored text, and `mentat.edn_is_uncertain` is true for them too.
 
 A session gets one warning, at the first such value that it reads: "a mentat.edn value stored before 1.23.0 can be read in more than one way".  The workers of a parallel query don't report any.  So a missing warning doesn't mean that a table has no such values; the query above does.
 
@@ -372,6 +372,7 @@ The `edn` type enforces safety limits during parsing:
 | Maximum input size | 10 MB | Prevents memory exhaustion from large inputs |
 | Maximum nesting depth | 100 levels | Prevents stack overflow from deeply nested structures |
 | Maximum collection size | 1,000,000 elements | Prevents memory exhaustion from huge collections |
+| Maximum length of a number | 10,000 characters | Converting a long one takes time that grows with the square of its length |
 
 Exceeding any limit raises a PostgreSQL error:
 

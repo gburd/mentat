@@ -314,6 +314,8 @@ fn a_slow_regex_can_be_cancelled() {
             "é".repeat(1 << 20),
         ),
         ("(?:a{1,50}){1,50}\\Kb", a(1 << 20)),
+        // One pass over the text in spite of the definition.
+        ("(?(DEFINE)(x))(?:a{1,50}){1,50}b", a(1 << 18)),
         // Each byte needs a new state of the DFA that goes back to the start.
         ("^(?i)(?:\\pL{1,100})*$", "𐐷".repeat(1 << 18)),
         // Groups that take no text take time.
@@ -416,6 +418,17 @@ fn ordinary_patterns_are_not_refused() {
             &"a,b,c,d,e,f\n".repeat(1 << 14),
             "CSV",
         ),
+        // A loop with a call back in one of its alternatives.
+        (
+            r"(\((?:[^()]++|\g<1>)*\))",
+            &"(a (b) c) ".repeat(1 << 19),
+            r#"["(a (b) c)" "(a (b) c)"]"#,
+        ),
+        (
+            r"(\((?:[^()]++|\g<1>)*\))$",
+            &format!("({})", "(a (b) c) ".repeat(1 << 15)),
+            "BRACKETS",
+        ),
         // Many plain pieces, but the regex crate gets them together.
         (&("[ab]c?".repeat(600) + "(?!x)"), "abab", "nil"),
         // On 4 MB of text.
@@ -455,6 +468,8 @@ fn ordinary_patterns_are_not_refused() {
         let r = it.eval_to_string("(re-find (re-pattern pattern) text)");
         if found == "CSV" {
             assert!(r.is_ok_and(|r| r.ends_with(r#""a" "b" "c" "d" "e" "f"]"#)));
+        } else if found == "BRACKETS" {
+            assert!(r.as_ref().is_ok_and(|r| r.len() > 320_000), "{r:.300?}");
         } else if found == "LAST" {
             assert!(r.is_ok_and(|r| r.ends_with(r#"status=500" "500"]"#)));
         } else if found == "GROUPS" {
@@ -517,8 +532,8 @@ fn a_refused_pattern_says_why() {
             "aaaa",
             "more memory than the heap limit",
         ),
-        // Calls of groups, which are compiled in place: each doubles the pattern,
-        // each is inside the one before, and each is inside itself.
+        // Calls of groups, which are compiled in place: each doubles the pattern, and
+        // each is inside the one before.
         (
             "(a\\g<1>?\\g<1>?)".into(),
             "aaaa",
@@ -530,7 +545,7 @@ fn a_refused_pattern_says_why() {
                 .collect::<String>()
                 + "(a)(?!b)",
             "aaaa",
-            "more memory than the heap limit",
+            "nested too deeply",
         ),
         // Parts that the regex crate runs one by one.
         (
@@ -567,6 +582,89 @@ fn a_refused_pattern_says_why() {
         it.def_global("text", mino_rs::Value::Str(gc::Gc::new(text.into())));
         let e = err_of(&mut it, "(re-find (re-pattern pattern) text)");
         assert!(e.contains("MCT001") && e.contains(reason), "{reason}: {e}");
+    }
+}
+
+/// A pattern is compiled by recursion, through the groups that it calls, and on the stack
+/// that the script is on. Together they stay within what the depth limit stands for: 500
+/// levels of the script take up to 1.6 MB in a debug build.
+#[test]
+fn a_nested_pattern_does_not_overflow_the_stack() {
+    let nest = |open: &str, inner: String, close: &str, n: usize| {
+        format!("({}{inner}{})", open.repeat(n), close.repeat(n))
+    };
+    let chain = |calls: usize, n| -> String {
+        let call = |i| nest("(?>", format!("\\g<{i}>?"), "a|b)*+", n);
+        (2..calls + 2).map(call).collect::<String>() + "(a)(?!b)"
+    };
+    // Each group is compiled 19 times inside itself.
+    let ring = |groups: usize, n| -> String {
+        let call = |i| nest("(?:b", format!("\\g<{}>?", i % groups + 1), ")?", n);
+        (1..=groups).map(call).collect::<String>() + "(?!z)"
+    };
+    let references = |groups: usize, n| -> String {
+        let refer = |i| nest("(?:b", format!("(?:\\{i}|a)"), ")*", n);
+        (2..groups + 2).map(refer).collect::<String>() + "(a)(?!b)"
+    };
+    let mut patterns = vec![chain(50, 60), ring(8, 60), references(40, 60)];
+    patterns.extend((0..60).map(|n| chain(1, n)));
+    patterns.extend((1..40).map(|n| chain(n, 2)));
+    patterns.extend((1..10).map(|n| ring(1, n)));
+    let run = move || {
+        let (mut it, _) = limited();
+        it.eval(
+            "(defn at-depth [n p] (if (= n 0) \
+               (try (re-find (re-pattern p) \"b\") :found (catch :default e (:mino/message e))) \
+               (let [x (at-depth (dec n) p)] x)))",
+        )
+        .unwrap();
+        let (mut found, mut refused) = (0, 0);
+        for (i, pattern) in patterns.into_iter().enumerate() {
+            it.def_global("p", mino_rs::Value::Str(gc::Gc::new(pattern)));
+            for depth in [0, 40, 80, 120] {
+                match it.eval_to_string(&format!("(at-depth {depth} p)")) {
+                    Ok(r) if r == ":found" => {
+                        found += 1;
+                        assert!(i > 2, "{i}");
+                    }
+                    Ok(r) => {
+                        refused += 1;
+                        assert!(r.contains("nested too deeply"), "{r}");
+                    }
+                    Err(e) => assert!(e.contains(":depth"), "{e}"),
+                }
+            }
+        }
+        assert!(found > 50 && refused > 50, "{found} {refused}");
+    };
+    let thread = std::thread::Builder::new().stack_size(3 << 20);
+    thread.spawn(run).unwrap().join().unwrap();
+}
+
+/// A host that watches the stack is asked before a nested pattern needs it, both by the
+/// parser and by what compiles the pattern.
+#[test]
+fn a_host_can_watch_the_stack_of_a_pattern() {
+    let nested = |open: &str, close| format!("{}a{}", open.repeat(60), close);
+    for (pattern, stops) in [
+        ("((a|b)*+c)(?!z)".to_string(), false),
+        (nested("(", ""), true),
+        (nested("(?>", &"|b)".repeat(60)), true),
+    ] {
+        let (mut it, _) = limited();
+        it.eval("(re-find #\"a\" \"a\")").unwrap();
+        let address = || {
+            let local = 0_u8;
+            std::hint::black_box(&local) as *const u8 as usize
+        };
+        let top = address();
+        let most = if cfg!(debug_assertions) { 600 } else { 100 } << 10;
+        it.set_check_hook(Box::new(move || match top - address() {
+            used if used > most => Err(mino_rs::error::throw_str("stack")),
+            _ => Ok(()),
+        }));
+        let r = it.eval_to_string(&format!("(re-find #\"{pattern}\" \"b\")"));
+        assert_eq!(r.is_err_and(|e| e.contains("stack")), stops, "{pattern}");
     }
 }
 
@@ -782,6 +880,23 @@ fn limited_scripts_use_limited_memory() {
                part (fn [i] (str \"(?!(?:a|b)*a(?:a|b){12}[^a-c\" (char (+ 20000 i)) \"])\"))
                pattern (str (clojure.string/join (map part (range 450))) \"a\")]
            (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))"
+            .to_string(),
+        // So has each call of a group, also from inside itself.
+        "(let [ab (fn [i] (if (< (mod (* i i i) 16381) 8190) \"a\" \"b\"))
+               pattern (str \"((?:a|b)*a(?:a|b){12}[^a-c])?\"
+                            (clojure.string/join (repeat 900 \"(?!\\\\g<1>)\")) \"a\")]
+           (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))"
+            .to_string(),
+        "(let [ab (fn [i] (if (< (mod (* i i i) 16381) 8190) \"a\" \"b\"))
+               part (fn [i] (str \"(?!(?:a|b)*a(?:a|b){12}[^a-c\" (char (+ 20000 i)) \"])\"))
+               pattern (str \"([ab]\" (clojure.string/join (map part (range 40))) \"\\\\g<1>?)\")]
+           (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))"
+            .to_string(),
+        // Each pattern calls a function for its match that uses the next one.
+        "(let [t (loop [i 0 s \"a\"] (if (< i 18) (recur (inc i) (str s s)) s))
+               f (fn f [n] (if (= n 0) \"x\" (clojure.string/replace-first t
+                     (re-pattern (str \"(?:(?=a)(a))*(?:z\" n \")?\")) (fn [m] (f (dec n))))))]
+           (f 60))"
             .to_string(),
         // A long pattern, and the pieces of a text.
         format!("(re-find (re-pattern (str {mb} {mb} {mb} {mb})) \"a\")"),

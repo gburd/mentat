@@ -62,6 +62,9 @@ pub use crate::value::PrimFn;
 /// own frames): **2 MB stack: 300 debug / 1400 release; 8 MB stack: 1000
 /// debug / 5000 release.** [`Interpreter::sandboxed`] sets no limits.
 ///
+/// A regex is compiled by recursion, and each of its levels counts as about three units
+/// (five in a debug build). On top of `depth`, its parser takes up to 0.2 MB (0.9 MB).
+///
 /// Data nested deeper than [`MAX_DATA_DEPTH`](crate::depth::MAX_DATA_DEPTH) is
 /// an error where reading, printing or comparing it would recurse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

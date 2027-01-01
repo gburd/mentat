@@ -21,11 +21,11 @@
 use crate::collections::vector::PVec;
 use crate::error::{throw_classified, Throw};
 use crate::eval::Interp;
-use crate::prim::regex_cost::Cost;
+use crate::prim::regex_cost::{define_once, levels, recurs_in_place, Cost};
 use crate::prim::regex_vm::Vm;
 use crate::value::{RegexVal, Value};
 use crate::work;
-use fancy_regex::{CompileError, Expr, Regex, RegexInput};
+use fancy_regex::{CompileError, Expr, LookAround, Regex, RegexInput};
 use gc::Gc;
 use regex_automata::hybrid::{dfa, regex as lazy, LazyStateID};
 use regex_automata::meta;
@@ -87,17 +87,41 @@ fn uses_unsupported(src: &str) -> bool {
     false
 }
 
+/// How many times the heap limit backtracking may keep: as much as the values of a script.
+const KEPT: u64 = 4;
+
 /// How many patterns an interpreter keeps compiled, if they fit in the heap
 /// limit.
 const CACHED: usize = 8;
 
-/// The patterns compiled last, the most recent at the end.
+/// The patterns compiled last, the most recent at the end. Nothing else keeps one while a
+/// script's function runs, or a function that `replace` calls for a match could use
+/// `replace` with the next pattern, and so on, until the memory is gone.
 #[derive(Default)]
 pub struct Cache(Vec<Rc<Compiled>>);
+
+impl Cache {
+    /// Drop patterns, the oldest first, until there is room in `heap` for what is left and
+    /// for `used`, which stays.
+    fn trim(&mut self, used: &Compiled, heap: u64) {
+        let over = |cache: &[Rc<Compiled>]| {
+            let sizes = cache.iter().map(|c| c.size());
+            cache.len() > CACHED || sizes.fold(0, u64::saturating_add) > heap
+        };
+        while over(&self.0) {
+            let Some(oldest) = self.0.iter().position(|c| !std::ptr::eq(&**c, used)) else {
+                break;
+            };
+            self.0.remove(oldest);
+        }
+    }
+}
 
 /// A compiled pattern.
 pub struct Compiled {
     source: String,
+    /// See [`levels`].
+    levels: usize,
     cost: Cost,
     engine: Engine,
     /// The most bytes that a match with it can have kept for the next one.
@@ -105,6 +129,13 @@ pub struct Compiled {
     /// See [`long_pass`]. Each is made when first needed; `None` if it can't be.
     scanner: OnceCell<Option<Scanner>>,
     vm: OnceCell<Option<Vm>>,
+}
+
+impl Compiled {
+    /// Its share of the heap limit: as much of it as [`compile_new`] and [`find`] allow.
+    fn size(&self) -> u64 {
+        self.cost.memory.saturating_add(self.kept.get() / KEPT)
+    }
 }
 
 enum Engine {
@@ -133,15 +164,31 @@ fn compile_source(it: &mut Interp, source: String, ctx: &str) -> Result<Rc<Compi
         Some(i) => cache.remove(i),
         None => Rc::new(compile_new(it, source, heap, ctx)?),
     };
-    let cache = &mut it.regexes.0;
-    cache.push(compiled.clone());
-    let size = |c: &Rc<Compiled>| c.cost.memory.saturating_add(c.kept.get());
-    while cache.len() > CACHED
-        || cache.len() > 1 && cache.iter().map(size).fold(0, u64::saturating_add) > heap
-    {
-        cache.remove(0);
-    }
+    it.regexes.0.push(compiled.clone());
+    it.regexes.trim(&compiled, heap);
     Ok(compiled)
+}
+
+/// The most stack that one level of a script's calls takes, and that compiling takes for
+/// each of the [`levels`] of a pattern.
+const STACK: (usize, usize) = match cfg!(debug_assertions) {
+    true => (3200, 14 << 10),
+    false => (750, 2 << 10),
+};
+
+/// The levels that a pattern may have here. The script and the pattern share the stack,
+/// and so the `depth` limit, which is 1000 for an interpreter without one.
+fn levels_left(it: &Interp) -> usize {
+    let calls = it.limits.depth.unwrap_or(1000).saturating_sub(it.depth);
+    calls as usize * STACK.0 / STACK.1
+}
+
+/// An error if the stack doesn't have room to compile a pattern of `levels` levels.
+fn check_levels(it: &mut Interp, levels: usize, ctx: &str) -> Result<(), Throw> {
+    if levels > levels_left(it) {
+        return Err(too_deep(ctx));
+    }
+    it.check_stack(levels * STACK.1)
 }
 
 fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<Compiled, Throw> {
@@ -149,10 +196,35 @@ fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<
     if 200 * source.len() as u64 > heap {
         return Err(too_large(ctx));
     }
+    // The parser takes about as much stack for each parenthesis, and allows 63 of them
+    // inside each other. That isn't part of the limit.
+    it.check_stack(source.matches('(').count().min(63) * STACK.1)?;
+    let most = levels_left(it);
     let start = Instant::now();
-    let cost = Expr::parse_tree(&source).map(|tree| Cost::new(&source, &tree.expr));
+    let tree = Expr::parse_tree(&source).map(|mut tree| {
+        define_once(&mut tree.expr);
+        (levels(&tree.expr, most), tree)
+    });
     it.charge_time(start.elapsed())?;
-    let cost = cost.map_err(|_| invalid(ctx))?;
+    let (levels, tree) = tree.map_err(|_| invalid(ctx))?;
+    check_levels(it, levels, ctx)?;
+    // `uses_unsupported` doesn't see one with a space in it, as in `(?x)( ?<=a)`. Going
+    // back in the text fails at its start without a look at it, and can take long.
+    let behind = |expr: &Expr| {
+        use LookAround::{LookBehind, LookBehindNeg};
+        matches!(expr, Expr::LookAround(_, LookBehind | LookBehindNeg))
+    };
+    let start = Instant::now();
+    let refused = tree.expr.has_descendant_or_self(behind)
+        || tree.contains_subroutines && recurs_in_place(&tree.expr);
+    it.charge_time(start.elapsed())?;
+    if refused {
+        return Err(invalid(ctx));
+    }
+    let start = Instant::now();
+    let cost = Cost::new(&source, &tree.expr);
+    drop(tree);
+    it.charge_time(start.elapsed())?;
     if cost.memory > heap {
         return Err(too_large(ctx));
     }
@@ -162,6 +234,7 @@ fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<
     Ok(Compiled {
         engine: engine?,
         source,
+        levels,
         cost,
         kept: Cell::new(0),
         scanner: OnceCell::new(),
@@ -259,11 +332,13 @@ pub fn find<'t>(
                 return Err(too_slow(ctx));
             }
             let stack = re.cost.stack(range.len());
-            // As much as the values of a script may take.
-            if it.limits.heap_bytes.is_some_and(|heap| stack / 4 > heap) {
-                return Err(too_large(ctx));
-            }
             re.kept.set(re.kept.get().max(stack));
+            if let Some(heap) = it.limits.heap_bytes {
+                if stack / KEPT > heap {
+                    return Err(too_large(ctx));
+                }
+                it.regexes.trim(re, heap);
+            }
             backtrack(it, regex, text, from, step, ctx)?
         }
     };
@@ -319,11 +394,7 @@ fn long_pass(
     groups: bool,
     ctx: &str,
 ) -> Result<Spans, Throw> {
-    let plain = re.cost.plain.as_deref().unwrap_or_default();
-    let start = Instant::now();
-    let scanner = re.scanner.get_or_init(|| Scanner::new(plain));
-    it.charge_time(start.elapsed())?;
-    let found = match scanner {
+    let found = match make(it, re, &re.scanner, Scanner::new, ctx)? {
         Some(scanner) => scanner.find(it, text, from, re.cost.new_state())?,
         None => Err(Unsupported),
     };
@@ -337,15 +408,30 @@ fn long_pass(
     if re.cost.pass(range.len()) <= LONGEST_PASS {
         return pass(it, re, regex, text, range, groups);
     }
-    let start = Instant::now();
-    let vm = re.vm.get_or_init(|| Vm::new(plain));
-    it.charge_time(start.elapsed())?;
-    let vm = vm.as_ref().ok_or_else(|| invalid(ctx))?;
+    let vm = make(it, re, &re.vm, Vm::new, ctx)?.ok_or_else(|| invalid(ctx))?;
     let mut spans = vm.find(it, text, range)?;
     if let Some(spans) = &mut spans {
         spans.resize(re.cost.groups() + 1, None);
     }
     Ok(spans)
+}
+
+/// What `new` makes of a plain pattern, the first time that it is needed.
+fn make<'a, T>(
+    it: &mut Interp,
+    re: &Compiled,
+    made: &'a OnceCell<Option<T>>,
+    new: fn(&str) -> Option<T>,
+    ctx: &str,
+) -> Result<Option<&'a T>, Throw> {
+    if made.get().is_none() {
+        // The pattern can have been compiled by a script that was less deep.
+        check_levels(it, re.levels, ctx)?;
+        let start = Instant::now();
+        made.get_or_init(|| new(re.cost.plain.as_deref().unwrap_or_default()));
+        it.charge_time(start.elapsed())?;
+    }
+    Ok(made.get().and_then(Option::as_ref))
 }
 
 /// Run one match of a pattern that backtracks. The engine asks its input for
@@ -632,6 +718,18 @@ fn too_large(ctx: &str) -> Throw {
             "{ctx}: this pattern is too large: it could take more memory than the heap limit \
              allows, for itself or on a text of this size; repeat less, or use smaller \
              classes, such as [0-9A-Za-z_] for \\w"
+        ),
+    )
+}
+
+fn too_deep(ctx: &str) -> Throw {
+    throw_classified(
+        "eval/contract",
+        "MCT001",
+        &format!(
+            "{ctx}: this pattern is nested too deeply, counting the groups that it calls, for what \
+             the script leaves of its depth limit; nest less, or match in a function that is \
+             called less deeply"
         ),
     )
 }
@@ -928,6 +1026,7 @@ mod tests {
             "(?=.\\w)",
             "(?!a)",
             "x{2}",
+            "(?(DEFINE)(b))",
         ];
         let repeats = ["", "", "", "*", "+", "?", "*?", "{2}", "{1,3}", "{2,}"];
         let pieces = ["a", "b", "é", "B", "x", " ", "\n", "漢"];
@@ -1035,6 +1134,62 @@ mod tests {
         assert_eq!(ev(r#"(re-find #"(b){0}a(?=b)" "ab")"#), r#"["a" nil]"#);
     }
 
+    /// A group that can call itself where it starts is an error, and one that takes text
+    /// first isn't.
+    #[test]
+    fn a_group_can_not_call_itself_where_it_starts() {
+        let refused = |source| {
+            let tree = fancy_regex::Expr::parse_tree(source).unwrap();
+            super::recurs_in_place(&tree.expr)
+        };
+        for source in [
+            r"(\g<1>?a)",
+            r"((\g<1>?)a)",
+            r"(?=a)(()()(\g<1>?){2,})*$",
+            r"(a*(?=b)(?:x|(?>\g<1>)))",
+            r"(a?\g<2>b)(b?\g<1>?)",
+            r"(?:a|)\g<0>?",
+            r"((?((?=a))(\g<1>?)b|c))",
+        ] {
+            assert!(refused(source), "{source}");
+        }
+        for source in [
+            r"(\((?:[^()]++|\g<1>)*\))",
+            r"(a(\g<1>?)b)",
+            r"((?:x|y)(\g<1>?)){2,}",
+            r"(a|b)(\1\g<2>?)",
+            r"(a\g<2>?)(b\g<1>?)",
+            r"(?(DEFINE)(x(\g<1>?)))a",
+            r"(a)\g<1>\g<1>",
+            r"(c)?((?(1)a|b)(\g<2>?))",
+        ] {
+            assert!(!refused(source), "{source}");
+        }
+        assert!(Interp::new()
+            .eval_str(r#"(re-find #"((\g<1>?)a)(?!z)" "aaaa")"#)
+            .is_err());
+    }
+
+    /// A definition matches nothing, however often it is repeated.
+    #[test]
+    fn a_definition_matches_nothing() {
+        for (source, text, found) in [
+            (r"a(?(DEFINE)x)*b", "aab", r#""ab""#),
+            (
+                r"(a)(?(DEFINE)(?<w>\w+))(?(DEFINE)x){2}+(b)",
+                "aab",
+                r#"["ab" "a" nil "b"]"#,
+            ),
+            (
+                r"(?(DEFINE)(?<w>\w+))(-)\g<w>",
+                "a-bc",
+                r#"["-bc" "bc" nil]"#,
+            ),
+        ] {
+            assert_eq!(ev(&format!("(re-find #\"{source}\" \"{text}\")")), found);
+        }
+    }
+
     /// An interpreter keeps a few patterns compiled, and only as much of them, with
     /// what they need to run again, as fits in its heap limit.
     #[test]
@@ -1051,13 +1206,23 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(it.regexes.0.len(), 1);
-        // The stack of the first one stays for the next time.
+        // The stack of each one stays for the next time, and counts for a quarter.
         let text = "(apply str (repeat 400000 \"a\"))";
-        for i in 0..2 {
+        for i in 0..4 {
             it.eval_str(&format!("(re-find #\"(?:(?=a)(a)){{1,}}{i}?\" {text})"))
                 .unwrap();
         }
-        assert_eq!(it.regexes.0.len(), 1);
+        assert_eq!(it.regexes.0.len(), 2);
+    }
+
+    /// `replace` goes on with its pattern when the function that it calls has used more
+    /// patterns than stay compiled.
+    #[test]
+    fn a_replacement_can_use_many_patterns() {
+        let src = r#"(clojure.string/replace "a1b2" #"([a-z])(?=(\d))" (fn [[_ x n]]
+            (str (clojure.string/upper-case x) n
+                 (count (filter (fn [i] (re-find (re-pattern (str i "|[ab]")) x)) (range 20))))))"#;
+        assert_eq!(ev(src), r#""A1201B2202""#);
     }
 
     /// A DFA is used for the largest patterns too: without one, a long text takes a
@@ -1087,6 +1252,16 @@ mod tests {
         let found = scanner.find(&mut it, &text, 0, re.cost.new_state());
         assert_eq!(found.ok().unwrap().ok().unwrap(), Some((0, 4000)));
         assert!(calls.get() > 10, "{}", calls.get());
+    }
+
+    /// A search that starts inside a text sees the character before it, in both
+    /// directions.
+    #[test]
+    fn a_scan_sees_what_is_before_its_start() {
+        let mut it = Interp::new();
+        let scanner = super::Scanner::new(r"\bab|b").unwrap();
+        let found = scanner.find(&mut it, "xab", 1, 20);
+        assert_eq!(found.ok().unwrap().ok().unwrap(), Some((2, 3)));
     }
 
     /// Without limits or a hook there is nothing to wait for, and no pattern is
@@ -1195,6 +1370,8 @@ mod tests {
         // Lookbehind and scoped flag groups still throw MCT001.
         for e in [
             r#"(re-find #"(?<=a)b" "ab")"#,
+            r#"(re-find #"(?x)( ?<=a)b" "ab")"#,
+            r#"(re-matches #"(?x)a( (?#-)?<!b)b" "ab")"#,
             r#"(re-find #"(?i:foo)" "FOO")"#,
         ] {
             assert!(it.eval_str(e).is_err(), "expected throw: {e}");

@@ -8,14 +8,15 @@
 //! on a server from 2023.
 
 use fancy_regex::{Assertion, Expr, LookAround};
+use std::ops::Range;
 
 /// The states that the `regex` crate needs for a class such as `\w`, which has
 /// 700 ranges.
 const LARGE_CLASS: u64 = 350;
 
-/// The most calls of groups inside each other. `fancy-regex` compiles a call in
-/// place and by recursion.
-const MAX_CALLS: usize = 50;
+/// How many times `fancy-regex` compiles a group inside itself, if the group calls
+/// itself.
+const INSIDE_ITSELF: usize = 19;
 
 /// The most groups inside each other, and in all, that `fancy-regex` copies for
 /// references to them. See [`Copies`].
@@ -51,6 +52,15 @@ impl Cost {
             ahead.to_str(&mut plain, 2);
         } else if whole.plain {
             expr.to_str(&mut plain, 0);
+        }
+        if groups.recurs {
+            whole.parts = whole.parts.saturating_mul(INSIDE_ITSELF as u64);
+            whole.looped = whole.looped.max(groups.looped());
+            if whole.recursion == Recursion::Together && whole.looped > 0 {
+                let saves = groups.known.iter().flatten().map(|piece| piece.saves);
+                let once = saves.fold(whole.saves, u64::saturating_add);
+                whole.looped = once.saturating_mul(INSIDE_ITSELF as u64);
+            }
         }
         // The slowest engine keeps the groups for each state.
         let mut memory = whole.states.saturating_mul(500 + 32 * whole.groups);
@@ -129,9 +139,9 @@ impl Cost {
 
     /// The most bytes that backtracking in a text of `bytes` bytes keeps: 24 for a
     /// branch to go back to, of which there are a million at most, and 16 for a
-    /// position saved since the branch before. Between two bytes of the text it
-    /// goes through the pattern once, and each node saves two positions or more
-    /// for a branch.
+    /// position saved since the branch before, each position once. Between two bytes of
+    /// the text it goes through the pattern once, and each node saves two positions or
+    /// more for a branch.
     pub fn stack(&self, bytes: usize) -> u64 {
         let once = 24 + 28 * self.whole.saves;
         let most = 1_000_000 * (24 + 16 * self.whole.looped);
@@ -188,10 +198,13 @@ struct Piece {
     /// Whether it can match without taking text.
     empty: bool,
     /// The positions that backtracking saves in it if it goes through all of it
-    /// once, with each repeat written out that can take no text; and the most in
-    /// one time around a loop.
+    /// once, with each repeat written out that can take no text.
     saves: u64,
+    /// The most of these on one way through it, without those in a loop that leaves a
+    /// branch to go back to each time around; and the most in one time around a loop.
+    path: u64,
     looped: u64,
+    recursion: Recursion,
     /// The most nanoseconds that a plain piece of a pattern that backtracks takes:
     /// for each byte if the piece can go on to the end of the text, and for all of
     /// its reach if it can't.
@@ -203,6 +216,19 @@ struct Piece {
     steps: u64,
     looks: bool,
     fails_unseen: bool,
+}
+
+/// Whether a group is called from inside itself, and whether each level of that leaves a
+/// branch to go back to.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Recursion {
+    None,
+    /// Each does, as the call is in a loop.
+    Branches,
+    /// That isn't known yet.
+    Open,
+    /// The positions of all levels can belong to one branch.
+    Together,
 }
 
 /// The empty pattern.
@@ -218,7 +244,9 @@ const EMPTY: Piece = Piece {
     compared: 0,
     empty: true,
     saves: 0,
+    path: 0,
     looped: 0,
+    recursion: Recursion::None,
     far: 0,
     near: 0,
     steps: 0,
@@ -318,13 +346,14 @@ impl Piece {
                 Piece::all(pieces, true)
             }
             Expr::Alt(alternatives) => {
-                let (mut looks, mut empty) = (true, false);
+                let (mut looks, mut empty, mut path) = (true, false, 0);
                 let pieces = pieces.inspect(|piece| {
                     looks &= piece.looks;
                     empty |= piece.empty;
+                    path = path.max(piece.path);
                 });
                 let mut all = Piece::all(pieces, true);
-                (all.looks, all.empty) = (looks, empty);
+                (all.looks, all.empty, all.path) = (looks, empty, path);
                 all.between = all.between.saturating_add(alternatives.len() as u64);
                 all.parts += alternatives.len() as u64;
                 all.node(2)
@@ -335,14 +364,16 @@ impl Piece {
                 all.between = all.between.saturating_add(2);
                 all
             }
-            Expr::Repeat { lo, hi, .. } => Piece::all(pieces, true).repeated(*lo, *hi),
-            Expr::AtomicGroup(_) => Piece::all(pieces, false).node(4),
+            Expr::Repeat { lo, hi, greedy, .. } => {
+                Piece::all(pieces, true).repeated(*lo, *hi, *greedy)
+            }
+            Expr::AtomicGroup(_) => Piece::all(pieces, false).node(4).cut(),
             Expr::LookAround(_, LookAround::LookAhead) => Piece {
                 empty: true,
-                ..Piece::all(pieces, false).node(4)
+                ..Piece::all(pieces, false).node(4).cut()
             },
             Expr::LookAround(_, LookAround::LookAheadNeg) => {
-                let all = Piece::all(pieces, false).node(4);
+                let all = Piece::all(pieces, false).node(4).cut();
                 Piece {
                     empty: true,
                     fails_unseen: all.fails_unseen || !all.looks,
@@ -350,9 +381,13 @@ impl Piece {
                 }
             }
             Expr::SubroutineCall(group) => groups.call(*group),
+            // `fancy-regex` compiles nothing for it, and can take what is around it for a
+            // plain pattern. What it defines counts where it is called.
+            Expr::DefineGroup { .. } => EMPTY,
             // A group that hasn't matched, or the wrong place, makes these fail
             // at once. Comparing in another case takes as long as a few positions.
             Expr::Backref { .. }
+            | Expr::BackrefWithRelativeRecursionLevel { .. }
             | Expr::KeepOut
             | Expr::ContinueFromPreviousMatchEnd
             | Expr::BackrefExistsCondition { .. }
@@ -361,10 +396,20 @@ impl Piece {
                 fails_unseen: true,
                 ..ANY_LENGTH
             },
-            _ => {
-                let all = Piece::all(pieces, false).node(4);
+            // Every kind is listed, since one that isn't plain for `fancy-regex` must not
+            // be plain here, and the other way round. An `AstNode` doesn't compile.
+            Expr::Assertion(_)
+            | Expr::GeneralNewline { .. }
+            | Expr::LiteralBytes { .. }
+            | Expr::LookAround(_, LookAround::LookBehind | LookAround::LookBehindNeg)
+            | Expr::Conditional { .. }
+            | Expr::Absent(_)
+            | Expr::AstNode(..) => {
+                let all = Piece::all(pieces, false).node(4).cut();
                 Piece {
                     reach: usize::MAX,
+                    // `(?~a)` is a loop.
+                    looped: all.looped.max(all.path),
                     far: all.far.max(all.pass()).max(20),
                     // Not every branch of a condition does.
                     looks: false,
@@ -408,6 +453,8 @@ impl Piece {
                     .saturating_add(compared),
                 empty: all.empty && piece.empty,
                 saves: all.saves.saturating_add(piece.saves),
+                path: all.path.saturating_add(piece.path),
+                recursion: all.recursion.max(piece.recursion),
                 looped: all.looped.max(piece.looped),
                 far: all.far.max(piece.far),
                 near: all.near.max(piece.near),
@@ -434,11 +481,22 @@ impl Piece {
     fn node(mut self, saves: u64) -> Piece {
         self.states = self.states.saturating_add(2);
         self.saves = self.saves.saturating_add(saves);
+        self.path = self.path.saturating_add(saves);
         self.steps = self.steps.saturating_add(4);
         self
     }
 
-    fn repeated(mut self, lo: usize, hi: usize) -> Piece {
+    /// Without the branches in it, which are dropped after a match. The positions stay,
+    /// each of them once, from any way that the loops in it went.
+    fn cut(mut self) -> Piece {
+        self.path = self.saves;
+        if self.recursion > Recursion::None {
+            self.recursion = Recursion::Together;
+        }
+        self
+    }
+
+    fn repeated(mut self, lo: usize, hi: usize, greedy: bool) -> Piece {
         // An endless repeat is one more loop at the end.
         let times = if hi == usize::MAX { lo } else { hi }.max(1) as u64;
         self.positions = self.positions.saturating_mul(times);
@@ -448,8 +506,18 @@ impl Piece {
             usize::MAX => usize::MAX,
             hi => self.reach.saturating_mul(hi),
         };
+        if !greedy || lo > 1 {
+            // Several times around can have one branch between them.
+            self.path = self.saves;
+        }
         if hi > 1 {
-            self.looped = self.saves.saturating_add(2);
+            self.looped = self.looped.max(self.path.saturating_add(2));
+            if greedy && lo == 0 {
+                self.path = 0;
+                if self.recursion == Recursion::Open {
+                    self.recursion = Recursion::Branches;
+                }
+            }
         }
         if self.empty {
             self.saves = self.saves.saturating_add(2).saturating_mul(times);
@@ -465,12 +533,31 @@ impl Piece {
 
 /// Whether only the backtracking engine has this assertion.
 fn needs_backtracking(a: &Assertion) -> bool {
-    matches!(
-        a,
+    match a {
         Assertion::EndTextIgnoreTrailingNewlines { .. }
-            | Assertion::LeftWordHalfBoundary
-            | Assertion::RightWordHalfBoundary
-    )
+        | Assertion::LeftWordHalfBoundary
+        | Assertion::RightWordHalfBoundary
+        | Assertion::StartLineOniguruma { .. } => true,
+        Assertion::StartText
+        | Assertion::EndText
+        | Assertion::StartLine { .. }
+        | Assertion::EndLine { .. }
+        | Assertion::LeftWordBoundary
+        | Assertion::RightWordBoundary
+        | Assertion::WordBoundary
+        | Assertion::NotWordBoundary => false,
+    }
+}
+
+/// Make `(?(DEFINE)...)*` a single definition. It matches nothing either way, but
+/// [`Expr::to_str`] would leave the `*` to what is before it.
+pub fn define_once(expr: &mut Expr) {
+    expr.children_iter_mut().for_each(define_once);
+    if let Expr::Repeat { child, .. } = expr {
+        if let Expr::DefineGroup { .. } = **child {
+            *expr = std::mem::replace(child, Expr::Empty);
+        }
+    }
 }
 
 /// The copy of a pattern in which `fancy-regex` puts the group itself in the place
@@ -508,13 +595,223 @@ impl Copies {
     }
 }
 
+/// The most nodes of a pattern inside each other, where a call of a group and a
+/// reference to one have the group inside them. [`Cost::new`] and `fancy-regex` go
+/// through them by recursion. If there are more than `most`, this can be any number
+/// above it.
+pub fn levels(expr: &Expr, most: usize) -> usize {
+    let mut nesting = Nesting::default();
+    nesting.groups.push((0, 0..0));
+    let (levels, last) = nesting.walk(expr);
+    nesting.groups[0] = (last, 0..nesting.calls.len());
+    levels + last + nesting.called(most).max(nesting.copied())
+}
+
+#[derive(Default)]
+struct Nesting {
+    /// The whole pattern, then each group: how many levels down its last call or
+    /// reference is, or 0 if it has none, and which of `calls` are in it.
+    groups: Vec<(usize, Range<usize>)>,
+    /// The groups that are called, and that are referred to.
+    calls: Vec<usize>,
+    references: Vec<usize>,
+}
+
+impl Nesting {
+    /// How many levels `expr` has, and how many down to its last call or reference.
+    fn walk(&mut self, expr: &Expr) -> (usize, usize) {
+        let (mut levels, mut last) = (0, 0);
+        let (group, first) = (self.groups.len(), self.calls.len());
+        match expr {
+            Expr::Group(_) => self.groups.push((0, 0..0)),
+            Expr::SubroutineCall(group) => {
+                self.calls.push(*group);
+                last = 1;
+            }
+            Expr::Backref { group, .. } => {
+                self.references.push(*group);
+                last = 1;
+            }
+            _ => {}
+        }
+        // Rewriting puts three repeats in a row two levels further down.
+        let here = match expr {
+            Expr::Concat(exprs) if three_repeats(exprs).next().is_some() => 3,
+            _ => 1,
+        };
+        for child in expr.children_iter() {
+            let (below, to_last) = self.walk(child);
+            levels = levels.max(below);
+            if to_last > 0 {
+                last = last.max(to_last + here);
+            }
+        }
+        if let Expr::Group(_) = expr {
+            self.groups[group] = (last, first..self.calls.len());
+        }
+        (levels + here, last)
+    }
+
+    fn last(&self, group: usize) -> usize {
+        self.groups.get(group).map_or(0, |(last, _)| *last)
+    }
+
+    /// The groups that `group` calls.
+    fn calls(&self, group: usize) -> &[usize] {
+        let calls = self.groups.get(group).map(|(_, calls)| calls.clone());
+        &self.calls[calls.unwrap_or_default()]
+    }
+
+    /// The levels from one call to the next, for the longest way through calls.
+    fn called(&self, most: usize) -> usize {
+        let mut groups = self.calls.clone();
+        groups.sort_unstable();
+        groups.dedup();
+        groups.retain(|group| self.last(*group) > 0);
+        let once = groups.iter().map(|group| self.last(*group)).sum();
+        if once > most {
+            return once;
+        }
+        let times = |group: usize| if self.recurs(group) { INSIDE_ITSELF } else { 1 };
+        let all = groups.iter().map(|group| times(*group) * self.last(*group));
+        all.sum()
+    }
+
+    /// Whether a group calls itself, or one that gets back to it.
+    fn recurs(&self, group: usize) -> bool {
+        let mut seen = vec![false; self.groups.len()];
+        let mut todo = vec![group];
+        while let Some(next) = todo.pop() {
+            for called in self.calls(next) {
+                if *called == group {
+                    return true;
+                }
+                if seen.get(*called) == Some(&false) {
+                    seen[*called] = true;
+                    todo.push(*called);
+                }
+            }
+        }
+        false
+    }
+
+    /// The same for the groups that [`Copies`] puts inside each other.
+    fn copied(&self) -> usize {
+        let mut groups = [&self.calls[..], &self.references].concat();
+        groups.sort_unstable();
+        groups.dedup();
+        let mut lasts: Vec<usize> = groups.iter().map(|group| self.last(*group)).collect();
+        lasts.sort_unstable();
+        lasts.iter().rev().take(MAX_COPIES.0).sum()
+    }
+}
+
+/// Whether a group can call itself before it has taken any text, as in `((\g<1>?)a)`.
+/// `fancy-regex` refuses `(\g<1>?a)`, but not a call that is in another group. All levels
+/// of such a recursion are at one place of the text, where nothing bounds what they keep.
+pub fn recurs_in_place(expr: &Expr) -> bool {
+    let groups = Groups::new(expr).called;
+    let mut starts = Starts {
+        takes_text: vec![None; groups.len()],
+        groups,
+    };
+    let (mut calling, mut left) = (vec![], vec![]);
+    for (group, body) in starts.groups.clone().into_iter().enumerate() {
+        let mut calls = vec![];
+        starts.walk(body, &mut calls);
+        left.push(!calls.is_empty());
+        if !calls.is_empty() {
+            calling.push((group, calls));
+        }
+    }
+    // Take out the groups that call none of those left. What stays gets back to itself.
+    // This goes round once for each call inside another, which `levels` bounds.
+    loop {
+        let before = calling.len();
+        calling.retain(|(group, calls)| {
+            left[*group] = calls.iter().any(|called| left[*called]);
+            left[*group]
+        });
+        if calling.len() == before {
+            return before > 0;
+        }
+    }
+}
+
+/// See [`recurs_in_place`].
+struct Starts<'a> {
+    groups: Vec<&'a Expr>,
+    /// Whether each group always takes text, if that is known.
+    takes_text: Vec<Option<bool>>,
+}
+
+impl<'a> Starts<'a> {
+    /// Whether `expr` can't match without taking text, or false if that isn't certain.
+    /// Adds the groups that it can call before it has taken any to `calls`.
+    fn walk(&mut self, expr: &'a Expr, calls: &mut Vec<usize>) -> bool {
+        match expr {
+            Expr::Any { .. }
+            | Expr::Literal { .. }
+            | Expr::LiteralBytes { .. }
+            | Expr::GeneralNewline { .. }
+            | Expr::Delegate { .. } => true,
+            // What these contain doesn't run.
+            Expr::DefineGroup { .. } | Expr::Repeat { hi: 0, .. } => false,
+            // It stops at the first that takes text.
+            Expr::Concat(exprs) => exprs.iter().any(|expr| self.walk(expr, calls)),
+            Expr::Alt(exprs) => {
+                let mut all = true;
+                for expr in exprs {
+                    all &= self.walk(expr, calls);
+                }
+                all
+            }
+            Expr::Group(expr) => self.walk(expr, calls),
+            Expr::AtomicGroup(expr) => self.walk(expr, calls),
+            Expr::Repeat { child, lo, .. } => self.walk(child, calls) && *lo > 0,
+            Expr::Conditional {
+                condition,
+                true_branch,
+                false_branch,
+            } => {
+                let holds = self.walk(condition, calls) || self.walk(true_branch, calls);
+                self.walk(false_branch, calls) && holds
+            }
+            Expr::SubroutineCall(group) if *group < self.groups.len() => {
+                calls.push(*group);
+                self.group_takes_text(*group)
+            }
+            Expr::Backref { group, .. } if *group < self.groups.len() => {
+                self.group_takes_text(*group)
+            }
+            _ => {
+                for child in expr.children_iter() {
+                    self.walk(child, calls);
+                }
+                false
+            }
+        }
+    }
+
+    fn group_takes_text(&mut self, group: usize) -> bool {
+        if let Some(known) = self.takes_text[group] {
+            return known;
+        }
+        self.takes_text[group] = Some(false);
+        let takes = self.walk(self.groups[group], &mut vec![]);
+        self.takes_text[group] = Some(takes);
+        takes
+    }
+}
+
 /// The groups of a pattern.
 struct Groups<'a> {
     /// The whole pattern, then what is in each group.
     called: Vec<&'a Expr>,
     known: Vec<Option<Piece>>,
-    /// The calls that this is in.
-    depth: usize,
+    /// The groups that this is in a call of, and whether any is called from inside itself.
+    inside: Vec<usize>,
+    recurs: bool,
 }
 
 impl<'a> Groups<'a> {
@@ -531,8 +828,18 @@ impl<'a> Groups<'a> {
         Groups {
             known: vec![None; called.len()],
             called,
-            depth: 0,
+            inside: vec![],
+            recurs: false,
         }
+    }
+
+    /// The most positions in one time around a loop of a called group, now that all of
+    /// these are known. While they weren't, a call back counted as nothing.
+    fn looped(&mut self) -> u64 {
+        let called = (0..self.called.len()).filter(|group| self.known[*group].is_some());
+        let called: Vec<&Expr> = called.map(|group| self.called[group]).collect();
+        let looped = called.iter().map(|body| Piece::of(body, self).looped);
+        looped.max().unwrap_or(0)
     }
 
     /// A call of a group. It is compiled in place.
@@ -548,18 +855,23 @@ impl<'a> Groups<'a> {
         if let Some(piece) = self.known[group] {
             return piece;
         }
-        if self.depth == MAX_CALLS {
+        if self.inside.contains(&group) {
+            self.recurs = true;
             return Piece {
-                states: u64::MAX,
+                recursion: Recursion::Open,
                 ..again
             };
         }
-        self.known[group] = Some(again);
-        self.depth += 1;
+        self.inside.push(group);
         let mut piece = Piece::of(self.called[group], self).node(4);
-        self.depth -= 1;
+        self.inside.pop();
         piece.plain = false;
         piece.groups = 0;
+        // Each call has its own copy of what the `regex` crate runs.
+        piece.parts = piece.parts.max(1);
+        if piece.recursion == Recursion::Open {
+            piece.recursion = Recursion::Together;
+        }
         self.known[group] = Some(piece);
         piece
     }

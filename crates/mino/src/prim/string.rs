@@ -348,6 +348,7 @@ fn str_replace(it: &mut Interp, args: &[Value], first_only: bool) -> Result<Valu
 
 use crate::eval::func::apply;
 use crate::prim::regex::{compile, find, match_result, Found};
+use std::rc::Rc;
 
 /// `(clojure.string/split s #"re" limit)`: JVM `Pattern.split` semantics.
 /// Emits the substrings between successive non-overlapping matches. A
@@ -414,13 +415,21 @@ fn regex_replace(
     repl: &Value,
     first_only: bool,
 ) -> Result<Value, Throw> {
-    let re = compile(it, pat, "replace")?;
+    // See `regex::Cache` for why this isn't an `Rc`.
+    let mut re = Rc::downgrade(&compile(it, pat, "replace")?);
     let mut out = String::new();
     let mut last_end = 0usize;
     let mut search = 0usize;
     loop {
         it.charge(1, 0)?;
-        let Some(m) = find(it, &re, s, search, true, "replace")? else {
+        let compiled = match re.upgrade() {
+            Some(compiled) => compiled,
+            None => compile(it, pat, "replace")?,
+        };
+        re = Rc::downgrade(&compiled);
+        let found = find(it, &compiled, s, search, true, "replace")?;
+        drop(compiled);
+        let Some(m) = found else {
             break;
         };
         let (ms, me) = m.bounds();

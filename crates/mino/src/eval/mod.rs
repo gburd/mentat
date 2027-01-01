@@ -689,6 +689,23 @@ impl Interp {
         }
     }
 
+    /// Run the hook every 8 kB on the way `bytes` further down the stack, so that a host
+    /// that watches the stack can stop native code that recurses before it begins.
+    #[inline(never)]
+    pub(crate) fn check_stack(&mut self, bytes: usize) -> Result<(), Throw> {
+        if self.check_hook.is_none() {
+            return Ok(());
+        }
+        let step = [0_u8; 1 << 13];
+        std::hint::black_box(&step);
+        self.run_hook()?;
+        if bytes > step.len() {
+            self.check_stack(bytes - step.len())?;
+        }
+        std::hint::black_box(&step);
+        Ok(())
+    }
+
     /// Charge `elements` against the step budget and `bytes` against the heap
     /// budget BEFORE a bulk allocation, so an argument-driven size (`(range
     /// 1e11)`) fails up front instead of allocating.
