@@ -427,3 +427,12 @@ fn unknown_keys_are_refused() {
         assert!(error.to_string().contains(&expected), "{request}: {error}");
     }
 }
+
+/// Each of these would send a write to the default store.
+#[test]
+fn a_store_that_is_not_named_right_is_refused() {
+    for args in ["{:db-name nil}", "{:connection-id \"acme\"}"] {
+        let request = format!("{{:op :db-stats :args {args}}}");
+        assert!(parse_request(&request).is_err(), "{args}");
+    }
+}

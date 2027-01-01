@@ -241,7 +241,7 @@ fn query(args: &Args, basis: Basis) -> Result<Query, ParseError> {
 }
 
 /// The store the arguments name: `:db-name`, or the one `:connect` put in the
-/// `:connection-id`. A connection id with no store in it means the default.
+/// `:connection-id`. The ids of 1.22 had no store in them and mean the default.
 fn store(args: &Args) -> Result<String, ParseError> {
     if get(args, "db-id").is_some() {
         return Err(ParseError::Invalid(
@@ -252,12 +252,21 @@ fn store(args: &Args) -> Result<String, ParseError> {
     if let Some(name) = text(args, "db-name")? {
         return Ok(name);
     }
-    let connection = text(args, "connection-id")?;
-    Ok(connection
-        .as_deref()
-        .and_then(|id| id.split_once('/'))
-        .map_or(DEFAULT_STORE, |(store, _)| store)
-        .to_string())
+    if args.contains_key(&Value::Keyword(Keyword::plain("db-name"))) {
+        return Err(ParseError::Invalid(
+            ":db-name is nil; leave it out for the default store".to_string(),
+        ));
+    }
+    let Some(id) = text(args, "connection-id")? else {
+        return Ok(DEFAULT_STORE.to_string());
+    };
+    match id.split_once('/') {
+        Some((store, _)) => Ok(store.to_string()),
+        None if uuid::Uuid::parse_str(&id).is_ok() => Ok(DEFAULT_STORE.to_string()),
+        None => Err(ParseError::Invalid(format!(
+            "unknown :connection-id {id:?}; name the store with :db-name"
+        ))),
+    }
 }
 
 /// What a read sees: the database value `:db-id` names, else the store now.

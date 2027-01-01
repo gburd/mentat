@@ -274,7 +274,10 @@ aren't affected.
 - Unknown settings in `mentatd.toml` are errors.  The settings of the result cache give a
   warning.
 - `:db-id` outside queries and pulls is refused, and so is a key that no operation takes,
-  such as `:db-name` beside `:op`.  A write with one went to the default store.
+  such as `:db-name` beside `:op`, a `:db-name` of `nil`, and a `:connection-id` that
+  mentatd didn't make.  A write with one went to the default store.
+- A name from a pull's `:as` that EDN can't read as a keyword, such as `é` or `a:b`, is a
+  string in the result.
 - `:pull-many` has one time limit for all its entities.  SIGTERM stops mentatd.
 
 ### Faster and slower

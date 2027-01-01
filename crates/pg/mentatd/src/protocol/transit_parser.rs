@@ -515,6 +515,13 @@ mod tests {
         assert!(read_transit_msgpack(&deep).is_err());
     }
 
+    /// Reading a longer one takes time by the square of its length.
+    #[test]
+    fn a_big_integer_has_a_limit() {
+        assert!(json(&format!("\"~n{}\"", "9".repeat(9_000))).ends_with('N'));
+        assert!(json(&format!("\"~n{}\"", "9".repeat(11_000))).starts_with("error"));
+    }
+
     #[test]
     fn cache_codes_cannot_multiply_a_request() {
         let long = "a".repeat(1 << 20);

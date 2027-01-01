@@ -100,3 +100,15 @@ async fn formats_follow_the_headers() {
         assert!(body.contains(":cognitect.anomalies/incorrect"), "{bad}");
     }
 }
+
+#[test]
+fn the_log_has_no_password() {
+    let run = std::process::Command::new(env!("CARGO_BIN_EXE_mentatd"))
+        .env("DATABASE_URL", "postgresql://nobody:s3kr1t@127.0.0.1:1/none")
+        .env("RUST_LOG", "debug")
+        .output()
+        .unwrap();
+    let log = String::from_utf8([run.stdout, run.stderr].concat()).unwrap();
+    assert!(log.contains("Database: none at"), "{log}");
+    assert!(!log.contains("s3kr1t"), "{log}");
+}
