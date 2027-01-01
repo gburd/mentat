@@ -1,6 +1,6 @@
 [package]
 name = "mino_gc_derive"
-version = "0.5.1"
+version = "0.5.2"
 authors = ["Manish Goregaokar <manishsmail@gmail.com>", "Nika Layzell <nika@thelayzells.com>"]
 
 description = "Garbage collector derive plugin for rust-gc"
