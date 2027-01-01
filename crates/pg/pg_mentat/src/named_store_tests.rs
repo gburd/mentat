@@ -60,11 +60,12 @@ mod tests {
     }
 
     /// The (store_id, tx) index on each of a schema's current_<type> tables
-    /// (`since` reads the projection by tx; 1.18.0).
+    /// (`since` reads the projection by tx; 1.18.0). Without the CASE, PostgreSQL can
+    /// look at the indexes of other schemas first, which fails if a test drops one.
     fn tx_indexes(schema: &str) -> i64 {
         Spi::get_one::<i64>(&format!(
-            "SELECT count(*) FROM pg_indexes WHERE schemaname = '{schema}' \
-              AND indexname ~ '^idx_current_[a-z]+_tx$' AND indexdef LIKE '%(store_id, tx)'"
+            "SELECT count(*) FROM pg_indexes WHERE indexname ~ '^idx_current_[a-z]+_tx$' \
+              AND CASE WHEN schemaname = '{schema}' THEN indexdef LIKE '%(store_id, tx)' END"
         ))
         .unwrap()
         .unwrap()
@@ -5101,8 +5102,9 @@ mod tests {
         make_1_18_store("fts_old", false);
         let has = |store: &str| -> bool {
             Spi::get_one::<bool>(&format!(
-                "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE schemaname = 'mentat_{store}' \
-                   AND indexname = 'idx_current_text_fts' AND indexdef LIKE '%USING gin (to_tsvector(%')"
+                "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_current_text_fts' \
+                   AND CASE WHEN schemaname = 'mentat_{store}' \
+                            THEN indexdef LIKE '%USING gin (to_tsvector(%' END)"
             ))
             .unwrap()
             .unwrap()
