@@ -102,6 +102,22 @@ mod tests {
         }
     }
 
+    /// The rows of a :find with many columns are found long before they are read.
+    #[pg_test]
+    fn query_timeout_stops_reading_wide_rows() {
+        setup();
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 200").expect("guc");
+        // Entities, so that PostgreSQL has nothing to sort: that it can stop.
+        let query = format!(
+            "[:find {} :where [?a :ql/n _] [?b :ql/n _]]",
+            "?a ?b ".repeat(50)
+        );
+        let start = std::time::Instant::now();
+        let err = attempt(&format!("SELECT edn_q('{query}', '{{}}')"));
+        assert!(err.starts_with("57014 :db.error/query-timeout"), "{err}");
+        assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+    }
+
     /// The limits are for answers. A view has all of its rows, however long that
     /// takes: a write to the store refreshes some, and so does pg_restore.
     #[pg_test]

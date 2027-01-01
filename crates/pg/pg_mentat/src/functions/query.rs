@@ -694,7 +694,10 @@ impl PreparedQuery {
         };
         Ok(rows
             .into_iter()
-            .map(|r| r.into_iter().enumerate().map(|(i, c)| cell(i, c)).collect())
+            .map(|r| {
+                pgrx::check_for_interrupts!();
+                r.into_iter().enumerate().map(|(i, c)| cell(i, c)).collect()
+            })
             .collect())
     }
 
@@ -791,6 +794,8 @@ fn fetch_all(pq: &PreparedQuery) -> Result<Vec<Vec<Cell>>, Error> {
         for row in execute_cached_query(client, &pq.sql, &pq.params, &pq.complexity)
             .map_err(spi_exec_error)?
         {
+            // Reading a row of many columns takes longer than finding it.
+            pgrx::check_for_interrupts!();
             if rows.len() >= row_limit {
                 return Err(pq.result_limit_error(pq.max_rows.unwrap_or(0)));
             }
