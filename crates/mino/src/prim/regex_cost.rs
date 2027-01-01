@@ -55,6 +55,12 @@ impl Cost {
         }
         if groups.recurs {
             whole.parts = whole.parts.saturating_mul(INSIDE_ITSELF as u64);
+            whole.looped = whole.looped.max(groups.looped());
+            if whole.recursion == Recursion::Together && whole.looped > 0 {
+                let saves = groups.known.iter().flatten().map(|piece| piece.saves);
+                let once = saves.fold(whole.saves, u64::saturating_add);
+                whole.looped = once.saturating_mul(INSIDE_ITSELF as u64);
+            }
         }
         // The slowest engine keeps the groups for each state.
         let mut memory = whole.states.saturating_mul(500 + 32 * whole.groups);
@@ -133,9 +139,9 @@ impl Cost {
 
     /// The most bytes that backtracking in a text of `bytes` bytes keeps: 24 for a
     /// branch to go back to, of which there are a million at most, and 16 for a
-    /// position saved since the branch before. Between two bytes of the text it
-    /// goes through the pattern once, and each node saves two positions or more
-    /// for a branch.
+    /// position saved since the branch before, each position once. Between two bytes of
+    /// the text it goes through the pattern once, and each node saves two positions or
+    /// more for a branch.
     pub fn stack(&self, bytes: usize) -> u64 {
         let once = 24 + 28 * self.whole.saves;
         let most = 1_000_000 * (24 + 16 * self.whole.looped);
@@ -192,10 +198,13 @@ struct Piece {
     /// Whether it can match without taking text.
     empty: bool,
     /// The positions that backtracking saves in it if it goes through all of it
-    /// once, with each repeat written out that can take no text; and the most in
-    /// one time around a loop.
+    /// once, with each repeat written out that can take no text.
     saves: u64,
+    /// The most of these on one way through it, without those in a loop that leaves a
+    /// branch to go back to each time around; and the most in one time around a loop.
+    path: u64,
     looped: u64,
+    recursion: Recursion,
     /// The most nanoseconds that a plain piece of a pattern that backtracks takes:
     /// for each byte if the piece can go on to the end of the text, and for all of
     /// its reach if it can't.
@@ -207,6 +216,19 @@ struct Piece {
     steps: u64,
     looks: bool,
     fails_unseen: bool,
+}
+
+/// Whether a group is called from inside itself, and whether each level of that leaves a
+/// branch to go back to.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Recursion {
+    None,
+    /// Each does, as the call is in a loop.
+    Branches,
+    /// That isn't known yet.
+    Open,
+    /// The positions of all levels can belong to one branch.
+    Together,
 }
 
 /// The empty pattern.
@@ -222,7 +244,9 @@ const EMPTY: Piece = Piece {
     compared: 0,
     empty: true,
     saves: 0,
+    path: 0,
     looped: 0,
+    recursion: Recursion::None,
     far: 0,
     near: 0,
     steps: 0,
@@ -322,13 +346,14 @@ impl Piece {
                 Piece::all(pieces, true)
             }
             Expr::Alt(alternatives) => {
-                let (mut looks, mut empty) = (true, false);
+                let (mut looks, mut empty, mut path) = (true, false, 0);
                 let pieces = pieces.inspect(|piece| {
                     looks &= piece.looks;
                     empty |= piece.empty;
+                    path = path.max(piece.path);
                 });
                 let mut all = Piece::all(pieces, true);
-                (all.looks, all.empty) = (looks, empty);
+                (all.looks, all.empty, all.path) = (looks, empty, path);
                 all.between = all.between.saturating_add(alternatives.len() as u64);
                 all.parts += alternatives.len() as u64;
                 all.node(2)
@@ -339,14 +364,16 @@ impl Piece {
                 all.between = all.between.saturating_add(2);
                 all
             }
-            Expr::Repeat { lo, hi, .. } => Piece::all(pieces, true).repeated(*lo, *hi),
-            Expr::AtomicGroup(_) => Piece::all(pieces, false).node(4),
+            Expr::Repeat { lo, hi, greedy, .. } => {
+                Piece::all(pieces, true).repeated(*lo, *hi, *greedy)
+            }
+            Expr::AtomicGroup(_) => Piece::all(pieces, false).node(4).cut(),
             Expr::LookAround(_, LookAround::LookAhead) => Piece {
                 empty: true,
-                ..Piece::all(pieces, false).node(4)
+                ..Piece::all(pieces, false).node(4).cut()
             },
             Expr::LookAround(_, LookAround::LookAheadNeg) => {
-                let all = Piece::all(pieces, false).node(4);
+                let all = Piece::all(pieces, false).node(4).cut();
                 Piece {
                     empty: true,
                     fails_unseen: all.fails_unseen || !all.looks,
@@ -378,9 +405,11 @@ impl Piece {
             | Expr::Conditional { .. }
             | Expr::Absent(_)
             | Expr::AstNode(..) => {
-                let all = Piece::all(pieces, false).node(4);
+                let all = Piece::all(pieces, false).node(4).cut();
                 Piece {
                     reach: usize::MAX,
+                    // `(?~a)` is a loop.
+                    looped: all.looped.max(all.path),
                     far: all.far.max(all.pass()).max(20),
                     // Not every branch of a condition does.
                     looks: false,
@@ -424,6 +453,8 @@ impl Piece {
                     .saturating_add(compared),
                 empty: all.empty && piece.empty,
                 saves: all.saves.saturating_add(piece.saves),
+                path: all.path.saturating_add(piece.path),
+                recursion: all.recursion.max(piece.recursion),
                 looped: all.looped.max(piece.looped),
                 far: all.far.max(piece.far),
                 near: all.near.max(piece.near),
@@ -450,11 +481,22 @@ impl Piece {
     fn node(mut self, saves: u64) -> Piece {
         self.states = self.states.saturating_add(2);
         self.saves = self.saves.saturating_add(saves);
+        self.path = self.path.saturating_add(saves);
         self.steps = self.steps.saturating_add(4);
         self
     }
 
-    fn repeated(mut self, lo: usize, hi: usize) -> Piece {
+    /// Without the branches in it, which are dropped after a match. The positions stay,
+    /// each of them once, from any way that the loops in it went.
+    fn cut(mut self) -> Piece {
+        self.path = self.saves;
+        if self.recursion > Recursion::None {
+            self.recursion = Recursion::Together;
+        }
+        self
+    }
+
+    fn repeated(mut self, lo: usize, hi: usize, greedy: bool) -> Piece {
         // An endless repeat is one more loop at the end.
         let times = if hi == usize::MAX { lo } else { hi }.max(1) as u64;
         self.positions = self.positions.saturating_mul(times);
@@ -464,8 +506,18 @@ impl Piece {
             usize::MAX => usize::MAX,
             hi => self.reach.saturating_mul(hi),
         };
+        if !greedy || lo > 1 {
+            // Several times around can have one branch between them.
+            self.path = self.saves;
+        }
         if hi > 1 {
-            self.looped = self.saves.saturating_add(2);
+            self.looped = self.looped.max(self.path.saturating_add(2));
+            if greedy && lo == 0 {
+                self.path = 0;
+                if self.recursion == Recursion::Open {
+                    self.recursion = Recursion::Branches;
+                }
+            }
         }
         if self.empty {
             self.saves = self.saves.saturating_add(2).saturating_mul(times);
@@ -683,6 +735,15 @@ impl<'a> Groups<'a> {
         }
     }
 
+    /// The most positions in one time around a loop of a called group, now that all of
+    /// these are known. While they weren't, a call back counted as nothing.
+    fn looped(&mut self) -> u64 {
+        let called = (0..self.called.len()).filter(|group| self.known[*group].is_some());
+        let called: Vec<&Expr> = called.map(|group| self.called[group]).collect();
+        let looped = called.iter().map(|body| Piece::of(body, self).looped);
+        looped.max().unwrap_or(0)
+    }
+
     /// A call of a group. It is compiled in place.
     fn call(&mut self, group: usize) -> Piece {
         // For a call inside the group itself. It has to look at the text first.
@@ -698,7 +759,10 @@ impl<'a> Groups<'a> {
         }
         if self.inside.contains(&group) {
             self.recurs = true;
-            return again;
+            return Piece {
+                recursion: Recursion::Open,
+                ..again
+            };
         }
         self.inside.push(group);
         let mut piece = Piece::of(self.called[group], self).node(4);
@@ -707,6 +771,9 @@ impl<'a> Groups<'a> {
         piece.groups = 0;
         // Each call has its own copy of what the `regex` crate runs.
         piece.parts = piece.parts.max(1);
+        if piece.recursion == Recursion::Open {
+            piece.recursion = Recursion::Together;
+        }
         self.known[group] = Some(piece);
         piece
     }

@@ -418,6 +418,17 @@ fn ordinary_patterns_are_not_refused() {
             &"a,b,c,d,e,f\n".repeat(1 << 14),
             "CSV",
         ),
+        // A loop with a call back in one of its alternatives.
+        (
+            r"(\((?:[^()]++|\g<1>)*\))",
+            &"(a (b) c) ".repeat(1 << 19),
+            r#"["(a (b) c)" "(a (b) c)"]"#,
+        ),
+        (
+            r"(\((?:[^()]++|\g<1>)*\))$",
+            &format!("({})", "(a (b) c) ".repeat(1 << 15)),
+            "BRACKETS",
+        ),
         // Many plain pieces, but the regex crate gets them together.
         (&("[ab]c?".repeat(600) + "(?!x)"), "abab", "nil"),
         // On 4 MB of text.
@@ -457,6 +468,8 @@ fn ordinary_patterns_are_not_refused() {
         let r = it.eval_to_string("(re-find (re-pattern pattern) text)");
         if found == "CSV" {
             assert!(r.is_ok_and(|r| r.ends_with(r#""a" "b" "c" "d" "e" "f"]"#)));
+        } else if found == "BRACKETS" {
+            assert!(r.as_ref().is_ok_and(|r| r.len() > 320_000), "{r:.300?}");
         } else if found == "LAST" {
             assert!(r.is_ok_and(|r| r.ends_with(r#"status=500" "500"]"#)));
         } else if found == "GROUPS" {
