@@ -2,6 +2,7 @@
 //! type, whatever the number of rows. Values travel as array parameters, never
 //! as SQL text.
 
+use super::bootstrap_entids::DB_IDENT;
 use super::{BoxErr, TypedValue};
 use crate::types::instant::{sql_instant_from_micros, sql_micros_from_instant};
 use pgrx::datum::DatumWithOid;
@@ -237,7 +238,9 @@ pub(crate) fn with_settings<R>(settings: &[(&CStr, &CStr)], f: impl FnOnce() -> 
 }
 
 impl Rows<'_> {
-    /// The entity that holds each (a, v) now, if any.
+    /// The entity that holds each (a, v) now, if any. Two can have one `:db/ident`
+    /// (after an excision by 1.18.0 or earlier, or the #415 bug); then it is the one
+    /// that the ident names.
     pub(super) fn holders(&self, keys: &[(i64, &TypedValue)]) -> Result<Vec<Option<i64>>, BoxErr> {
         let mut out = vec![None; keys.len()];
         for (ty, c) in by_type(keys.iter().map(|&(a, v)| (0, a, v))) {
@@ -263,6 +266,29 @@ impl Rows<'_> {
                 self.qs
             );
             let args = [self.store_id.into(), c.i.into(), c.a.into(), c.v.into()];
+            run(sql, &args, |row| {
+                if let (Some(i), Some(e)) = (row.get::<i64>(1)?, row.get::<i64>(2)?) {
+                    out[i as usize] = Some(e);
+                }
+                Ok(())
+            })?;
+        }
+        let (mut at, mut idents) = (Vec::new(), Vec::new());
+        for (i, (a, v)) in keys.iter().enumerate() {
+            if let (&DB_IDENT, TypedValue::Keyword(ident), Some(_)) = (a, v, out[i]) {
+                at.push(i as i64);
+                idents.push(ident.clone());
+            }
+        }
+        if !at.is_empty() {
+            let sql = format!(
+                "SELECT t.i, n.entid FROM unnest($2::bigint[], $3::pg_catalog.text[]) AS t(i, v) \
+                   JOIN {0}.idents n ON n.ident = ':' || t.v \
+                  WHERE EXISTS (SELECT 1 FROM {0}.current_keyword c \
+                                 WHERE (c.store_id, c.e, c.a, c.v) = ($1, n.entid, {DB_IDENT}, t.v))",
+                self.qs
+            );
+            let args = [self.store_id.into(), at.into(), idents.into()];
             run(sql, &args, |row| {
                 if let (Some(i), Some(e)) = (row.get::<i64>(1)?, row.get::<i64>(2)?) {
                     out[i as usize] = Some(e);

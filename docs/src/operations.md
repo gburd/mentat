@@ -668,8 +668,9 @@ asserted and never retracted is live (in the default store, unless its entity wa
 not, and is deleted. It keeps such a value only if `mentat_excise` once removed an entity
 with that id: up to 1.18.0, a value that was [asserted again after an
 excision](#entities-excised-before-1190) wasn't logged. A `WARNING` names the entities in both
-cases; if rows of the log are gone (deleted history, a restore without the log tables), the
-deleted values can have been right, so read it before you commit. Where a fact was asserted and
+cases. If rows of the log are gone (deleted history, a restore without the log tables), the
+deleted values can have been right, so run the rebuild after `BEGIN`, and read the `WARNING`
+before you `COMMIT` or `ROLLBACK`. Where a fact was asserted and
 retracted, and its newest log row disagrees with the current state, it keeps the current
 state and names the fact in a `WARNING`, with what each side says. `repair_tx_order`
 settles most of those, and lists the rest (see above). Up to 1.22.0 the newest row won,

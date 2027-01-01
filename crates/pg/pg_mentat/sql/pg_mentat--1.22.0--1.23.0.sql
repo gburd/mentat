@@ -440,7 +440,7 @@ BEGIN
             cardinality(ids),
             array_to_string(ids[1:20], ', ') || CASE WHEN cardinality(ids) > 20 THEN ', ...' ELSE '' END
             USING HINT = 'They were damage, or rows of the log are gone: old history that somebody deleted, or a restore without the log tables. '
-                         'If they were right, roll back.';
+                         'If they were right, roll back: to be able to, run the rebuild after BEGIN and read this before COMMIT.';
     END IF;
     RETURN total;
 END;

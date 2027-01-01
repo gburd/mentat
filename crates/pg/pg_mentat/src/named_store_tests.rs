@@ -4205,6 +4205,13 @@ mod tests {
                 ))
             };
             assert_eq!(cars(), r#"["car 1", "car 2"]"#, "{store}");
+            // An application that installs its idents when it starts goes on, and writes to
+            // the entity that the ident names.
+            tx(
+                store,
+                "[{:db/ident :ex/red} {:db/ident :ex/red :ex/tag \"warm\"}]",
+            );
+            assert_eq!(holder(&sch, "warm"), red_2, "{store}");
             Spi::run(&format!(
                 "SELECT mentat.repair_moved_idents('{store}', false)"
             ))
