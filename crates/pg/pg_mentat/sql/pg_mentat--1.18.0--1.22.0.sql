@@ -47,7 +47,9 @@
 -- has only read that table.
 --
 -- After 30 s it stops with a "busy" error (SQLSTATE 55P03) and changes nothing: run
--- ALTER EXTENSION pg_mentat UPDATE again.  Once it holds the locks, every read and write
+-- ALTER EXTENSION pg_mentat UPDATE again.  In one statement with the step from 1.17.2,
+-- it stops after 2 s.  That step's locks stay, and a writer that waits for them can hold
+-- one that is needed here: then no wait helps, and all the writers wait meanwhile.  Once it holds the locks, every read and write
 -- of the stores waits until the upgrade commits: about half a second on a store of a few
 -- hundred thousand datoms, longer where an index build below has much to read.
 -- ---------------------------------------------------------------------------
@@ -59,6 +61,8 @@ DECLARE
     started TIMESTAMPTZ;
     try_ms INT := 1;  -- what one try may wait
     max_try_ms INT;
+    -- The step from 1.17.2 to 1.18.0 ran in this transaction.
+    one_go BOOLEAN;
     types TEXT := '(ref|boolean|long|double|instant|text|keyword|uuid|bytes)';
     patience NUMERIC := 30;  -- seconds
     deadline TIMESTAMPTZ := pg_catalog.clock_timestamp() + patience * INTERVAL '1 second';
@@ -68,6 +72,14 @@ BEGIN
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     SELECT greatest(1, least(250, setting::INT / 2)) INTO max_try_ms
       FROM pg_settings WHERE name = 'deadlock_timeout';
+    SELECT EXISTS (SELECT 1 FROM pg_locks
+                    WHERE pid = pg_catalog.pg_backend_pid() AND mode = 'ShareLock' AND granted
+                      AND locktype = 'relation' AND relation = 'mentat.current_text'::regclass)
+      INTO one_go;
+    IF one_go THEN
+        patience := 2;
+        deadline := pg_catalog.clock_timestamp() + patience * INTERVAL '1 second';
+    END IF;
     LOOP
         tries := tries + 1;
         started := pg_catalog.clock_timestamp();
@@ -117,7 +129,10 @@ BEGIN
                 RAISE EXCEPTION 'pg_mentat upgrade: could not lock the stores'' tables in % s (% tries): '
                                 'writers or readers are using them (%: %)', patience, tries, stmt, SQLERRM
                       USING ERRCODE = 'lock_not_available',
-                            HINT = 'End the transactions that stay open, or stop the writers, and run ALTER EXTENSION pg_mentat UPDATE again.';
+                            HINT = CASE WHEN one_go
+                                THEN 'Run ALTER EXTENSION pg_mentat UPDATE TO ''1.18.0'' first, and then ALTER EXTENSION pg_mentat UPDATE as a second statement.'
+                                ELSE 'End the transactions that stay open, or stop the writers, and run ALTER EXTENSION pg_mentat UPDATE again. A long autovacuum of one of the tables keeps it out as well.'
+                                END;
             END IF;
         END;
         try_ms := least(2 * try_ms, max_try_ms);

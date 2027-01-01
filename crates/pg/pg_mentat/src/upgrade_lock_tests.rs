@@ -223,6 +223,49 @@ pub(crate) mod tests {
         finish("mentat_ul_busy");
     }
 
+    /// Behind the step from 1.17.2 in one transaction, whose locks stay, the block gives up
+    /// after 2 s: a writer that waits for one of them can hold one that the block needs.
+    /// The hint says how to do it.
+    #[pg_test]
+    fn busy_store_fails_soon_behind_the_step_from_1_17_2() {
+        if !setup("mentat_ul_one_go") {
+            return;
+        }
+        on("rd", "BEGIN");
+        on(
+            "rd",
+            "DO $d$ BEGIN PERFORM count(*) FROM mentat.current_ref; END $d$",
+        );
+        let hint =
+            "DO $h$ DECLARE h TEXT; BEGIN BEGIN {block} EXCEPTION WHEN lock_not_available THEN \
+                      GET STACKED DIAGNOSTICS h = PG_EXCEPTION_HINT; END; \
+                      PERFORM set_config('test.hint', h, false); END $h$"
+                .replace(
+                    "{block}",
+                    &format!("EXECUTE {};", pgrx::spi::quote_literal(lock_block(3))),
+                );
+        let mut seen = Vec::new();
+        for step in [
+            "SELECT 1",
+            "CREATE INDEX step_1_18_0 ON mentat.current_text (store_id, tx)",
+        ] {
+            on("up", "BEGIN");
+            if step != "SELECT 1" {
+                on("up", step);
+            }
+            let t0 = std::time::Instant::now();
+            on("up", &hint);
+            seen.push((
+                t0.elapsed().as_secs(),
+                get("up", "current_setting('test.hint')").contains("UPDATE TO '1.18.0' first"),
+            ));
+            on("up", "ROLLBACK");
+        }
+        on("rd", "ROLLBACK");
+        finish("mentat_ul_one_go");
+        assert_eq!(seen, [(3, false), (2, true)]);
+    }
+
     /// A reader that ends while the block retries: the block then gets
     /// every lock.
     #[pg_test]

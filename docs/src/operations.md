@@ -1033,4 +1033,17 @@ From 1.18.0 it first waits in the same way for the locks of
 stores' tables` if a transaction that read or wrote a store stays open. Writers can go on:
 with 2 to 24 of them that never paused, it took 0.2 to 0.7 s, and the longest write 0.2 s.
 Reads and writes then wait until it ends, and it builds indexes: on a big store, plan a
-maintenance window.
+maintenance window. A long autovacuum of a store's table keeps it out as well.
+
+**From 1.17.2 or earlier, beside writers, update in two statements**, each in its own
+transaction:
+
+```sql
+ALTER EXTENSION pg_mentat UPDATE TO '1.18.0';
+ALTER EXTENSION pg_mentat UPDATE;
+```
+
+In one statement, the step to 1.18.0 takes locks that the next step can't let go of. If a
+writer waits for one of them and holds another, neither gets on. Then all writers wait for
+2 s, and the update fails with SQLSTATE 55P03 and a hint to use two statements, and changes
+nothing.
