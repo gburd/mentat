@@ -52,8 +52,9 @@ PostgreSQL, released packages included:
   that fits better, and whoever used mentat ran it with their own rights, a superuser
   included.  In databases from before PostgreSQL 15 every role may do that in `public`.
   All SQL names the schema now, and the update takes such functions out of existing
-  views and indexes and names them.  Until you update, run
-  `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` in each database.
+  views and indexes and names them.  Run `REVOKE CREATE ON SCHEMA public FROM PUBLIC;`
+  in each database, now and not only until you update: the statements you type yourself
+  can still meet such a function.
 - `mentat.retract_entity()`, `mentat.batch()`, and `mentat.jsonb_to_edn()` could turn a
   stored or given string into transaction data, which then ran with the caller's rights.
 - A query that computes a variable from itself, such as `[(+ ?w 1) ?w]`, ran for ever.

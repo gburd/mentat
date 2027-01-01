@@ -79,6 +79,17 @@ check() { # <what> <expected> <actual>
     failed=1
 }
 
+# Each of these fits a call in the manual's statements better than PostgreSQL's own.
+traps="CREATE SCHEMA trap;
+CREATE FUNCTION trap.ran() RETURNS TEXT LANGUAGE plpgsql AS 'BEGIN RAISE EXCEPTION ''a trap ran''; END';
+CREATE FUNCTION public.format(TEXT, REGCLASS) RETURNS TEXT LANGUAGE sql AS 'SELECT trap.ran()';
+CREATE FUNCTION public.unnest(BIGINT[]) RETURNS SETOF BIGINT LANGUAGE sql AS 'SELECT trap.ran()::bigint';
+CREATE FUNCTION public.mentat_explain_store(TEXT, TEXT, TEXT) RETURNS TEXT LANGUAGE sql AS 'SELECT trap.ran()';
+CREATE FUNCTION trap.eq(OID, REGNAMESPACE) RETURNS BOOLEAN LANGUAGE sql AS 'SELECT trap.ran()::boolean';
+CREATE OPERATOR public.= (LEFTARG = OID, RIGHTARG = REGNAMESPACE, FUNCTION = trap.eq);
+CREATE FUNCTION trap.cat(TEXT, INTEGER) RETURNS TEXT LANGUAGE sql AS 'SELECT trap.ran()';
+CREATE OPERATOR public.|| (LEFTARG = TEXT, RIGHTARG = INTEGER, FUNCTION = trap.cat);"
+
 for v in "${versions[@]}"; do
     archive=$cache/pg_mentat-$v-pg$major.tar.gz
     [ -s "$archive" ] || curl -fsSL -o "$archive" "$releases/v$v/pg_mentat-pg$major.tar.gz"
@@ -101,11 +112,18 @@ for v in "${versions[@]}"; do
     install_files "$work/current"
     pg restart
     sql "$db" -c "ALTER EXTENSION pg_mentat UPDATE TO '$newest'"
-    # What the manual says to run then.
-    sed -n '/^### Statistics after the update/,/^### /{/^```sql/,/^```/{/^```/!p}}' \
-        "$root/docs/src/operations.md" >"$work/statistics.sql"
-    [ -s "$work/statistics.sql" ]
-    sql "$db" -f "$work/statistics.sql"
+    # What the manual says to run for an upgrade, with functions that would fit better.
+    awk '/^```sql$/ { block = ""; on = 1; next }
+         /^```/ { if (on && block ~ /SET search_path = pg_catalog, pg_temp;/) printf "%s", block; on = 0 }
+         on { block = block $0 "\n" }' "$root/docs/src/operations.md" >"$work/manual.sql"
+    check "$v: statements in the manual" 6 "$(grep -c '^RESET search_path;' "$work/manual.sql")"
+    sql "$db" -c "SELECT subscribe('default', 'people', '[:find ?n :where [_ :p/name ?n]]')" \
+        -c "INSERT INTO mentat.excision_log (entity_ids) VALUES ('{999999999}')" >/dev/null
+    sql "$db" <<<"$traps"
+    sql "$db" -f "$work/manual.sql" >"$work/manual.out"
+    check "$v: traps that ran" '' "$(grep 'a trap ran' "$work/manual.out" || true)"
+    sql "$db" -c 'DROP SCHEMA trap CASCADE' 2>/dev/null
+    sql "$db" -c "SELECT unsubscribe('default', 'people')" -c 'DELETE FROM mentat.excision_log' >/dev/null
     check "$v: tables without statistics" '' "$(sql "$db" -c "SELECT c.oid::regclass
         FROM pg_class c JOIN mentat.stores s ON c.relnamespace = s.schema_name::regnamespace
         WHERE c.relname ~ '^(current|datoms)_(text|long)(_new)?\$' AND c.relkind = 'r'

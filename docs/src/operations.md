@@ -620,12 +620,16 @@ current state agree, and nothing names it. List every excised entity that has da
 store now:
 
 ```sql
+-- So that no function or operator that another role made can take part.
+SET search_path = pg_catalog, pg_temp;
+
 SELECT x.e AS entity, array_agg(DISTINCT l.store_name) AS excised_from, max(l.excised_at)
   FROM mentat.excision_log l CROSS JOIN LATERAL unnest(l.entity_ids) AS x (e)
  WHERE l.store_name = 'default'
    AND (EXISTS (SELECT 1 FROM mentat.datoms d WHERE d.e = x.e)
         OR EXISTS (SELECT 1 FROM mentat.current_datoms c WHERE c.e = x.e))
  GROUP BY x.e ORDER BY x.e;
+RESET search_path;
 ```
 
 For a named store, read `mentat_acme.datoms` and `mentat_acme.current_datoms` instead, and
@@ -916,11 +920,15 @@ It doesn't cover single log rows that somebody deleted on an entity whose id is 
 before you install the new package. In the default store:
 
 ```sql
+-- So that no function or operator that another role made can take part.
+SET search_path = pg_catalog, pg_temp;
+
 SELECT c.e AS entity, count(*) AS values
   FROM mentat.current_datoms c
  WHERE c.e IN (SELECT unnest(entity_ids) FROM mentat.excision_log WHERE store_name = 'default')
    AND NOT EXISTS (SELECT 1 FROM mentat.datoms d WHERE d.e = c.e)
  GROUP BY c.e ORDER BY c.e;
+RESET search_path;
 ```
 
 For a named store, write `mentat_acme` for `mentat` in `current_datoms` and `datoms`, and
@@ -1004,9 +1012,12 @@ the new package, leave your application connected, and run this in a new session
 nothing, and the sessions that are open go on with the old library:
 
 ```sql
+-- So that no function or operator that another role made can take part.
+SET search_path = pg_catalog, pg_temp;
+
 CREATE FUNCTION pg_temp.query_error(store text, query text) RETURNS text LANGUAGE plpgsql AS $$
 BEGIN
-  PERFORM public.mentat_explain_store(store, query, '{}');
+  PERFORM public.mentat_explain_store(store, query, '{}'::jsonb);
   RETURN NULL;
 EXCEPTION WHEN OTHERS THEN
   RETURN SQLERRM;
@@ -1019,6 +1030,7 @@ SELECT * FROM (
         SELECT 'subscription', store_name, name, query FROM mentat.subscriptions) AS q
 ) AS checked
 WHERE error IS NOT NULL;
+RESET search_path;
 ```
 
 Each row names one and its error. Remove it with `SELECT drop_matview('<store>', '<name>')` or
@@ -1065,10 +1077,14 @@ still ends normally. The old package can't run the upgraded catalog for the same
 to go back to 1.22.0, restore a backup. This lists such sessions, on Linux, for a superuser:
 
 ```sql
+-- So that no function or operator that another role made can take part.
+SET search_path = pg_catalog, pg_temp;
+
 SELECT a.pid, a.usename, a.application_name, a.backend_start
   FROM pg_stat_activity a
  WHERE a.datname = current_database() AND a.backend_type = 'client backend'
    AND pg_read_file('/proc/' || a.pid || '/maps') ~ 'pg_mentat\.so \(deleted\)';
+RESET search_path;
 ```
 
 Between steps 1 and 3, an old and a new session write to one store in turns: each waits
@@ -1126,12 +1142,16 @@ psql, as the owner of the stores or a superuser, for the named ones, and to get 
 of all of them now:
 
 ```sql
+-- So that no function or operator that another role made can take part.
+SET search_path = pg_catalog, pg_temp;
+
 SELECT format('ALTER TABLE %s SET (autovacuum_analyze_scale_factor = 0.001, autovacuum_analyze_threshold = 250)',
               c.oid::regclass)
   FROM mentat.stores s
   JOIN pg_class c ON c.relnamespace = s.schema_name::regnamespace AND c.relkind = 'r'
  WHERE 'autovacuum_analyze_scale_factor=0' = ANY (c.reloptions)
-   AND (c.relname LIKE 'current\_%' OR c.relname LIKE 'datoms\_%\_new')
+   AND (c.relname LIKE 'current\_%' AND 'autovacuum_analyze_threshold=10000' = ANY (c.reloptions)
+        OR c.relname LIKE 'datoms\_%\_new' AND 'autovacuum_analyze_threshold=50000' = ANY (c.reloptions))
 \gexec
 
 SELECT format('ANALYZE %s', c.oid::regclass)
@@ -1139,6 +1159,8 @@ SELECT format('ANALYZE %s', c.oid::regclass)
   JOIN pg_class c ON c.relnamespace = s.schema_name::regnamespace AND c.relkind = 'r'
  WHERE c.relname LIKE 'current\_%' OR c.relname LIKE 'datoms\_%\_new' OR c.relname = 'idents'
 \gexec
+
+RESET search_path;
 ```
 
 psql runs each statement in a transaction of its own, so this holds up nobody and needs few
@@ -1173,6 +1195,9 @@ and doesn't belong to an extension, and look at the owner and the source of each
 before the update as well: it tells what the sessions of 1.22.0 could have run.
 
 ```sql
+-- So that no function or operator that another role made can take part.
+SET search_path = pg_catalog, pg_temp;
+
 SELECT 'function' AS kind, p.oid::regprocedure::text AS name, p.proowner::regrole AS owner
   FROM pg_proc p
  WHERE p.pronamespace::regnamespace::text NOT IN ('pg_catalog', 'information_schema', 'mentat')
@@ -1185,8 +1210,14 @@ SELECT 'operator', o.oid::regoperator::text, o.oprowner::regrole
  WHERE o.oprnamespace::regnamespace::text NOT IN ('pg_catalog', 'mentat')
    AND NOT EXISTS (SELECT FROM pg_depend d
                     WHERE d.classid = 'pg_operator'::regclass AND d.objid = o.oid AND d.deptype = 'e');
+RESET search_path;
 ```
 
-An empty result doesn't prove that there never was one: its owner can have dropped it. To
-close the door for all other code as well, run `REVOKE CREATE ON SCHEMA public FROM PUBLIC;`
-in each database, which is what PostgreSQL 15 and later start with.
+An empty result doesn't prove that there never was one: its owner can have dropped it.
+
+1.23.0 can't do the same for the statements you type yourself. There PostgreSQL still takes
+the function that fits best, and another role can add one to `public` that fits better than,
+say, `mentat_excise`, even if you write `public.mentat_excise`. So run
+`REVOKE CREATE ON SCHEMA public FROM PUBLIC;` in each database, which is what PostgreSQL 15
+and later start with, and do it before you use mentat as a superuser. The statements on this
+page that begin with `SET search_path` are safe without it.
