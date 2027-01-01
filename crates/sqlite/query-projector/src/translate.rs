@@ -298,20 +298,23 @@ fn table_for_computed(computed: ComputedTable, alias: TableAlias) -> Result<Tabl
                             // outer query.
                             // Assumption: we'll never need to project a tag without projecting the value of a variable.
                             if type_extraction.contains(var) {
-                                let expression = if let Some(tag) = type_set.unique_type_tag() {
-                                    // If we know the type for sure, just project the constant.
-                                    // SELECT datoms03.v AS `?x`, 10 AS `?x_value_type_tag`
-                                    ColumnOrExpression::Integer(tag)
-                                } else {
-                                    // Otherwise, we'll have an established type binding! This'll be
-                                    // either a datoms table or, recursively, a subquery. Project
-                                    // this:
-                                    // SELECT datoms03.v AS `?x`,
-                                    //        datoms03.value_type_tag AS `?x_value_type_tag`
-                                    let extract = cc.extracted_types.get(var).ok_or_else(|| {
-                                        ProjectorError::NoTypeAvailableForVariable(var.name())
-                                    })?;
-                                    ColumnOrExpression::Column(extract.clone())
+                                // If we have a type binding, project it. This'll be either a
+                                // datoms table or, recursively, a subquery:
+                                // SELECT datoms03.v AS `?x`,
+                                //        datoms03.value_type_tag AS `?x_value_type_tag`
+                                // Not a constant, even if all types the variable can have share a
+                                // tag, as long and double do: only for a single type does the
+                                // arm check that its values are of it. Then, just project
+                                // SELECT datoms03.v AS `?x`, 10 AS `?x_value_type_tag`
+                                let extract = cc.extracted_types.get(var);
+                                let expression = match (extract, type_set.unique_type_tag()) {
+                                    (Some(extract), _) if !type_set.is_unit() => {
+                                        ColumnOrExpression::Column(extract.clone())
+                                    }
+                                    (_, Some(tag)) => ColumnOrExpression::Integer(tag),
+                                    _ => bail!(ProjectorError::NoTypeAvailableForVariable(
+                                        var.name()
+                                    )),
                                 };
                                 let type_column = VariableColumn::VariableTypeTag(var.clone());
                                 let proj = ProjectedColumn(expression, type_column.column_name());

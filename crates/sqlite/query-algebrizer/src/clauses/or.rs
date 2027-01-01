@@ -611,6 +611,12 @@ impl ConjoiningClauses {
         for local in mentioned_vars.difference(&projected) {
             all_types.insert(local.clone(), ValueTypeSet::any());
         }
+        let mut add_types = |var: &Variable, types: ValueTypeSet| {
+            let all = all_types
+                .entry(var.clone())
+                .or_insert_with(ValueTypeSet::none);
+            *all = all.union(types);
+        };
 
         for clause in join_clauses.into_iter() {
             let mut receptacle = template.make_receptacle();
@@ -622,28 +628,41 @@ impl ConjoiningClauses {
                     receptacle.apply_clause(known, clause)?;
                 }
             }
+            for (var, types) in &receptacle.ruled_out_types {
+                add_types(var, *types);
+            }
             if receptacle.is_known_empty() {
                 empty_because = receptacle.empty_because;
             } else {
                 receptacle.expand_column_bindings();
                 receptacle.prune_extracted_types();
-                receptacle.process_required_types()?;
-                for types in [&receptacle.known_types, &receptacle.ruled_out_types] {
-                    for (var, types) in types {
-                        let all = all_types
-                            .entry(var.clone())
-                            .or_insert_with(ValueTypeSet::none);
-                        *all = all.union(*types);
-                    }
-                }
+                receptacle.process_required_types();
                 // An arm that a required type rules out turns out to be empty only now.  In the
                 // UNION it would be a SELECT with LIMIT 0, which SQL applies to the whole UNION.
                 if receptacle.is_known_empty() {
                     empty_because = receptacle.empty_because;
                 } else {
+                    for var in &projected {
+                        add_types(var, receptacle.known_type_set(var));
+                    }
+                    self.unbound = self.unbound.take().or(receptacle.unbound.take());
                     acc.push(receptacle);
+                    continue;
                 }
             }
+            // The rest of an arm that can't match isn't looked at, so its variables could have any
+            // type.
+            projected
+                .iter()
+                .for_each(|var| add_types(var, ValueTypeSet::any()));
+        }
+
+        for (var, types) in all_types {
+            let ruled_out = self
+                .ruled_out_types
+                .entry(var)
+                .or_insert_with(ValueTypeSet::none);
+            *ruled_out = ruled_out.union(types);
         }
 
         if acc.is_empty() {
@@ -698,28 +717,30 @@ impl ConjoiningClauses {
         //
         // A variable that no arm binds is only the name of a variable of another `or-join` or
         // `not-join` in the arms, and nothing there depends on it (see `mentioned_anywhere`).
+        // Its types still count: an arm can ask for one with a type annotation.
         let projection: BTreeSet<Variable> = projected
-            .into_iter()
+            .iter()
             .filter(|var| {
                 let binds = |cc: &ConjoiningClauses| {
                     cc.is_value_bound(var) || cc.column_bindings.contains_key(var)
                 };
                 acc.iter().any(binds)
             })
+            .cloned()
             .collect();
         let mut type_needed: BTreeSet<Variable> = BTreeSet::default();
 
-        // Collect the types of the projected variables from the arms; the arms already have those
+        // Collect the types of the variables in the list from the arms; the arms already have those
         // the parent knew.  The other variables are local to the arms, even one the enclosing query
         // happens to have too.
         let mut types: BTreeMap<Variable, ValueTypeSet> = BTreeMap::default();
-        for var in projection.iter() {
+        for var in projected.iter() {
             let ty = acc.iter().fold(ValueTypeSet::none(), |ty, cc| {
                 ty.union(cc.known_type_set(var))
             });
             // For any variable which has an imprecise type in the UNION, add it to the set that
             // needs type extraction. All UNION arms must project the same columns.
-            if !ty.is_unit() {
+            if !ty.is_unit() && projection.contains(var) {
                 type_needed.insert(var.clone());
             }
             types.insert(var.clone(), ty);
@@ -759,13 +780,6 @@ impl ConjoiningClauses {
         }
         self.from.push(SourceAlias(table, alias));
         self.narrow_types(types);
-        for (var, types) in all_types {
-            let ruled_out = self
-                .ruled_out_types
-                .entry(var)
-                .or_insert_with(ValueTypeSet::none);
-            *ruled_out = ruled_out.union(types);
-        }
         Ok(())
     }
 }

@@ -19,7 +19,7 @@ use std::path::Path;
 use rusqlite;
 use rusqlite::limits::Limit;
 use rusqlite::params_from_iter;
-use rusqlite::types::ToSql;
+use rusqlite::types::{ToSql, ValueRef};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::bootstrap;
@@ -171,17 +171,7 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
     let has = |name: &str| tables.contains(name);
     let path = conn.path().unwrap_or_default();
     let has_names = has("datoms") && has("timelined_transactions");
-    let has_store = has_names
-        && conn.query_row(
-            "SELECT count(*) = 12 FROM
-                 (SELECT 1 FROM pragma_table_info('datoms')
-                   WHERE name IN ('e', 'a', 'v', 'tx', 'value_type_tag')
-                  UNION ALL
-                  SELECT 1 FROM pragma_table_info('timelined_transactions')
-                   WHERE name IN ('e', 'a', 'v', 'tx', 'added', 'value_type_tag', 'timeline'))",
-            [],
-            |row| row.get(0),
-        )?;
+    let has_store = has_names && has_store_columns(conn)?;
     Ok(if version == 0 && has_store {
         // SQLite's `.dump` leaves user_version out.
         Some(format!(
@@ -223,6 +213,22 @@ fn why_not_a_store(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Strin
     } else {
         None
     })
+}
+
+/// Whether the tables `datoms` and `timelined_transactions` have the columns of a store.  Every
+/// `open` asks, and preparing a statement with the columns is much faster than `pragma_table_info`.
+fn has_store_columns(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let columns = conn.prepare(
+        "SELECT d.e, d.a, d.v, d.tx, d.value_type_tag,
+                t.e, t.a, t.v, t.tx, t.added, t.value_type_tag, t.timeline
+         FROM datoms AS d, timelined_transactions AS t",
+    );
+    match columns {
+        Ok(_) => Ok(true),
+        // "no such column".  Other errors say that the file can't be read.
+        Err(rusqlite::Error::SqlInputError { .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// WAL size (bytes) past which a writer tries to restart the log after commit:
@@ -1423,6 +1429,16 @@ fn text_hash(text: &[u8]) -> i64 {
     }) as i64
 }
 
+/// The text to hash for a row of `fulltext_values`.  Another program can have stored a NULL, a
+/// number, or a blob there.  That equals no text, so any hash will do, but it needs one: there can't
+/// be a gap.
+fn text_to_hash(value: ValueRef<'_>) -> &[u8] {
+    match value {
+        ValueRef::Text(text) => text,
+        _ => &[],
+    }
+}
+
 /// The highest docid `fulltext_hashes` covers (`None` if there is no such table), and the highest
 /// of any text.
 fn fulltext_extent(conn: &rusqlite::Connection) -> rusqlite::Result<(Option<i64>, i64)> {
@@ -1450,7 +1466,7 @@ fn last_hash_is_right(conn: &rusqlite::Connection, covered: i64) -> rusqlite::Re
              WHERE h.docid = ? AND f.docid = h.docid",
         )?
         .query_row([covered], |row| {
-            Ok(row.get::<_, i64>(0)? == text_hash(row.get_ref(1)?.as_bytes()?))
+            Ok(row.get::<_, i64>(0)? == text_hash(text_to_hash(row.get_ref(1)?)))
         })
         .optional()?;
     Ok(right == Some(true))
@@ -1534,7 +1550,7 @@ fn hash_more_texts(conn: &rusqlite::Connection, covered: i64) -> rusqlite::Resul
     )?;
     let mut rows = texts.query([covered])?;
     while let Some(row) = rows.next()? {
-        insert_fulltext_hash(conn, row.get(0)?, row.get_ref(1)?.as_bytes()?)?;
+        insert_fulltext_hash(conn, row.get(0)?, text_to_hash(row.get_ref(1)?))?;
         if start.elapsed() > std::time::Duration::from_millis(50) {
             break;
         }
@@ -1630,7 +1646,10 @@ fn fulltext_docids<'a>(
             conn.prepare_cached("SELECT docid, c0text FROM main.fulltext_values_content")?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let text = std::str::from_utf8(row.get_ref(1)?.as_bytes()?);
+            let ValueRef::Text(text) = row.get_ref(1)? else {
+                continue;
+            };
+            let text = std::str::from_utf8(text);
             if let Some(text) = text.ok().and_then(|text| wanted.take(text)) {
                 found.insert(text, row.get(0)?);
             }
@@ -4871,6 +4890,37 @@ mod tests {
         // Without a gap it does.
         assert_transact!(conn, "[{:t/id \"e\"}]");
         assert_eq!(one::<i64>(&conn, hashes), 6);
+    }
+
+    /// A row that isn't a text, from another program, is none of the texts that are looked for, and
+    /// doesn't keep others from being stored or from getting a hash.
+    #[test]
+    fn rows_that_are_not_texts() {
+        for row in ["NULL", "42", "x'2d'"] {
+            let mut conn = store_with_texts(&["a", "b"], true);
+            conn.sqlite
+                .execute_batch(&format!(
+                    "INSERT INTO fulltext_values (text) VALUES ({row})"
+                ))
+                .unwrap();
+            // The first time makes a hash for it, and the second time checks that one.
+            for _ in 0..2 {
+                extend_fulltext_hashes(&conn.sqlite, true).expect(row);
+            }
+            // "-", which is the blob, has no words, so all texts are read for it.
+            for text in ["42", "-", "c", "a"] {
+                conn.transact(format!("[{{:t/id {text:?} :t/n 2}}]"))
+                    .expect(row);
+            }
+            let texts = "SELECT group_concat(quote(text), ' ') FROM fulltext_values";
+            let all = one::<String>(&conn, texts).to_lowercase();
+            assert_eq!(all, format!("'a' 'b' {} '42' '-' 'c'", row.to_lowercase()));
+            let hashes = "SELECT count(*) FROM fulltext_hashes";
+            assert_eq!(one::<i64>(&conn, hashes), 6, "{row}");
+            let used = "SELECT group_concat(v, ' ') FROM (SELECT DISTINCT v FROM datoms
+                        WHERE index_fulltext ORDER BY v)";
+            assert_eq!(one::<String>(&conn, used), "1 2 4 5 6", "{row}");
+        }
     }
 
     /// The last 16 MiB on a disk are for the caller's data.

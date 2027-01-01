@@ -9,8 +9,8 @@
 // specific language governing permissions and limitations under the License.
 
 //! Queries whose answer depends on the type or the scope of a variable: values of different types
-//! that SQL takes for equal, fulltext values in the log, variables local to an `or-join` or
-//! `not-join`, and constants.
+//! that SQL takes for equal, fulltext values in the log, variables local to an `or-join`, a
+//! `not-join` or a rule, and constants.
 
 use mentat::{Binding, QueryInputs, QueryResults, Queryable, Store, TypedValue, Variable};
 
@@ -264,6 +264,88 @@ fn or_join_and_not_join_variables_are_local() {
     );
 }
 
+/// ?v is an id in the query and something else in the rule, in every place a clause can have one.
+#[test]
+fn rule_variables_are_local() {
+    let s = setup();
+    for (body, want) in [
+        ("[(ground 5) ?v] [?f :v/l ?v]", &["five"][..]),
+        ("[(ground [5 6]) [?v ...]] [?f :v/l ?v]", &["five"]),
+        ("[(ground [5 6]) [?v _]] [?f :v/l ?v]", &["five"]),
+        ("[(ground [[5 6]]) [[?v _]]] [?f :v/l ?v]", &["five"]),
+        (
+            "[?f :v/id _] [(get-else $ ?f :v/s \"none\") ?v] [(like ?v \"n%\")]",
+            &["five"],
+        ),
+        ("[?f _ ?v] [(type ?v :db.type/keyword)]", &["one"]),
+        ("[?f :v/l ?v] (or-join [?v] [_ :v/l2 ?v])", &["one"]),
+        ("[?f :v/l ?v] (not-join [?v] [_ :v/l2 ?v])", &["five"]),
+        ("[?f :v/l _ _ ?v]", &["five", "one"]),
+    ] {
+        let query =
+            format!("[:find [?v ...] :rules [[(r ?f) {body}]] :where [?e :v/id ?v] (r ?e)]");
+        expect(&s, &query, want);
+    }
+    // ?x is one variable for both, and the ?a in the join is neither.
+    expect(
+        &s,
+        "[:find [?i ...] :rules [[(r ?a ?b) [?a :v/id _] (or-join [?b] [?a :v/r ?b])]]
+          :where [?x :v/id ?i] (r ?x ?x)]",
+        &["one"],
+    );
+    // In this join neither ?a nor ?b is ?x, and they aren't each other.
+    expect(
+        &s,
+        "[:find [?i ...]
+          :rules [[(r ?a ?b) [?a :v/l ?n] [?b :v/l ?n]
+                             (or-join [?n] (and [?a :v/l ?n] [?b :v/l2 1]))]]
+          :where [?x :v/id ?i] (r ?x ?x)]",
+        &["five", "one"],
+    );
+    // A rule for two equal variables found every pair.
+    let same = |args: &str| {
+        format!(
+            "[:find [?i ...] :rules [[(r ?a ?a) [?a :v/l2 _]]]
+              :where [?x :v/id ?i] [?y :v/id _] (r {args})]"
+        )
+    };
+    expect(&s, &same("?x ?x"), &["one"]);
+    let e = s.q_once(&same("?x ?y"), None).unwrap_err().to_string();
+    assert!(e.contains("?a var in a rule head is duplicated"), "{e}");
+}
+
+/// An `or` and a `not` share their variables with the query, but not those local to a rule in them.
+#[test]
+fn rules_in_or_and_not() {
+    let mut s = setup();
+    s.transact(r#"[{:v/id "one" :v/ft "a fox"} {:v/id "five" :v/ft "a hen"}]"#)
+        .expect("texts");
+    let rules = r#"[(fox ?f) [(fulltext $ :v/ft "fox") [[?f ?v]]]]
+                   [(hen ?f) [(fulltext $ :v/ft "hen") [[?f ?v]]]]
+                   [(l ?f) [?f :v/l ?v]]
+                   [(l2 ?f) [?f :v/l2 ?w]]
+                   [(any ?f) [?x :v/l ?v]]
+                   [(fox-or-l2 ?f) (or (fox ?f) (l2 ?f))]
+                   [(name ?n) [(like ?n "o%")] [_ :v/l ?v]]"#;
+    for (clause, want) in [
+        ("(or (fox ?e) (hen ?e))", &["five", "one"][..]),
+        ("(or (l ?e) (l2 ?e))", &["five", "one"]),
+        ("(or (fox ?e) [?e :v/l 7])", &["one"]),
+        ("(or (fox-or-l2 ?e) [?e :v/l 7])", &["one"]),
+        ("(not (fox ?e))", &["five"]),
+        ("(not (l2 ?e))", &["five"]),
+        ("(not (l ?e) (l2 ?e))", &["five"]),
+        ("(not (fox-or-l2 ?e))", &["five"]),
+        // One arm can only compare a variable.
+        ("(or (name ?v))", &["one"]),
+        // No variable is shared.
+        ("(not (any ?e))", &[]),
+    ] {
+        let query = format!("[:find [?v ...] :rules [{rules}] :where [?e :v/id ?v] {clause}]");
+        expect(&s, &query, want);
+    }
+}
+
 /// A variable of a `not-join` or `or-join` that only a nested one mentions, as a variable of its
 /// own, is no condition on the body.
 #[test]
@@ -381,12 +463,21 @@ fn comparison_with_a_type_that_another_clause_rules_out() {
     let long_or_string = "(or [?e :v/l ?v] [?e :v/s ?v])";
     let string = "(or [_ :v/s ?v] (and [_ :v/s ?v] [_ :v/l _]))";
     let no_long = "(and [_ :v/l ?v] [(like ?v \"a%\")])";
+    let no_x = "(and [_ :v/l ?x] [(like ?x \"a%\")])";
     let query = |find: &str, clauses: &str| format!("[:find {find} :where {clauses}]");
     for clauses in [
         format!("(or-join [?v] [_ :v/s ?v] {no_long}) [(!= ?v 5)]"),
         format!("(or-join [?v] {no_long} [_ :v/s ?v]) [(!= ?v 5)]"),
         format!("{long_or_string} {string} [(!= ?v 5)]"),
         format!("(or-join [?v] (and {long_or_string} {string}) [_ :v/s ?v]) [(!= ?v 5)]"),
+        // Every arm of the inner or-join is ruled out.
+        format!("(or-join [?v] [_ :v/s ?v] (or-join [?v] {no_long} {no_long})) [(!= ?v 5)]"),
+        // An arm that can't match, whose ?v could have any type, or isn't looked at.
+        "(or-join [?v] [_ :v/s ?v] (and [_ :v/l ?x] [(like ?x \"a%\")] [_ _ ?v])) [(!= ?v 5)]"
+            .to_string(),
+        format!(
+            "(or-join [?v] [_ :v/s ?v] (and (or-join [?x] {no_x} {no_x}) [_ :v/l ?v])) [(!= ?v 5)]"
+        ),
         // The ?v of the or-join is another one.
         "[_ :v/r ?v] (or-join [?e] [?e :v/l ?v] [?e :v/b _]) [(!= ?v 5)]".to_string(),
     ] {
@@ -406,6 +497,40 @@ fn comparison_with_a_type_that_another_clause_rules_out() {
         let e = e.expect_err("no clause lets ?v be a number").to_string();
         assert!(e.contains("invalid argument"), "{e}");
     }
+}
+
+/// An arm that asks for the type of a variable that it doesn't bind is an error, but not if the
+/// query has no rows whatever the arm finds.
+#[test]
+fn or_join_arm_with_only_a_type() {
+    let s = setup();
+    let long = "(or-join [?v] [(type ?v :db.type/long)] [_ :v/l ?v])";
+    let none = "(or-join [?v] [(type ?v :db.type/long)] [(type ?v :db.type/string)])";
+    let query = |clauses: String| format!("[:find [?v ...] :where [_ ?a ?v] {clauses}]");
+    for or_join in [long, none] {
+        for empty in ["[(type ?a :db.type/string)]", "[_ :v/l \"a string\"]"] {
+            expect(&s, &query(format!("{or_join} {empty}")), &[]);
+            expect(
+                &s,
+                &query(format!("[_ :v/l ?v] (not {or_join} {empty})")),
+                &["1", "5"],
+            );
+        }
+        for clauses in [or_join.to_string(), format!("(not {or_join})")] {
+            let e = s.q_once(&query(clauses), None).expect_err(or_join);
+            assert!(e.to_string().contains("unbound variable ?v"), "{e}");
+        }
+    }
+    // The types that the arms ask for rule out the type that a later clause gives ?v.
+    for a in [":v/s", ":v/k"] {
+        let clauses = format!(
+            "(or-join [?v] [(type ?v :db.type/boolean)] [(type ?v :db.type/long)]) [_ {a} ?v]"
+        );
+        expect(&s, &query(clauses), &[]);
+    }
+    // Where the type is known, there is nothing left to ask.
+    let known = format!("(or-join [?v] [_ :v/s ?v] (and [_ :v/l ?v] {none}))");
+    expect(&s, &query(known), &["1", "1", "5"]);
 }
 
 /// An `or-join` arm that finds values of any type reads the type from its own table, also if the
@@ -436,6 +561,35 @@ fn or_join_keeps_longs_and_doubles_apart() {
             );
             expect(&s, &query, &want);
         }
+    }
+}
+
+/// An arm that finds values of any type for a variable that is a number reports the type of each.
+/// It took them all for numbers: `true` and an instant were found as 1.
+#[test]
+fn or_arm_for_a_number_finds_only_numbers() {
+    let s = setup();
+    for or in [
+        "(or [?e _ ?v] [?e :v/d ?v])",
+        "(or-join [?e ?v] [?e _ ?v] (and [?e :v/id _] [?e :v/l ?v]))",
+    ] {
+        let query = |before: &str| {
+            format!(
+                "[:find [?v ...] :where {before} [(<= ?v 1)] {or}
+                  [?e :v/id \"one\"] [?e ?a ?v] [?a :db/ident ?i]]"
+            )
+        };
+        expect(&s, &query("[_ _ ?v]"), &["1", "1.0"]);
+        expect(&s, &query("(or [_ :v/l ?v] [_ :v/d ?v])"), &["1", "1.0"]);
+        let entities =
+            format!("[:find [?i ...] :where [_ _ ?v] [(<= ?v 1)] {or} [?e :db/ident ?i]]");
+        let direct = "[:find [?i ...] :where [_ _ ?v] [(<= ?v 1)] [?e _ ?v] [?e :db/ident ?i]]";
+        let direct = rows(s.q_once(direct, None).expect("direct").results);
+        assert_eq!(
+            rows(s.q_once(&entities, None).expect(or).results),
+            direct,
+            "{or}"
+        );
     }
 }
 
@@ -632,4 +786,60 @@ fn constants_beside_values_of_any_attribute() {
     assert_eq!(count(input, Some(constants())), want, "{input}");
     let ordered = "[:find ?e ?v ?w :in [?w ...] :where [?e :v/l _] [_ _ ?v] :order ?e ?v ?w]";
     assert_eq!(count(ordered, Some(constants())), want, "{ordered}");
+}
+
+/// The values of a query are bound by position, and from the eleventh text on they were bound to the
+/// wrong places.
+#[test]
+fn many_texts_in_one_query() {
+    let s = setup();
+    for n in [4, 5, 6, 8, 12, 60] {
+        let pairs: Vec<[String; 2]> = (0..n).map(|i| [format!("n{i}"), format!("c{i}")]).collect();
+        let mut want: Vec<String> = pairs.iter().map(|[n, c]| format!("{n} {c}")).collect();
+        want.sort();
+        let want: Vec<&str> = want.iter().map(String::as_str).collect();
+
+        // Written in the query, and that query run twice.
+        let ground: String = pairs
+            .iter()
+            .map(|[n, c]| format!("[{n:?} {c:?}]"))
+            .collect();
+        let query =
+            format!("[:find ?n ?c :where [_ :v/id \"one\"] [(ground [{ground}]) [[?n ?c]]]]");
+        expect(&s, &query, &want);
+        let mut prepared = s.q_prepare(&query, None).expect("prepared");
+        for _ in 0..2 {
+            assert_eq!(rows(prepared.run(None).unwrap().results), want, "{n}");
+        }
+
+        // As a relation input beside another text.
+        let relation: Vec<Vec<TypedValue>> = pairs
+            .iter()
+            .map(|pair| pair.iter().map(TypedValue::typed_string).collect())
+            .collect();
+        let id =
+            QueryInputs::with_value_sequence(vec![(var("?id"), TypedValue::typed_string("one"))]);
+        let inputs = QueryInputs::with_relation(vec![var("?n"), var("?c")], relation)
+            .merge(id)
+            .expect("inputs");
+        let query = "[:find ?n ?c :in [[?n ?c]] ?id :where [_ :v/id ?id]]";
+        expect_in(&s, query, inputs, &want);
+    }
+}
+
+/// Each of these keywords is bound more than once, as each is compared by its type too.
+#[test]
+fn many_keywords_in_one_query() {
+    let s = setup();
+    expect(
+        &s,
+        "[:find ?v :where [?e :v/id \"one\"]
+          (or-join [?e ?v]
+            [?e :v/l ?v]
+            (and [?e :v/k :k/x] [(ground :c/a) ?v])
+            (and [?e :v/k :k/x] [(ground :c/b) ?v])
+            (and [?e :v/k :k/x] [(ground :c/c) ?v])
+            (and [?e :v/k :k/x] [(ground :c/d) ?v]))]",
+        &["1", ":c/a", ":c/b", ":c/c", ":c/d"],
+    );
 }
