@@ -3842,102 +3842,419 @@ mod tests {
         );
     }
 
-    // The 1.18.0 -> 1.22.0 upgrade deletes nothing of what 1.18.0's mentat_excise may have
-    // left (#396). It names the entities, and mentat_excise removes them after it. A value
-    // asserted again after the excision looks the same. And mentat.excision_log has only a
-    // store's name: a store that took the name of a dropped one keeps its idents and values.
-    #[pg_test]
-    fn upgrade_from_1_18_names_what_old_excisions_left() {
+    /// setup(), and the default store's key: a transaction that writes there and then asks for
+    /// all of it can deadlock with another test's.
+    fn setup_alone_in_default() {
         setup();
-        let block = upgrade_122_block("excised");
-        let warning = || {
-            text(&format!(
-                "SELECT pg_temp.capture($cap${}$cap$)",
-                block.replace("RAISE WARNING", "RAISE EXCEPTION")
-            ))
-        };
-        let rows = |sch: &str| {
-            text(&format!(
-                "SELECT string_agg(r, ' ' ORDER BY r) FROM ( \
-                   SELECT e::text || a AS r FROM {sch}.current_datoms UNION ALL \
-                   SELECT entid || ident FROM {sch}.idents UNION ALL SELECT text_value FROM {sch}.fulltext) x"
-            ))
-        };
-        let schema = "[{:db/ident :ex/name :db/valueType :db.type/string \
-                        :db/cardinality :db.cardinality/one :db/fulltext true}]";
-        for store in ["default", "ex_was"] {
-            if store != "default" {
-                Spi::run("SELECT create_store('ex_was')").expect("create_store");
+        Spi::run("SELECT mentat._start_rebuild(0)").expect("lock");
+    }
+
+    /// A store with what the tests of the 1.18.0 -> 1.22.0 upgrade's excision block write, and
+    /// its schema.
+    fn store_from_1_18(store: &str) -> String {
+        let mut sch = "mentat".to_string();
+        if store != "default" {
+            Spi::run(&format!("SELECT create_store('{store}')")).expect("create_store");
+            sch = format!("mentat_{store}");
+        }
+        Spi::run(&format!(
+            "UPDATE {sch}.partitions SET allow_excision = true"
+        ))
+        .expect("allow");
+        tx(
+            store,
+            "[{:db/ident :ex/id :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+               :db/unique :db.unique/identity} \
+              {:db/ident :ex/name :db/valueType :db.type/string :db/cardinality :db.cardinality/one \
+               :db/fulltext true} \
+              {:db/ident :ex/tag :db/valueType :db.type/string :db/cardinality :db.cardinality/many} \
+              {:db/ident :ex/r :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}]",
+        );
+        sch
+    }
+
+    /// `edn` as 1.18.0 wrote it after the excision of `ids`. It looked unique values up in the
+    /// log, so what the excision had left of them didn't count.
+    fn tx_on_1_18(store: &str, sch: &str, ids: &[i64], edn: &str) -> serde_json::Value {
+        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let id = text(&format!(
+            "SELECT store_id::TEXT FROM mentat.stores WHERE store_name = '{store}'"
+        ));
+        let set = |store_id: &str| {
+            for ty in ["text", "keyword"] {
+                Spi::run(&format!(
+                    "UPDATE {sch}.current_{ty} SET store_id = {store_id} WHERE e IN ({list})"
+                ))
+                .expect("store_id");
             }
-            tx(store, schema);
+        };
+        set("-1");
+        Spi::run(&format!(
+            "DELETE FROM {sch}.idents WHERE entid IN ({list}); \
+             UPDATE mentat.cache_generation SET gen = gen + 1 WHERE store_name = '{store}'"
+        ))
+        .expect("idents");
+        let report = tx(store, edn);
+        set(&id);
+        report
+    }
+
+    /// Every row that tells of the facts of a store: current values (c), log (l), idents (i),
+    /// and fulltext table (f).
+    fn fact_rows(sch: &str) -> Vec<String> {
+        text(&format!(
+            "SELECT string_agg(r, '|' ORDER BY r) FROM ( \
+               SELECT 'c ' || e || ' ' || a || ' ' || coalesce(v_text, v_keyword, v_ref::TEXT, '') AS r \
+                 FROM {sch}.current_datoms UNION ALL \
+               SELECT 'l ' || e || ' ' || a || ' ' || coalesce(v_text, v_keyword, v_ref::TEXT, '') \
+                 FROM {sch}.datoms UNION ALL \
+               SELECT 'i ' || entid || ' ' || ident FROM {sch}.idents UNION ALL \
+               SELECT 'f ' || text_value FROM {sch}.fulltext) x"
+        ))
+        .split('|')
+        .map(String::from)
+        .collect()
+    }
+
+    /// The entity that has the value `v`.
+    fn holder(sch: &str, v: &str) -> i64 {
+        Spi::get_one::<i64>(&format!("SELECT e FROM {sch}.current_text WHERE v = '{v}'"))
+            .expect("holder")
+            .unwrap_or(0)
+    }
+
+    // The 1.18.0 -> 1.22.0 upgrade deletes what 1.18.0's mentat_excise left of an entity
+    // (#396), and names the entity. If it stayed, the next write by joe's unique :ex/id would
+    // go to the excised entity, also if joe has a new one since. What 1.18.0 had moved to an
+    // excised entity (#415) is not the entity's own and stays.
+    #[pg_test]
+    fn upgrade_from_1_18_deletes_what_an_old_excision_left() {
+        setup_alone_in_default();
+        Spi::run("CREATE TABLE mentat.attr_999999_vector (e BIGINT PRIMARY KEY, v TEXT)")
+            .expect("vectors");
+        let block = upgrade_122_block("excised");
+        for store in ["default", "ex_left"] {
+            let sch = store_from_1_18(store);
             let r = tx(
                 store,
-                "[{:db/id \"e\" :ex/name \"eve secret\"} {:db/id \"k\" :db/ident :ex/kmauve} \
-                  {:ex/name \"fay\"}]",
+                "[{:db/id \"joe\" :ex/id \"joe\" :ex/name \"joe secret\" :ex/r \"red\"} \
+                  {:db/id \"bob\" :ex/id \"bob\" :ex/name \"bob secret\"} \
+                  {:db/id \"red\" :db/ident :ex/red} {:db/id \"blue\" :db/ident :ex/blue} \
+                  {:db/id \"hue\" :ex/name \"hue secret\"} {:db/id \"fay\" :ex/id \"fay\" :ex/name \"fay\"}]",
             );
             let id = |t: &str| r["tempids"][t].as_i64().unwrap();
-            let sch = if store == "default" {
-                "mentat"
-            } else {
-                "mentat_ex_was"
-            };
-            excise_as_1_18(store, &[id("e"), id("k")]);
-            let before = rows(sch);
-            let named = warning();
-            let mut ids = [id("e").to_string(), id("k").to_string()];
-            ids.sort();
-            for part in [
-                format!("store \"{store}\" still has current values"),
-                format!("mentat_excise(ARRAY[{}], '{store}')", ids.join(", ")),
-            ] {
-                assert!(named.contains(&part), "{part}: {named}");
-            }
-            assert_eq!(
-                named.contains("another store"),
-                store != "default",
-                "{named}"
-            );
-            Spi::run(&block).expect("block");
-            assert_eq!(rows(sch), before, "{store}: nothing goes");
-            Spi::run("DELETE FROM mentat.excision_log WHERE store_name = 'default'").expect("log");
+            let old = ["joe", "bob", "red", "hue"].map(id);
             if store == "default" {
-                continue;
+                Spi::run(&format!(
+                    "INSERT INTO mentat.attr_999999_vector VALUES ({}, 'joe'), ({}, 'fay')",
+                    id("joe"),
+                    id("fay")
+                ))
+                .expect("vectors");
             }
-            // What the WARNING says to do.
+            excise_as_1_18(store, &old);
+            // Nor are these touched: an attribute that was excised, and a :db/txInstant that
+            // repair_entid_collisions moved in the current state only.
+            let tag = text(&format!(
+                "SELECT entid::TEXT FROM {sch}.schema WHERE ident = ':ex/tag'"
+            ));
+            excise_as_1_18(store, &[tag.parse().unwrap()]);
             Spi::run(&format!(
-                "UPDATE {sch}.partitions SET allow_excision = true; \
-                 SELECT mentat_excise(ARRAY[{}], '{store}')",
-                ids.join(", ")
+                "INSERT INTO {sch}.current_instant (e, a, v, tx) SELECT {}, 50, now(), max(tx) \
+                   FROM {sch}.transactions",
+                id("fay")
+            ))
+            .expect("moved txInstant");
+            let new = tx_on_1_18(
+                store,
+                &sch,
+                &[id("bob")],
+                "[{:db/id \"bob\" :ex/id \"bob\" :ex/name \"bob 2\"}]",
+            );
+            let bob = new["tempids"]["bob"].as_i64().unwrap();
+            assert!(!old.contains(&bob));
+            Spi::run(&format!(
+                "UPDATE {sch}.idents SET entid = {} WHERE ident = ':ex/blue'",
+                id("hue")
+            ))
+            .expect("1.18.0 moved it");
+
+            let before = fact_rows(&sch);
+            let msg = warning_about(store, &block);
+            assert!(
+                msg.contains("deleted the values that mentat_excise had left of 4 entities"),
+                "{msg}"
+            );
+            let mut ids = old;
+            ids.sort();
+            for e in ids {
+                assert!(msg.contains(&e.to_string()), "{e}: {msg}");
+            }
+            let others = block.replace(
+                "IF gone IS NOT NULL THEN\n            RAISE",
+                "IF false THEN\n            RAISE",
+            );
+            assert_ne!(others, block);
+            assert_eq!(
+                warning_about(store, &others),
+                "",
+                "{store}: the only WARNING"
+            );
+            let cache = format!(
+                "SELECT coalesce(max(gen), 0)::TEXT FROM mentat.cache_generation WHERE store_name = '{store}'"
+            );
+            let gen = text(&cache);
+            Spi::run(&block).expect("block");
+            assert_ne!(
+                text(&cache),
+                gen,
+                "{store}: other sessions reload the idents"
+            );
+            let after = fact_rows(&sch);
+            let mut gone: Vec<&String> = before.iter().filter(|r| !after.contains(r)).collect();
+            gone.retain(|r| {
+                !old.iter().any(|e| {
+                    r.starts_with(&format!("c {e} ")) || **r == format!("i {} :ex/red", id("red"))
+                }) && !(r.starts_with("f ") && r.ends_with(" secret"))
+            });
+            assert!(gone.is_empty(), "{store}: {gone:?}");
+            for r in &after {
+                let of_old = old.iter().any(|e| r.starts_with(&format!("c {e} ")));
+                assert!(!of_old && !r.contains("secret"), "{store}: {r}");
+            }
+            assert!(!after.contains(&format!("i {} :ex/red", id("red"))));
+            assert!(after.contains(&format!("i {} :ex/blue", id("hue"))));
+            assert!(after.contains(&format!("c {tag} 10 ex/tag")), "{store}");
+            assert_eq!(warning_about(store, &block), "", "{store}: once more");
+
+            // What is written now.
+            tx(
+                store,
+                "[{:ex/id \"joe\" :ex/tag \"joe tag\"} {:ex/id \"bob\" :ex/tag \"bob tag\"}]",
+            );
+            tx(
+                store,
+                "[{:db/ident :ex/red} {:ex/id \"fay\" :ex/r :ex/blue}]",
+            );
+            assert_eq!(holder(&sch, "bob tag"), bob, "{store}");
+            assert!(!old.contains(&holder(&sch, "joe tag")), "{store}");
+        }
+        assert_eq!(
+            text("SELECT string_agg(v, ',') FROM mentat.attr_999999_vector"),
+            "fay"
+        );
+    }
+
+    // An excised entity that was written to since, or is in use, keeps its values, and the
+    // upgrade names it: 1.18.0 logged nothing for a value that was asserted again while the
+    // entity still showed it. But a unique value that another entity has now goes.
+    #[pg_test]
+    fn upgrade_from_1_18_keeps_values_asserted_again() {
+        setup_alone_in_default();
+        let block = upgrade_122_block("excised");
+        for store in ["default", "ex_kept"] {
+            let sch = store_from_1_18(store);
+            let r = tx(
+                store,
+                "[{:db/id \"eve\" :ex/id \"eve\" :ex/name \"eve 1\"} {:db/id \"red\" :db/ident :ex/red} \
+                  {:db/id \"dan\" :ex/id \"dan\" :ex/name \"dan 1\"} \
+                  {:db/id \"ida\" :ex/id \"ida\" :ex/name \"ida 1\" :ex/r \"home\"} \
+                  {:db/id \"home\" :ex/name \"home 1\" :ex/r \"town\"} {:db/id \"town\" :ex/name \"town 1\"} \
+                  {:db/id \"mat\" :ex/name \"mat 1\"} {:db/id \"pat\" :ex/id \"pat\"}]",
+            );
+            let id = |t: &str| r["tempids"][t].as_i64().unwrap();
+            let old = ["eve", "red", "dan", "ida", "home", "town", "mat", "pat"].map(id);
+            excise_as_1_18(store, &old);
+            // eve and dan by entity id, dan also as a new one; a reference to red by its
+            // ident; ida as exported, with one value that is new: the log has only that one.
+            tx(
+                store,
+                &format!(
+                    "[[:db/add {} :ex/tag \"eve tag\"] [:db/add {} :ex/tag \"dan tag\"] \
+                      {{:ex/name \"dan 1\" :ex/r :ex/red}} \
+                      {{:db/id {} :ex/id \"ida\" :ex/name \"ida 2\" :ex/r {}}}]",
+                    id("eve"),
+                    id("dan"),
+                    id("ida"),
+                    id("home")
+                ),
+            );
+            let new = tx_on_1_18(
+                store,
+                &sch,
+                &[id("dan")],
+                "[{:db/id \"dan\" :ex/id \"dan\"}]",
+            );
+            let dan = new["tempids"]["dan"].as_i64().unwrap();
+            // A reference to mat that was retracted since.
+            let car = tx(store, &format!("[{{:db/id \"car\" :ex/r {}}}]", id("mat")));
+            tx(
+                store,
+                &format!(
+                    "[[:db/retract {} :ex/r {}]]",
+                    car["tempids"]["car"],
+                    id("mat")
+                ),
+            );
+            // pat came back, was excised again, and both got a tag by entity id: the log has
+            // the unique value on neither, so nothing says which of the two has it.
+            let new = tx_on_1_18(
+                store,
+                &sch,
+                &[id("pat")],
+                "[{:db/id \"pat\" :ex/id \"pat\"}]",
+            );
+            let pat = new["tempids"]["pat"].as_i64().unwrap();
+            excise_as_1_18(store, &[pat]);
+            tx(
+                store,
+                &format!(
+                    "[[:db/add {} :ex/tag \"pat tag\"] [:db/add {pat} :ex/tag \"pat 2 tag\"]]",
+                    id("pat")
+                ),
+            );
+
+            let before = fact_rows(&sch);
+            let msg = warning_about(store, &block);
+            assert!(
+                msg.contains("1 excised entities had a unique value or a :db/ident that another")
+                    && msg.contains(&format!("({})", id("dan"))),
+                "{msg}"
+            );
+            let msg = warning_about(
+                store,
+                &block.replace("IF doubled <> '{}' THEN", "IF false THEN"),
+            );
+            assert!(msg.contains("keeps values of 9 entities"), "{msg}");
+            for e in old.into_iter().chain([pat]) {
+                assert!(msg.contains(&e.to_string()), "{e}: {msg}");
+            }
+            Spi::run(&block).expect("block");
+            let after = fact_rows(&sch);
+            let gone: Vec<&String> = before.iter().filter(|r| !after.contains(r)).collect();
+            let attr = text(&format!(
+                "SELECT entid::TEXT FROM {sch}.schema WHERE ident = ':ex/id'"
+            ));
+            assert_eq!(gone, [&format!("c {} {attr} dan", id("dan"))], "{store}");
+
+            tx(store, "[{:ex/id \"dan\" :ex/tag \"new dan tag\"}]");
+            assert_eq!(holder(&sch, "new dan tag"), dan, "{store}");
+            // What the WARNING says to do about eve.
+            Spi::run(&format!(
+                "SELECT mentat_excise(ARRAY[{}], '{store}')",
+                id("eve")
             ))
             .expect("excise");
-            assert_eq!(warning(), "", "nothing left");
-            let left = rows(sch);
-            assert!(
-                !left.contains("secret") && !left.contains("kmauve"),
-                "{left}"
-            );
+            let left: Vec<String> = fact_rows(&sch)
+                .into_iter()
+                .filter(|r| r.contains(&id("eve").to_string()) || r.contains("eve 1"))
+                .collect();
+            assert!(left.is_empty(), "{store}: {left:?}");
         }
+    }
 
-        // "ex_next" takes the name; its ids are the same, and one of its idents is one that
+    // A current value that the log lacks proves an excision only if nothing else took rows out
+    // of the log, and only in the store that the excision was in. Otherwise the upgrade
+    // deletes nothing of the store, and says so.
+    #[pg_test]
+    fn upgrade_from_1_18_deletes_nothing_without_proof() {
+        setup_alone_in_default();
+        let block = upgrade_122_block("excised");
+        let annie =
+            "[{:db/id \"ann\" :ex/id \"ann\" :ex/name \"ann 1\"} {:db/id \"zoe\" :ex/id \"zoe\"}]";
+        let keeps = |store: &str, sch: &str, want: &str| {
+            let before = fact_rows(sch);
+            let msg = warning_about(store, &block);
+            assert!(msg.contains(want), "{store}: {want}: {msg}");
+            Spi::run(&block).expect("block");
+            assert_eq!(fact_rows(sch), before, "{store}: {want}");
+        };
+
+        // Old history was deleted, or a dump left it out. Nothing was ever excised here: the
+        // excision was in another store, with the same entity ids.
+        let sch = store_from_1_18("ex_nolog");
+        let r = tx("ex_nolog", annie);
+        let ann = r["tempids"]["ann"].as_i64().unwrap();
+        Spi::run(&format!(
+            "INSERT INTO mentat.excision_log (store_name, entity_ids) VALUES ('ex_gone', ARRAY[{ann}]); \
+             SELECT t('ex_nolog', '[[:db/add {ann} :ex/name \"ann 2\"]]'); DELETE FROM {sch}.datoms"
+        ))
+        .expect("no log");
+        keeps("ex_nolog", &sch, "as if old history had been deleted");
+        // An excision in the default store is no reason even to look.
+        Spi::run(
+            "UPDATE mentat.excision_log SET store_name = 'default' WHERE store_name = 'ex_gone'",
+        )
+        .expect("the default store's");
+        assert_eq!(warning_about("ex_nolog", &block), "");
+        Spi::run("DELETE FROM mentat.excision_log").expect("only the next one");
+
+        // Up to 1.17.2, mentat_excise(.., 'ex_gone') deleted log rows of the default store.
+        let sch = store_from_1_18("default");
+        let r = tx("default", annie);
+        excise_as_1_18("default", &[r["tempids"]["ann"].as_i64().unwrap()]);
+        Spi::run(
+            "UPDATE mentat.excision_log SET store_name = 'ex_gone' WHERE store_name = 'default'",
+        )
+        .expect("as 1.17.2");
+        keeps("default", &sch, "another store's excision");
+
+        // An excision before the store was made.
+        Spi::run("DELETE FROM mentat.excision_log").expect("only the next one");
+        let sch = store_from_1_18("ex_young");
+        let r = tx("ex_young", annie);
+        excise_as_1_18("ex_young", &[r["tempids"]["ann"].as_i64().unwrap()]);
+        Spi::run(
+            "UPDATE mentat.excision_log SET excised_at = excised_at - interval '1 s' \
+              WHERE store_name = 'ex_young'",
+        )
+        .expect("before the store");
+        keeps("ex_young", &sch, "another store's excision");
+
+        // Row security hides the log from the tables' owner.
+        let sch = store_from_1_18("ex_rls");
+        let r = tx("ex_rls", annie);
+        Spi::run(&format!(
+            "INSERT INTO mentat.excision_log (store_name, entity_ids) VALUES ('ex_rls', ARRAY[{}, {}]); \
+             CREATE ROLE ex_rls_owner NOLOGIN; \
+             DO $o$ DECLARE r RECORD; BEGIN \
+               FOR r IN SELECT c.relname FROM pg_class c \
+                         WHERE c.relnamespace = '{sch}'::regnamespace AND c.relkind = 'r' LOOP \
+                 EXECUTE pg_catalog.format('ALTER TABLE {sch}.%I OWNER TO ex_rls_owner', r.relname); \
+                 CONTINUE WHEN r.relname NOT LIKE 'datoms\\_%'; \
+                 EXECUTE pg_catalog.format('CREATE POLICY none ON {sch}.%I USING (false)', r.relname); \
+                 EXECUTE pg_catalog.format('ALTER TABLE {sch}.%I ENABLE ROW LEVEL SECURITY', r.relname); \
+                 EXECUTE pg_catalog.format('ALTER TABLE {sch}.%I FORCE ROW LEVEL SECURITY', r.relname); \
+               END LOOP; \
+               ALTER SCHEMA {sch} OWNER TO ex_rls_owner; END $o$",
+            r["tempids"]["ann"], r["tempids"]["zoe"]
+        ))
+        .expect("row security");
+        keeps("ex_rls", &sch, "row-level security");
+        assert_eq!(text("SELECT current_setting('row_security')"), "on");
+
+        // A store that took the name of an excised one, with the same ids, and an ident that
         // 1.18.0 moved to an entity with no datoms (#415).
-        Spi::run("SELECT create_store('ex_next')").expect("create_store");
-        tx("ex_next", schema);
+        let was = store_from_1_18("ex_was");
+        let r = tx("ex_was", annie);
+        excise_as_1_18("ex_was", &[r["tempids"]["ann"].as_i64().unwrap()]);
+        let next = store_from_1_18("ex_next");
         let r = tx(
             "ex_next",
-            "[{:db/id \"a\" :ex/name \"ann\"} {:db/id \"k\" :db/ident :ex/kmoved}]",
+            "[{:db/id \"k\" :db/ident :ex/kmoved} {:ex/id \"kim\"}]",
         );
         let k = r["tempids"]["k"].as_i64().unwrap();
         Spi::run(&format!(
-            "UPDATE mentat_ex_next.idents SET entid = {k} + 1 WHERE entid = {k}; \
+            "UPDATE {next}.idents SET entid = {k} + 5 WHERE entid = {k}; \
              INSERT INTO mentat.excision_log (store_name, entity_ids) \
-             SELECT 'ex_was', array_agg(e) FROM generate_series({k} - 1, {k} + 1) e; \
+             SELECT 'ex_was', array_agg(e) FROM generate_series({k} - 1, {k} + 5) e; \
              SELECT drop_store('ex_was'), rename_store('ex_next', 'ex_was')"
         ))
         .expect("take the name");
-        let before = rows("mentat_ex_was");
-        assert_eq!(warning(), "");
+        let before = fact_rows(&was);
+        assert_eq!(warning_about("ex_was", &block), "");
         Spi::run(&block).expect("block");
-        assert_eq!(rows("mentat_ex_was"), before);
+        assert_eq!(fact_rows(&was), before);
     }
 
     /// Store `store` with the 1.18 layout, an :ex/name schema, entity "e"
