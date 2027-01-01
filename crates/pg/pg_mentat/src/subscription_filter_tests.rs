@@ -266,6 +266,47 @@ mod tests {
         }
     }
 
+    /// A write that lacks a privilege says so, and blames no query for it.
+    #[pg_test]
+    fn a_writer_without_a_privilege_is_not_told_to_remove_the_query() {
+        crate::ensure_extension_loaded();
+        run("SELECT create_store('np')");
+        run(
+            "SELECT t('np', '[{:db/ident :n/n :db/valueType :db.type/long \
+                              :db/cardinality :db.cardinality/one}]')",
+        );
+        run(
+            "CREATE FUNCTION pg_temp.capture(stmt TEXT) RETURNS TEXT LANGUAGE plpgsql AS \
+             $$ BEGIN EXECUTE stmt; RETURN ''; EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE || ' ' || SQLERRM; END $$",
+        );
+        run("CREATE ROLE np_writer NOLOGIN; \
+             GRANT USAGE ON SCHEMA mentat, mentat_np TO np_writer; \
+             GRANT SELECT ON mentat.stores, mentat.cache_generation TO np_writer; \
+             GRANT DELETE ON mentat_np.datoms TO np_writer");
+        let query = "[:find ?v :where [_ :n/n ?v]]";
+        for (make, remove) in [
+            (
+                format!("SELECT subscribe('np', 'np', '{query}')"),
+                "SELECT unsubscribe('np', 'np')",
+            ),
+            (
+                format!("SELECT materialize('np', 'np', '{query}', 'on_write')"),
+                "SELECT drop_matview('np', 'np')",
+            ),
+        ] {
+            run(&make);
+            run("SET LOCAL ROLE np_writer");
+            let error = Spi::get_one::<String>(
+                "SELECT pg_temp.capture('DELETE FROM mentat_np.datoms WHERE false')",
+            );
+            run("RESET ROLE");
+            let error = error.expect("capture").unwrap_or_default();
+            assert!(error.starts_with("42501 "), "{make}: {error}");
+            assert!(!error.contains("removes it"), "{make}: {error}");
+            run(remove);
+        }
+    }
+
     /// Each write runs a subscription's query and fails if it does. So subscribe() takes
     /// no query that fails, and a write that fails because one broke later says whose it
     /// is and how to remove it. The same goes for an on_write view.

@@ -20,8 +20,6 @@ use crate::auto_index::*;
 
 macro_rules! write_symbols {
     ($($(#[$cfg:meta])? $wrapper:ident)+) => {
-        #[cfg(any(test, feature = "pg_test"))]
-        const WRITERS: &[&str] = &[$($(#[$cfg])? stringify!($wrapper)),+];
         $($(#[$cfg])?
         const _: () = {
             use pgrx::pg_sys::{Datum, FunctionCallInfo, Pg_finfo_record};
@@ -77,6 +75,12 @@ write_symbols! {
 mod tests {
     use pgrx::prelude::*;
 
+    /// The functions that write, by name.
+    const WRITERS: &str = "batch bootstrap_schema create_store create_virtual_tables drop_matview \
+        drop_recursive drop_store edn_eval edn_t import_edn materialize mentat_excise \
+        mentat_tune_indexes mentat_with recursive refresh rename_store retract_entity subscribe \
+        subscribe t unsubscribe with";
+
     /// The catalog calls every function that writes by its second symbol, and the library
     /// has the first one as well, for a database that isn't upgraded yet.
     #[pg_test]
@@ -86,7 +90,7 @@ mod tests {
             client.update(
                 "CREATE FUNCTION pg_temp.first_symbols() RETURNS SETOF text LANGUAGE plpgsql AS $$ \
                  DECLARE f RECORD; BEGIN \
-                   FOR f IN SELECT p.oid, substring(prosrc FROM '^(.*)_pg_mentat_was_upgraded_reconnect$') AS s \
+                   FOR f IN SELECT p.oid, p.proname AS s \
                               FROM pg_proc p JOIN pg_depend d ON d.objid = p.oid AND d.deptype = 'e' \
                              WHERE d.classid = 'pg_proc'::regclass AND prosrc LIKE '%reconnect' LOOP \
                      EXECUTE replace(pg_get_functiondef(f.oid), '_pg_mentat_was_upgraded_reconnect', ''); \
@@ -101,7 +105,11 @@ mod tests {
                 .collect::<Result<_, pgrx::spi::SpiError>>()
         })
         .expect("first symbols");
-        assert_eq!(moved, super::WRITERS);
+        let writers = WRITERS.split_whitespace();
+        let writers: Vec<&str> = writers
+            .filter(|&f| cfg!(feature = "script") || f != "edn_eval")
+            .collect();
+        assert_eq!(moved, writers);
         Spi::run("SELECT edn_t('[{:db/doc \"by the first symbol\"}]')").expect("edn_t");
     }
 }

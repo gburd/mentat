@@ -203,9 +203,10 @@ END $$;
 -- brought back replaced ones.  So such a datom keeps its current state, and if its
 -- latest row says otherwise, a WARNING says what each of the two reads.
 --
--- It brings back nothing that mentat_excise removed.  Up to 1.22.0 an excision could
--- leave log rows that another transaction was writing: those from before it are
--- deleted, and if some can be newer, a WARNING names the entity.
+-- Up to 1.22.0 mentat_excise could leave log rows that another transaction was writing.
+-- A WARNING names the entities of which the log may have such rows, and none of them is
+-- deleted.  In the default store they don't become current.  In a named store they can:
+-- mentat.excision_log doesn't say which store was excised, only the name it had.
 --
 -- Every write to the store waits until the calling transaction ends.  Returns
 -- the number of live datoms.
@@ -224,7 +225,7 @@ DECLARE
     more TEXT[];
     types TEXT[] := ARRAY['ref', 'long', 'text', 'double', 'instant',
                           'keyword', 'uuid', 'bytes', 'boolean'];
-    -- Entities that mentat_excise removed, of which the log has something left.
+    -- Entities that mentat_excise removed, whose facts in the log must not become current.
     excised BIGINT[];
     -- What the log says of each datom: asserted at all, retracted at all, live
     -- in its latest row, and its latest assertion.

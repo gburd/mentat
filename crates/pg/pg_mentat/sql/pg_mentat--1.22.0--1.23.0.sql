@@ -308,7 +308,7 @@ DECLARE
     more TEXT[];
     types TEXT[] := ARRAY['ref', 'long', 'text', 'double', 'instant',
                           'keyword', 'uuid', 'bytes', 'boolean'];
-    -- Entities that mentat_excise removed, of which the log has something left.
+    -- Entities that mentat_excise removed, whose facts in the log must not become current.
     excised BIGINT[];
     -- What the log says of each datom: asserted at all, retracted at all, live
     -- in its latest row, and its latest assertion.

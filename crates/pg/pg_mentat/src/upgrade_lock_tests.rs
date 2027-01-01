@@ -1,6 +1,6 @@
-// The 1.18.0 -> 1.19.1 upgrade's upgrade-locks section (#428): it takes every
-// lock the script needs before anything else, without waiting while it holds
-// one, and gives up with a "busy" error if a reader or writer keeps a table.
+// The 1.18.0 -> 1.22.0 upgrade's upgrade-locks section (#428): it takes every
+// lock the script needs before anything else, without waiting for long while it
+// holds one, and gives up with a "busy" error if a reader or writer keeps a table.
 // The 1.19.0 script took them one by one and deadlocked with a mentat.t() that
 // started in between. test/upgrade_with_writers.sh runs the real ALTER
 // EXTENSION UPDATE against a writer loop.
@@ -14,10 +14,10 @@
 
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
-mod tests {
+pub(crate) mod tests {
     use pgrx::prelude::*;
 
-    const SCRIPT: &str = include_str!("../sql/pg_mentat--1.18.0--1.19.1.sql");
+    const SCRIPT: &str = include_str!("../sql/pg_mentat--1.18.0--1.22.0.sql");
 
     fn text(sql: &str) -> String {
         Spi::get_one::<String>(sql)
@@ -38,13 +38,13 @@ mod tests {
     }
 
     /// Run `sql` in session `c` (autocommit, or inside its open transaction).
-    fn on(c: &str, sql: &str) {
+    pub(crate) fn on(c: &str, sql: &str) {
         Spi::run_with_args("SELECT dblink_exec($1, $2)", &[c.into(), sql.into()])
             .unwrap_or_else(|e| panic!("{c}: {sql}: {e}"))
     }
 
     /// `SELECT <expr>` in session `c`, as text.
-    fn get(c: &str, expr: &str) -> String {
+    pub(crate) fn get(c: &str, expr: &str) -> String {
         Spi::get_one_with_args::<String>(
             "SELECT r FROM dblink($1, $2) AS t(r TEXT)",
             &[c.into(), format!("SELECT ({expr})::TEXT").into()],
@@ -83,7 +83,7 @@ mod tests {
     /// A fresh database `db` with pg_mentat and a named store lk_named, and
     /// sessions "up" (the upgrade) and "rd" (a client) on it. False without
     /// dblink. Each test has its own `db`: tests run in parallel.
-    fn setup(db: &str) -> bool {
+    pub(crate) fn setup(db: &str) -> bool {
         crate::ensure_extension_loaded();
         let available: i64 =
             Spi::get_one("SELECT count(*) FROM pg_available_extensions WHERE name = 'dblink'")
@@ -124,7 +124,7 @@ mod tests {
         true
     }
 
-    fn finish(db: &str) {
+    pub(crate) fn finish(db: &str) {
         Spi::run("SELECT dblink_disconnect('up'), dblink_disconnect('rd')").expect("close");
         on("lk_admin", &format!("DROP DATABASE {db}"));
         Spi::run("SELECT dblink_disconnect('lk_admin')").expect("close");
@@ -152,6 +152,8 @@ mod tests {
             "mentat.fulltext AccessExclusiveLock",
             "mentat.store_overview AccessExclusiveLock",
             "mentat.current_datoms AccessExclusiveLock",
+            "mentat.partition_tx_seq AccessExclusiveLock",
+            "mentat_lk_named.partition_tx_seq AccessExclusiveLock",
             "mentat_lk_named.schema AccessExclusiveLock",
             "mentat_lk_named.idents AccessExclusiveLock",
             "mentat_lk_named.fulltext AccessExclusiveLock",
@@ -202,7 +204,12 @@ mod tests {
             err.starts_with("55P03 pg_mentat upgrade: could not lock the stores' tables in 1 s"),
             "{err}"
         );
-        assert!(err.contains("could not obtain lock on relation"), "{err}");
+        assert!(
+            err.contains(
+                "LOCK TABLE mentat.current_text IN ACCESS EXCLUSIVE MODE: canceling statement"
+            ),
+            "{err}"
+        );
         assert!(took.as_secs_f64() >= 1.0, "gave up early: {took:?}");
         assert_eq!(held("up"), before, "a busy try kept a lock");
         assert_eq!(get("up", "current_setting('lock_timeout')"), "0");
@@ -265,12 +272,11 @@ mod tests {
 
     /// Writers never pause: each transaction starts before the one before it has
     /// ended. Two of them, so that one is open at all times, and each writes to the
-    /// stores in the order opposite to the upgrade's. The block still gets in, and no
-    /// writer fails.
-    #[pg_test]
-    fn sequence_block_gets_in_beside_steady_writers() {
-        if !setup("mentat_ul_steady") {
-            return;
+    /// stores in the order opposite to the upgrade's. `block` still gets in, and no
+    /// writer fails. Returns `caches()` after it, None without dblink.
+    fn gets_in_beside_steady_writers(db: &str, block: &str) -> Option<String> {
+        if !setup(db) {
+            return None;
         }
         for s in ["mentat", "mentat_lk_named"] {
             on(
@@ -278,10 +284,10 @@ mod tests {
                 &format!("ALTER SEQUENCE {s}.partition_tx_seq CACHE 100"),
             );
         }
-        let conn = text(
-            "SELECT pg_catalog.format('dbname=mentat_ul_steady port=%s host=%s', \
-               current_setting('port'), split_part(current_setting('unix_socket_directories'), ',', 1))",
-        );
+        let conn = text(&format!(
+            "SELECT pg_catalog.format('dbname={db} port=%s host=%s', \
+               current_setting('port'), split_part(current_setting('unix_socket_directories'), ',', 1))"
+        ));
         Spi::run(&format!("SELECT dblink_connect('rd2', '{conn}')")).expect("connect");
         on("rd2", "SET search_path TO mentat, public");
         // 15 ms of other work in each transaction, for 4 s.
@@ -301,7 +307,7 @@ mod tests {
         }
         Spi::run("SELECT pg_sleep(0.2)").expect("sleep");
         let started = std::time::Instant::now();
-        on("up", sequence_block());
+        on("up", block);
         let took = started.elapsed().as_secs_f64();
         let writing: i32 = Spi::get_one("SELECT dblink_is_busy('rd') + dblink_is_busy('rd2')")
             .unwrap()
@@ -317,15 +323,27 @@ mod tests {
         }
         let caches = caches();
         Spi::run("SELECT dblink_disconnect('rd2')").expect("close");
-        finish("mentat_ul_steady");
-        assert_eq!(caches, "1,1");
+        finish(db);
         assert_eq!(
             writing, 2,
             "the writers were done before the block, after {took} s"
         );
+        Some(caches)
     }
 
-    /// The first step from 1.18.0 has locked every table of the stores, and an open
+    #[pg_test]
+    fn sequence_block_gets_in_beside_steady_writers() {
+        if let Some(caches) = gets_in_beside_steady_writers("mentat_ul_steady", sequence_block()) {
+            assert_eq!(caches, "1,1");
+        }
+    }
+
+    #[pg_test]
+    fn lock_block_gets_in_beside_steady_writers() {
+        gets_in_beside_steady_writers("mentat_ul_steady2", &lock_block(30));
+    }
+
+    /// An earlier step of the same upgrade has locked the stores' tables, and an open
     /// transaction still holds a sequence. Every reader and writer waits for the
     /// upgrade then, so it gives up at once.
     #[pg_test]
@@ -336,7 +354,7 @@ mod tests {
         on("rd", "BEGIN");
         get("rd", "nextval('mentat_lk_named.partition_tx_seq')");
         on("up", "BEGIN");
-        on("up", &lock_block(30));
+        on("up", "LOCK TABLE mentat.schema");
         let started = std::time::Instant::now();
         let err = capture("up", sequence_block());
         let took = started.elapsed().as_secs_f64();

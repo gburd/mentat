@@ -609,39 +609,73 @@ so the second one alone can leave the log as it was.
 #### Excised entities that the log still has
 
 Up to 1.22.0, `mentat_excise` could miss what another session was writing on the entity
-at that moment. The current state shows nothing of it, but the rows are still in the
-log, where `asOf` and history queries find them, and a rebuild made them current again.
-Since 1.23.0 an excision waits for such writers, and a rebuild or a repair of the store
-(`mentat.rebuild_current_projection`, `mentat.repair_tx_order`) makes no fact current
-that is left of an entity in `mentat.excision_log`:
+at that moment. Its rows are still in the log then, where `asOf` and history queries find
+them, also if the current state shows nothing of them. Since 1.23.0 an excision waits for
+such writers.
 
-- If everything the log has on the entity is older than its excision, a real run deletes
-  it, as the excision should have, and says so in a `NOTICE`. It goes by the time of the
-  transactions, and only if no transaction with a smaller id has a later time.
-- If some of it can be newer, it may have been written on purpose. It stays out of the
-  current state and in the log, `verify_current_projection` counts it, and a `WARNING`
-  names the entities. If it is left from before the excision, excise them again:
+A rebuild and a repair of the store (`mentat.rebuild_current_projection`,
+`mentat.repair_tx_order`, a dry run too) name such entities in a `WARNING`, if the log and
+the current state contradict each other on them. They never delete the rows: only you can
+know whose they are. `mentat.excision_log` has the entity ids and the name that the store
+had, and not which store it was. After a rename, or a `drop_store`, another store can have
+that name, and in it the same ids are other entities.
 
-  ```sql
-  SELECT mentat_excise(ARRAY[1000004], 'default');
-  ```
+- In the default store, whose name never changes, a rebuild and a repair keep these facts
+  out of the current state.
+- In a named store they treat these facts like all others, so **they can make excised data
+  current again**. For these, the `WARNING` goes by what `mentat_excise` removed from any
+  named store since this store was created, and says which names those stores had.
 
-  This deletes all that the store has on these entities. If you did write it later,
-  assert it again, which makes it current.
+**If you ever excised data that has to be gone**, for example personal data, those
+messages are not enough. The most common race left the value current, so the log and the
+current state agree, and nothing names it. List every excised entity that has data in the
+store now:
 
-If you ever excised data that has to be gone, for example personal data, run
-`SELECT * FROM mentat.repair_tx_order('<store>')` after the upgrade. It is a dry run,
-and its messages name every such entity. An excision counts for the store that has its
-`store_name` now. If you renamed the store since then with 1.22.0, nothing is deleted,
-and the `WARNING` names only entities on which the log and the current state differ:
-excise the ids that `mentat.excision_log` has under the old name again.
+```sql
+SELECT x.e AS entity, array_agg(DISTINCT l.store_name) AS excised_from, max(l.excised_at)
+  FROM mentat.excision_log l CROSS JOIN LATERAL unnest(l.entity_ids) AS x (e)
+ WHERE l.store_name = 'default'
+   AND (EXISTS (SELECT 1 FROM mentat.datoms d WHERE d.e = x.e)
+        OR EXISTS (SELECT 1 FROM mentat.current_datoms c WHERE c.e = x.e))
+ GROUP BY x.e ORDER BY x.e;
+```
+
+For a named store, read `mentat_acme.datoms` and `mentat_acme.current_datoms` instead, and
+let `l.store_name` be any name that the store has had. **Look at each entity before you
+excise it again**, for example with `SELECT * FROM mentat.datoms WHERE e = 1000004`. It can
+have data that somebody wrote on it after the excision, on purpose, and in a named store it
+can be another entity than the one that was excised. If the data is left from before the
+excision:
+
+```sql
+SELECT mentat_excise(ARRAY[1000004], 'default');
+```
+
+This deletes all that the store has on the entity. To make a fact of the default store
+current that a rebuild keeps out, assert it again.
+
+#### Excised texts
+
+After such a race a text of the excised entity can also stay in the store's `fulltext`
+table. No query, `pull`, or `(fulltext ...)` reads that table, but a role that has `SELECT`
+on it can. `mentat_excise` can't find the text if the log has no row of it, so delete the
+texts that no fact of the store has:
+
+```sql
+DELETE FROM mentat.fulltext f
+ WHERE NOT EXISTS (SELECT 1 FROM mentat.datoms_text_new d WHERE d.v = f.text_value)
+   AND NOT EXISTS (SELECT 1 FROM mentat.current_text c WHERE c.v = f.text_value);
+```
+
+This also deletes the replaced values of `:db/noHistory` attributes, whose texts stay there.
+For a named store, write `mentat_acme` for `mentat`.
 
 #### What a rebuild does
 
 `mentat.rebuild_current_projection(store_id)` repairs the current-state tables
 from the log, and is safe on such a store. It changes only what the log proves: a
-fact that was asserted and never retracted is live (unless its entity was
-[excised](#excised-entities-that-the-log-still-has)), and one that was never
+fact that was asserted and never retracted is live (in the default store, unless its
+entity was [excised](#excised-entities-that-the-log-still-has)), and one that was never
 asserted is not. Where a fact was asserted and retracted, and its newest log row
 disagrees with the current state, it keeps the current state and names the fact
 in a `WARNING`, with what each side says. `repair_tx_order` settles most of those,
@@ -789,6 +823,12 @@ is now the transaction id ([The transaction tempid](datomic-compat.md#the-transa
 The 1.19 library runs a 1.18.0 catalog, so a deploy can restart first and
 run the update later.
 
+This section describes the scripts of the packages up to 1.22.0. With the 1.23.0
+package, an update from 1.18.0 or earlier takes another script, 1.18.0 to 1.22.0, that
+does the same with two differences: it gets its locks beside steady writers
+([section 10](#10-upgrading-to-1230)), and it
+[deletes nothing of excised entities](#entities-excised-before-1190).
+
 Update from 1.18.0 to 1.19.1 or later, not to 1.19.0:
 `ALTER EXTENSION pg_mentat UPDATE` with no version (or `TO '1.19.1'`). The
 1.18.0 to 1.19.0 script takes its locks one at a time, as each step needs
@@ -836,20 +876,42 @@ read every live string value: measured on an assert-enabled build, a pg_fts
 index over 100,000 values took 26 s to rebuild, the trigram move on 383,000
 values 0.9 s. On a big store, plan a maintenance window.
 
-The upgrade also deletes what `mentat_excise` left in the current-state
-tables on 1.5.0 to 1.18.0, for the entities `mentat.excision_log` lists.
-It runs as the role that runs `ALTER EXTENSION`, usually a superuser, in
-tables a store's owner owns, so each of its statements runs as the tables'
-owner, in a security-restricted operation with a pinned search_path, the
-way VACUUM and `REFRESH MATERIALIZED VIEW` run as a table's owner: a
-trigger or index function the owner put on those tables runs with the
-owner's privileges. As a second check, a store is skipped, with a WARNING,
-if its schema and tables have more than one owner, or if any of its tables
-is a partition or in an inheritance tree, has a DELETE trigger, a rule, a
-foreign key pointing at it, a column type of its own, or an index, CHECK
-constraint or statistics object that uses a non-superuser's function,
-operator or type. For a skipped store, run `mentat_excise` again on the
-ids `mentat.excision_log` lists after the upgrade.
+### Entities excised before 1.19.0
+
+From 1.5.0 to 1.18.0, `mentat_excise` left the current values of an entity, its
+`:db/ident`, its vectors and geometries, and its text in the fulltext table.
+
+With the 1.23.0 package, the update from 1.18.0 names in a `WARNING` the entities in
+`mentat.excision_log` that still have such rows, with the `mentat_excise` call that deletes
+them, and deletes nothing itself. A value that somebody asserted again after the excision
+looks just the same, since 1.18.0 logged nothing for it. And the table has only the name
+that the store had, which can be another store's now. Look at the entities, then excise
+them again, and see [Excised texts](#excised-texts).
+
+The packages 1.19.0 to 1.22.0 deleted these rows in the update from 1.18.0. If a named
+store had taken the name of one with excisions, by a rename or after a `drop_store`, that
+deleted rows of the wrong store: those of `idents` which
+[1.18.0 had moved](#idents-moved-by-1180-and-earlier-415). A transaction that uses such an
+ident then fails with `:db.error/ident-not-found`. Queries still find it, so this lists the
+idents that have no row, for a store `acme`:
+
+```sql
+SELECT ':' || k.v AS ident, k.e AS entity
+  FROM mentat_acme.current_keyword k
+ WHERE k.a = 10    -- :db/ident
+   AND NOT EXISTS (SELECT 1 FROM mentat_acme.idents i WHERE i.ident = ':' || k.v);
+```
+
+Asserting an ident again brings its row back, and changes no fact:
+
+```sql
+SELECT t('acme', '[{:db/ident :color/red}]');
+```
+
+The ident then names the entity that has it by its `:db/ident` datom. What was written to
+the entity to which 1.18.0 had moved the ident is still there. To merge the two, insert the
+rows from a backup of `mentat_acme.idents` made before the update instead, and run
+`mentat.repair_moved_idents('acme')`.
 
 ## 10. Upgrading to 1.23.0
 
@@ -891,13 +953,21 @@ SELECT a.pid, a.usename, a.application_name, a.backend_start
 ```
 
 Between steps 1 and 3, an old and a new session write to one store in turns: each waits
-for the other's transaction to end, whatever the two write. That keeps their history
-right, but it is slow, and two such sessions that write to the same two stores in
-opposite order, in one transaction each, can deadlock.
+for the other's transaction to end, whatever the two write. That is slow, and two such
+sessions that write to the same two stores in opposite order, in one transaction each, can
+deadlock. It doesn't keep the history in order: an old session goes on using the block of
+100 transaction ids that it has drawn, so a later change can still get a smaller id. History
+is in order only from the moment when every session has reconnected. `repair_tx_order`
+repairs what was written before
+([above](#transaction-ids-out-of-order-before-1230)).
 
 **The update** itself has to run in a session you open after installing the package. In
 one that has the old library, it fails with `could not find function
 "start_rebuild_wrapper"`, and changes nothing.
+
+It defines the functions that write again, to give them their new C symbols. What you set
+on them stays: privileges, owner, comment, `SET` clauses, and the objects that use them. One
+thing is lost: `ALTER FUNCTION ... DEPENDS ON EXTENSION`. Run it again after the update.
 
 From 1.19.1 or later it takes milliseconds once no transaction that wrote to a store is
 open. It waits for such a moment for up to 30 s, and gets it beside clients that write
@@ -908,8 +978,9 @@ transaction that wrote to a store stays open for the 30 s, the update fails with
 writers, and run it again. It can also fail so if a transaction that has only read stays
 open, and others write to several stores each: end the one that reads.
 
-From 1.18.0, stop the writers for the update. The update runs the 1.18.0 to 1.19.1 step first
-([section 9](#9-upgrading-to-1190)), which needs a moment without any reader or writer
-of a store and gives up after 30 s (`could not lock the stores' tables`): four clients
-that write without a pause are enough to keep it out. If a transaction is open that
-wrote to a store and was rolled back to a savepoint, the update fails as well, at once.
+From 1.18.0 it first waits in the same way for the locks of
+[section 9](#9-upgrading-to-1190), for up to 30 s, and fails with `could not lock the
+stores' tables` if a transaction that read or wrote a store stays open. Writers can go on:
+with 2 to 24 of them that never paused, it took 0.2 to 0.7 s, and the longest write 0.2 s.
+Reads and writes then wait until it ends, and it builds indexes: on a big store, plan a
+maintenance window.

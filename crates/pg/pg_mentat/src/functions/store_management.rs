@@ -397,8 +397,9 @@ pub fn rename_store(
     )?;
     // Subscription and on_write materialized-view triggers moved with the
     // schema and find their store by schema (the views by store_id) at run
-    // time; their rows follow the name. So do its excisions.
-    for table in ["subscriptions", "materialized_views", "excision_log"] {
+    // time; their rows follow the name. mentat.excision_log keeps the name that a store
+    // had when it was excised: a dropped store can have had this one, too.
+    for table in ["subscriptions", "materialized_views"] {
         Spi::run_with_args(
             &format!("UPDATE mentat.{table} SET store_name = $1 WHERE store_name = $2"),
             &[DatumWithOid::from(new_name), DatumWithOid::from(old_name)],

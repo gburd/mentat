@@ -160,134 +160,270 @@ mod tests {
         Spi::run("SELECT drop_store('exc_s')").expect("drop_store");
     }
 
+    /// The values of the entities in `ids` that a rebuild and a repair name in a WARNING, and
+    /// the names under which mentat.excision_log has them.
+    fn named(store: &str) -> (String, String) {
+        let schema = if store == "default" {
+            "mentat".to_string()
+        } else {
+            format!("mentat_{store}")
+        };
+        let id = "SELECT store_id FROM mentat.stores WHERE store_name = $1";
+        let id = Spi::get_one_with_args::<i64>(id, &[store.into()])
+            .expect("store_id")
+            .expect("store_id");
+        let (ids, names) =
+            crate::functions::excision::excised_contradictions(id, &schema).expect("named");
+        let ids: Vec<i64> = ids.into_iter().collect();
+        let values = Spi::get_one_with_args::<String>(
+            "SELECT string_agg(v, ',' ORDER BY v) FROM ids WHERE e = ANY ($1)",
+            &[ids.into()],
+        );
+        let names: Vec<String> = names.into_iter().collect();
+        (values.expect("values").unwrap_or_default(), names.join(","))
+    }
+
     /// Up to 1.22.0 an excision could miss what another transaction was writing: the log
-    /// kept it, and the current state didn't. A rebuild and a repair don't bring it back.
-    /// They delete what is older than the excision, and leave alone what may be newer.
+    /// kept it, and the current state didn't. A rebuild and a repair name the entities and
+    /// delete nothing. In the default store they don't bring it back. In a named store the
+    /// excision may have been another's, so they do.
     #[pg_test]
-    fn a_rebuild_brings_back_nothing_excised() {
+    fn a_rebuild_deletes_nothing_that_an_excision_left() {
         crate::ensure_extension_loaded();
-        for (store, repair) in [
+        // The default store's key first: a transaction that writes and then asks for it can
+        // deadlock with another test's.
+        Spi::run("SELECT mentat._start_rebuild(0)").expect("lock");
+        Spi::run("SELECT create_store('exl')").expect("create_store");
+        Spi::run("UPDATE mentat_exl.partitions SET allow_excision = true").expect("allow");
+        for (n, store, repair) in [
+            (1, "default", "SELECT mentat.rebuild_current_projection(0)"),
             (
-                "exl_a",
-                "SELECT mentat.rebuild_current_projection(store_id) FROM mentat.stores \
-                  WHERE store_name = 'exl_a'",
+                2,
+                "default",
+                "SELECT mentat.repair_tx_order('default', false, 'log')",
             ),
             (
-                "exl_b",
-                "SELECT mentat.repair_tx_order('exl_b', false, 'log')",
+                3,
+                "exl",
+                "SELECT mentat.rebuild_current_projection(store_id) FROM mentat.stores \
+                  WHERE store_name = 'exl'",
+            ),
+            (
+                4,
+                "exl",
+                "SELECT mentat.repair_tx_order('exl', false, 'log')",
             ),
         ] {
             let sql = |sql: &str| {
-                let schema = format!("mentat_{store}");
-                sql.replace("{s}", &schema).replace("{store}", store)
+                let schema = if store == "default" {
+                    "mentat"
+                } else {
+                    "mentat_exl"
+                };
+                sql.replace("{s}", schema)
+                    .replace("{store}", store)
+                    .replace("{a}", &format!(":x/ssn{n}"))
             };
             let run = |stmt: &str| Spi::run(&sql(stmt)).unwrap_or_else(|e| panic!("{stmt}: {e}"));
             let get = |query: &str| text(&sql(query));
-            run("SELECT create_store('{store}')");
-            run("UPDATE {s}.partitions SET allow_excision = true");
             run(
-                "SELECT t('{store}', '[{:db/ident :x/ssn :db/valueType :db.type/string \
+                "SELECT t('{store}', '[{:db/ident {a} :db/valueType :db.type/string \
                                         :db/cardinality :db.cardinality/one :db/fulltext true}]')",
             );
-            for name in [
-                "before",
-                "retracted",
-                "retired",
-                "during",
-                "again",
-                "import",
-            ] {
-                run(&format!("SELECT t('{{store}}', '[{{:x/ssn \"{name}\"}}]')"));
+            for name in ["before", "retracted", "retired", "again", "import"] {
+                run(&format!("SELECT t('{{store}}', '[{{{{a}} \"{name}\"}}]')"));
                 if name.starts_with("ret") {
-                    run("SELECT t('{store}', format('[[:db/retract %s :x/ssn %s]]', e, to_json(v))) \
-                           FROM {s}.current_text WHERE v LIKE 'ret%'");
+                    run(
+                        "SELECT t('{store}', format('[[:db/retract %s {a} %s]]', e, to_json(v))) \
+                           FROM {s}.current_text WHERE v LIKE 'ret%'",
+                    );
                 }
             }
             run(
                 "CREATE TEMP TABLE ids ON COMMIT DROP AS SELECT e, v FROM {s}.datoms_text_new \
-                  WHERE added AND a = (SELECT entid FROM {s}.schema WHERE ident = ':x/ssn')",
+                  WHERE added AND a = (SELECT entid FROM {s}.schema WHERE ident = '{a}')",
             );
-            // Another store's, which is gone.
+            // An excision by 1.22.0 that missed two open transactions: one had asserted
+            // "before", the other had retracted "retracted".
             run("INSERT INTO mentat.excision_log (store_name, entity_ids) \
-                 SELECT 'exl_gone', array_agg(e) FROM ids WHERE v = 'retired'");
-            // The rows of the transactions that the excision will miss.
+                 SELECT '{store}', array_agg(e) FROM ids WHERE v <> 'retired'");
             run(
-                "CREATE TEMP TABLE kept ON COMMIT DROP AS SELECT * FROM {s}.datoms_text_new \
-                  WHERE v IN ('before', 'during') OR v = 'retracted' AND NOT added",
+                "DELETE FROM {s}.datoms_text_new d USING ids WHERE d.e = ids.e \
+                    AND NOT (d.v IN ('before', 'retired') OR d.v = 'retracted' AND NOT d.added)",
             );
-            // The excision counts under the store's new name.
-            run("SELECT rename_store('{store}', 'exl')");
-            run("SELECT mentat_excise(array_agg(e), 'exl') FROM ids WHERE v <> 'retired'");
-            run("SELECT rename_store('exl', '{store}')");
-            run("INSERT INTO {s}.datoms_text_new SELECT * FROM kept");
-            run("INSERT INTO {s}.fulltext (text_value) VALUES ('before')");
+            run("DELETE FROM {s}.current_text WHERE e IN (SELECT e FROM ids)");
+            // Written since then, and then lost from the current state.
             run(
-                "UPDATE {s}.transactions SET tx_instant = tx_instant - interval '1 min' \
-                  WHERE tx <> (SELECT tx FROM kept WHERE v = 'during')",
-            );
-            run(
-                "UPDATE {s}.transactions SET tx_instant = now() + interval '1 s' \
-                  WHERE tx = (SELECT tx FROM kept WHERE v = 'during')",
-            );
-            // Written since then, the first with a date of its own, and then lost from the
-            // current state.
-            run(
-                "SELECT t('{store}', format('[[:db/add %s :x/ssn \"imported\"] \
-                    [:db/add \"datomic.tx\" :db/txInstant #inst \"2001-01-01T00:00:00Z\"]]', e)) \
+                "SELECT t('{store}', format('[[:db/add %s {a} \"imported\"]]', e)) \
                    FROM ids WHERE v = 'import'",
             );
-            run("DELETE FROM {s}.current_text WHERE v = 'imported'");
+            run("DELETE FROM {s}.current_text WHERE v = 'imported' AND e IN (SELECT e FROM ids)");
             run(
-                "SELECT t('{store}', format('[[:db/add %s :x/ssn \"on purpose\"]]', e)) \
+                "SELECT t('{store}', format('[[:db/add %s {a} \"on purpose\"]]', e)) \
                    FROM ids WHERE v = 'again'",
             );
 
             let current = "SELECT string_agg(v, ',' ORDER BY v) FROM {s}.current_text \
-                            WHERE a = (SELECT entid FROM {s}.schema WHERE ident = ':x/ssn')";
+                            WHERE a = (SELECT entid FROM {s}.schema WHERE ident = '{a}')";
             let log = current.replace("current_text", "datoms_text_new");
-            let listed =
-                "SELECT string_agg(v || ': ' || split_part(action, ':', 1), ', ' ORDER BY v) \
-                            FROM mentat.repair_tx_order('{store}') JOIN ids ON e = entity";
-            assert_eq!(get(listed), "during: excised, import: excised", "{store}");
+            let logged = "before,imported,on purpose,retired,retired,retracted";
+            assert_eq!(get(current), "on purpose", "{n}");
+            assert_eq!(get(&log), logged, "{n}");
             assert_eq!(
-                get(&log),
-                "before,during,imported,on purpose,retired,retired,retracted",
-                "a dry run"
+                named(store),
+                ("before,import,retracted".to_string(), store.to_string()),
+                "{n}"
             );
+            let actions = "SELECT string_agg(split_part(action, ':', 1), ',' ORDER BY v) \
+                             FROM mentat.repair_tx_order('{store}') JOIN ids ON e = entity";
+            let (listed, live) = if store == "default" {
+                ("excised,excised", "on purpose")
+            } else {
+                ("ambiguous,ambiguous", "before,imported,on purpose")
+            };
+            assert_eq!(get(actions), listed, "{n}");
 
-            for _ in 0..2 {
-                run(repair);
-                assert_eq!(get(current), "on purpose", "{store}");
-                assert_eq!(
-                    get(&log),
-                    "during,imported,on purpose,retired,retired",
-                    "{store}"
-                );
+            run(repair);
+            assert_eq!(get(current), live, "{n}");
+            assert_eq!(get(&log), logged, "{n}: it deletes nothing");
+
+            if store == "default" {
+                run("DROP TABLE ids");
+                continue;
             }
-            let copies = "SELECT count(*)::text FROM {s}.fulltext WHERE text_value = 'before'";
-            assert_eq!(get(copies), "0", "{store}");
-            assert_eq!(
-                get("SELECT string_agg(v, ',' ORDER BY l.id, v) \
-                       FROM mentat.excision_log l JOIN ids ON e = ANY (l.entity_ids) \
-                      WHERE store_name = '{store}'"),
-                "again,before,during,import,retracted,before,retracted",
-                "{store}: the log of the excisions"
-            );
-            let named = "SELECT string_agg(v, ',' ORDER BY v) FROM ids WHERE e = ANY \
-                (mentat._start_rebuild((SELECT store_id FROM mentat.stores WHERE store_name = '{store}')))";
-            assert_eq!(get(named), "during,import", "{store}: in the WARNING");
-            // What it says to do about them.
-            run("SELECT mentat_excise(ARRAY[e], '{store}') FROM ids WHERE v = 'during'");
+            // What the WARNING says to do about them.
+            run("SELECT mentat_excise(array_agg(e), '{store}') FROM ids \
+                  WHERE v IN ('before', 'retracted')");
             run(
-                "SELECT t('{store}', format('[[:db/add %s :x/ssn \"imported\"]]', e)) \
+                "SELECT t('{store}', format('[[:db/add %s {a} \"imported\"]]', e)) \
                    FROM ids WHERE v = 'import'",
             );
             run(repair);
-            assert_eq!(get(current), "imported,on purpose", "{store}");
-            assert!(!get(&log).contains("during"), "{store}");
-            // The table is shared by all tests.
-            run("DELETE FROM mentat.excision_log WHERE store_name IN ('{store}', 'exl_gone')");
-            run("DROP TABLE ids, kept");
+            assert_eq!(get(current), "imported,on purpose", "{n}");
+            assert_eq!(named(store).0, "", "{n}");
+            assert!(!get(&log).contains("before"), "{n}");
+            let copies = "SELECT count(*)::text FROM {s}.fulltext WHERE text_value = 'before'";
+            assert_eq!(get(copies), "0", "{n}");
+            run("DROP TABLE ids");
         }
+    }
+
+    /// A store can have the name of another one that is gone, and the same entity ids. A
+    /// rebuild and a repair neither delete nor hide a fact of it because of the other's
+    /// excisions, and an excision older than the store isn't even named. The log of
+    /// excisions keeps the names that the stores had.
+    #[pg_test]
+    fn a_store_that_took_a_name_keeps_its_facts() {
+        crate::ensure_extension_loaded();
+        for store in ["exn_live", "exn_next"] {
+            Spi::run(&format!(
+                "SELECT create_store('{store}'); \
+                 UPDATE mentat_{store}.partitions SET allow_excision = true; \
+                 SELECT t('{store}', '[{{:db/ident :x/n :db/valueType :db.type/string \
+                                        :db/cardinality :db.cardinality/one}}]'); \
+                 SELECT t('{store}', '[{{:x/n \"retired\"}}]'); \
+                 SELECT t('{store}', '[{{:x/n \"lost\"}}]')"
+            ))
+            .expect(store);
+        }
+        Spi::run(
+            "CREATE TEMP TABLE ids ON COMMIT DROP AS SELECT e, v FROM mentat_exn_next.current_text \
+              WHERE v IN ('retired', 'lost'); \
+             SELECT t('exn_next', format('[[:db/retractEntity %s]]', e)) FROM ids WHERE v = 'retired'; \
+             UPDATE mentat_exn_next.transactions SET tx_instant = tx_instant - interval '1 min'; \
+             SELECT mentat_excise(array_agg(e), 'exn_live') FROM mentat_exn_live.current_text \
+              WHERE v IN ('retired', 'lost'); \
+             SELECT t('exn_next', '[{:x/n \"excised\"}]'); \
+             SELECT mentat_excise(array_agg(e), 'exn_next') FROM mentat_exn_next.current_text \
+              WHERE v = 'excised'; \
+             SELECT drop_store('exn_live'); SELECT rename_store('exn_next', 'exn_live')",
+        )
+        .expect("the store takes the name");
+        let log = "SELECT string_agg(store_name, ',' ORDER BY id) FROM mentat.excision_log \
+                    WHERE store_name LIKE 'exn%'";
+        assert_eq!(text(log), "exn_live,exn_next");
+        let rows = || {
+            text(
+                "SELECT string_agg(v || ' ' || n, ',' ORDER BY v) FROM (SELECT v, count(*) AS n \
+                   FROM mentat_exn_live.datoms_text_new WHERE v IN ('retired', 'lost') GROUP BY v) d",
+            )
+        };
+        let logged = rows();
+        for repair in [
+            "SELECT mentat.rebuild_current_projection(store_id) FROM mentat.stores \
+              WHERE store_name = 'exn_live'",
+            "SELECT mentat.repair_tx_order('exn_live', false, 'log')",
+        ] {
+            Spi::run("DELETE FROM mentat_exn_live.current_text WHERE v = 'lost'").expect("damage");
+            assert_eq!(
+                named("exn_live"),
+                ("lost".to_string(), "exn_live".to_string())
+            );
+            Spi::run(repair).expect(repair);
+            assert_eq!(rows(), logged, "{repair}");
+            let live = text(
+                "SELECT string_agg(v, ',') FROM mentat_exn_live.current_text \
+                  WHERE v IN ('retired', 'lost')",
+            );
+            assert_eq!(live, "lost", "{repair}");
+        }
+        Spi::run(
+            "DELETE FROM mentat_exn_live.current_text WHERE v = 'lost'; \
+             UPDATE mentat.excision_log SET excised_at = excised_at - interval '1 s' \
+              WHERE store_name = 'exn_live'",
+        )
+        .expect("an excision before the store was made");
+        assert_eq!(named("exn_live"), (String::new(), String::new()));
+    }
+
+    /// A rebuild that waited for an open transaction knows what that one wrote on an
+    /// excised entity, and keeps it out of the current state. In a database of its own: this
+    /// has to be committed in the default store.
+    #[pg_test]
+    fn a_rebuild_sees_what_the_writers_it_waited_for_left() {
+        use crate::upgrade_lock_tests::tests::{finish, get, on, setup};
+        const DB: &str = "mentat_exc_wait";
+        if !setup(DB) {
+            return;
+        }
+        get(
+            "up",
+            "t('default', '[{:db/ident :x/n :db/valueType :db.type/long \
+                             :db/cardinality :db.cardinality/one}]')",
+        );
+        on("rd", "BEGIN");
+        get("rd", "t('default', '[{:x/n 7}]')");
+        on(
+            "rd",
+            "INSERT INTO mentat.excision_log (entity_ids) \
+             SELECT ARRAY[e] FROM mentat.current_long WHERE v = 7",
+        );
+        on("rd", "DELETE FROM mentat.current_long WHERE v = 7");
+        Spi::run(
+            "SELECT dblink_send_query('up', 'SELECT mentat.rebuild_current_projection(0)::text')",
+        )
+        .expect("send");
+        let waits = format!(
+            "SELECT count(*)::text FROM pg_locks WHERE NOT granted AND locktype = 'advisory' \
+              AND database = (SELECT oid FROM pg_database WHERE datname = '{DB}')"
+        );
+        for _ in 0..200 {
+            if text(&waits) == "1" {
+                break;
+            }
+            Spi::run("SELECT pg_sleep(0.05)").expect("sleep");
+        }
+        let waited = text(&waits);
+        on("rd", "COMMIT");
+        for _ in 0..2 {
+            Spi::run("SELECT count(*) FROM dblink_get_result('up') AS t(r TEXT)").expect("rebuild");
+        }
+        let left = get(
+            "up",
+            "(SELECT count(*) FROM mentat.current_long WHERE v = 7) || ' ' || \
+             (SELECT count(*) FROM mentat.datoms_long_new WHERE v = 7)",
+        );
+        finish(DB);
+        assert_eq!((waited.as_str(), left.as_str()), ("1", "0 1"));
     }
 }
