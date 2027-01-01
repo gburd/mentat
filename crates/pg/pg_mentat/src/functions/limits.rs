@@ -218,8 +218,10 @@ const BELOW: f64 = 1.0 / 3.0;
 /// Reading whole tables of up to this many rows takes tens of milliseconds.
 const SMALL_TABLE: f64 = 200_000.0;
 
-/// Reading a table of fewer rows again for each row beside it costs little.
-const TINY_TABLE: f64 = 300.0;
+/// Reading a table of fewer pages again for each row beside it costs little.
+/// Not rows: PostgreSQL goes on expecting none in a table that was empty at the
+/// last VACUUM.
+const TINY_TABLE: pg_sys::BlockNumber = 4;
 
 impl Reads {
     /// Whether PostgreSQL would join these tables by guesswork.
@@ -236,13 +238,13 @@ impl Reads {
             let Some(table) = Table::find(&self.schema, table) else {
                 return false;
             };
-            let Some(rows) = table.rows() else {
+            let Some((pages, rows)) = table.size() else {
                 continue;
             };
             largest = largest.max(rows);
             if table.statistics(c"a").is_some() {
                 some_known = true;
-            } else if rows >= TINY_TABLE {
+            } else if pages >= TINY_TABLE {
                 smallest = smallest.min(rows);
             }
         }
@@ -279,25 +281,26 @@ impl Table {
         (id != pg_sys::InvalidOid).then_some(Table(id))
     }
 
-    /// The rows PostgreSQL expects in it, or None if it is empty.
-    fn rows(&self) -> Option<f64> {
+    /// Its pages and the rows PostgreSQL expects in them, or None if it has none.
+    fn size(&self) -> Option<(pg_sys::BlockNumber, f64)> {
         // SAFETY: the query locks the table in the same mode.
         unsafe {
             let table = pg_sys::table_open(self.0, pg_sys::AccessShareLock as _);
             let main = pg_sys::ForkNumber::MAIN_FORKNUM;
-            let (mut pages, mut rows, mut visible) = (0, 0.0, 0.0);
-            let empty = pg_sys::RelationGetNumberOfBlocksInFork(table, main) == 0;
-            if !empty {
+            // PostgreSQL plans a small new table as if it had 10 pages.
+            let (mut assumed, mut rows, mut visible) = (0, 0.0, 0.0);
+            let pages = pg_sys::RelationGetNumberOfBlocksInFork(table, main);
+            if pages > 0 {
                 pg_sys::estimate_rel_size(
                     table,
                     std::ptr::null_mut(),
-                    &mut pages,
+                    &mut assumed,
                     &mut rows,
                     &mut visible,
                 );
             }
             pg_sys::table_close(table, pg_sys::NoLock as _);
-            (!empty).then_some(rows)
+            (pages > 0).then_some((pages, rows))
         }
     }
 
@@ -399,7 +402,7 @@ impl StoreTable<'_> {
             if !known.complete || known.listed.contains(&attr) {
                 return None;
             }
-            let rows = table.rows()?;
+            let (_, rows) = table.size()?;
             let distinct = match known.distinct {
                 share if share < 0.0 => -share * rows,
                 n => n,
@@ -416,7 +419,10 @@ impl StoreTable<'_> {
             let table = self.table()?;
             let known = table.statistics(c"tx")?;
             let later = known.listed.iter().any(|known| *known > tx);
-            (!later).then(|| table.rows()).flatten().map(|n| n * BELOW)
+            (!later)
+                .then(|| table.size())
+                .flatten()
+                .map(|(_, n)| n * BELOW)
         };
         average().is_some_and(|average| self.has_many(&format!("tx > {tx}"), average))
     }

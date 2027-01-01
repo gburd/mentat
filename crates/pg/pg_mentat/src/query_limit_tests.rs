@@ -476,10 +476,15 @@ mod tests {
         rows("current_text", 1_000_000);
         now([false, true, true], "one unknown, both large");
         rows("current_long", 1500);
-        rows("current_text", 100);
-        assert!(nested(&one, "{}"), "the unknown one is tiny");
+        // It was empty at the last VACUUM.
+        rows("current_text", 0);
+        now([false, false, false], "one unknown, expected empty");
         Spi::run("ANALYZE mentat_ql_s.current_text").expect("analyze");
         assert!(nested(&one, "{}"), "both known");
+        schema(&[("n/ok", "boolean")]);
+        entities(1500..1550, |i| format!(":o/a {i} :n/ok true"));
+        let tiny = "[:find ?e . :where [?e :o/a 7] [?e :n/ok ?t]]";
+        assert!(nested(tiny, "{}"), "the unknown one is tiny");
     }
 
     /// A session does not keep the plan of a query that it made while the store
