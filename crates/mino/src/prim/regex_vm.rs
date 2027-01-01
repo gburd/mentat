@@ -12,18 +12,13 @@ use crate::error::Throw;
 use crate::eval::Interp;
 use crate::prim::regex::Spans;
 use regex_automata::nfa::thompson::{State, NFA};
-use regex_automata::util::prefilter::Prefilter;
 use regex_automata::util::primitives::StateID;
-use regex_automata::util::syntax;
-use regex_automata::MatchKind;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::time::Instant;
 
 pub struct Vm {
     nfa: NFA,
-    /// Finds where a match can start, if the pattern starts with certain texts.
-    prefilter: Option<Prefilter>,
     /// Kept for the next search.
     threads: RefCell<Threads>,
 }
@@ -38,7 +33,7 @@ struct Threads {
     todo: Vec<Todo>,
     /// The slots of the thread that `follow` is working on.
     slots: Vec<usize>,
-    /// The states looked at since the last bill, and the slots copied, 16 as one.
+    /// The states looked at since the last bill.
     work: usize,
 }
 
@@ -64,10 +59,8 @@ const PIECE: usize = 1 << 17;
 impl Vm {
     /// `None` if the `regex` crate doesn't take the pattern.
     pub fn new(plain: &str) -> Option<Vm> {
-        let hir = syntax::parse(plain).ok()?;
-        let nfa = NFA::compiler().build_from_hir(&hir).ok()?;
+        let nfa = NFA::new(plain).ok()?;
         Some(Vm {
-            prefilter: Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir),
             threads: RefCell::new(Threads {
                 reached: vec![0; nfa.states().len()],
                 ..Threads::default()
@@ -76,45 +69,23 @@ impl Vm {
         })
     }
 
-    /// Where the first match in `text[range]` is, with its groups if `groups`. If
-    /// `anchored`, it has to begin where the range does.
-    pub fn find(
-        &self,
-        it: &mut Interp,
-        text: &str,
-        range: Range<usize>,
-        anchored: bool,
-        groups: bool,
-    ) -> Result<Spans, Throw> {
-        let anchored = anchored || self.nfa.is_always_start_anchored();
+    /// Where the first match in `text[range]` is, with its groups.
+    pub fn find(&self, it: &mut Interp, text: &str, range: Range<usize>) -> Result<Spans, Throw> {
         let threads = &mut *self.threads.borrow_mut();
-        let width = match groups {
-            true => self.nfa.group_info().slot_len(),
-            false => 2,
-        };
+        let width = self.nfa.group_info().slot_len();
         threads.start(width);
-        let prefilter = self.prefilter.as_ref().filter(|_| !anchored);
         let bytes = text.as_bytes();
         let mut found = None;
         let mut clock = Instant::now();
         let mut at = range.start;
         loop {
-            if threads.now.states.is_empty() {
-                if found.is_some() || anchored && at > range.start {
-                    break;
-                }
-                if let Some(prefilter) = prefilter {
-                    let Some(next) = prefilter.find(bytes, (at..range.end).into()) else {
-                        break;
-                    };
-                    at = next.start;
-                    threads.step += 1;
-                }
+            if threads.now.states.is_empty() && found.is_some() {
+                break;
             }
             // A match can begin here if none began before. It is less preferred
-            // than any that did, so its thread comes last.
-            let begins = at == range.start || !anchored && text.is_char_boundary(at);
-            if found.is_none() && begins {
+            // than any that did, so its thread comes last. This can be inside a
+            // character, but no assertion holds there and no character begins there.
+            if found.is_none() {
                 threads.slots.fill(NONE);
                 self.follow(threads, bytes, at, self.nfa.start_anchored());
                 // `follow` is for the next position everywhere else.
@@ -211,7 +182,6 @@ impl Vm {
                     _ => {
                         list.states.push(state);
                         list.slots.extend_from_slice(slots);
-                        *work += slots.len() / 16;
                         break;
                     }
                 };
@@ -252,5 +222,32 @@ impl List {
     fn append(&mut self, other: &mut List) {
         self.states.append(&mut other.states);
         self.slots.append(&mut other.slots);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Vm;
+    use crate::eval::Interp;
+
+    /// The host's hook can run while the search goes through a large pattern, however
+    /// short the text is, and the end of a search is charged as well.
+    #[test]
+    fn a_search_is_charged_as_it_goes() {
+        let mut it = Interp::new();
+        it.limits.steps = Some(u64::MAX);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = calls.clone();
+        it.check_hook = Some(Box::new(move || {
+            counter.set(counter.get() + 1);
+            Ok(())
+        }));
+        let vm = Vm::new(&format!("(?:{}.)*Z", "(?:|)".repeat(10_000))).unwrap();
+        vm.find(&mut it, &"a".repeat(200), 0..200).ok().unwrap();
+        assert!(calls.get() > 5, "{}", calls.get());
+        let steps = it.steps;
+        let vm = Vm::new("(?:a|b)*c").unwrap();
+        vm.find(&mut it, &"ab".repeat(1000), 0..2000).ok().unwrap();
+        assert!(it.steps > steps);
     }
 }

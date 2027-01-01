@@ -146,17 +146,17 @@ fn compile_source(it: &mut Interp, source: String, ctx: &str) -> Result<Rc<Compi
 
 fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<Compiled, Throw> {
     // Parsing takes memory in proportion to the source.
-    work::afford(1000 * source.len() as u64, 0)?;
     if 200 * source.len() as u64 > heap {
         return Err(too_large(ctx));
     }
     let start = Instant::now();
-    let tree = Expr::parse_tree(&source).map_err(|_| invalid(ctx))?;
-    let cost = Cost::new(&source, &tree.expr, tree.contains_subroutines);
-    drop(tree);
+    let cost = Expr::parse_tree(&source).map(|tree| Cost::new(&source, &tree.expr));
+    it.charge_time(start.elapsed())?;
+    let cost = cost.map_err(|_| invalid(ctx))?;
     if cost.memory > heap {
         return Err(too_large(ctx));
     }
+    let start = Instant::now();
     let engine = build(&source, &cost, ctx);
     it.charge_time(start.elapsed())?;
     Ok(Compiled {
@@ -177,17 +177,17 @@ fn build(source: &str, cost: &Cost, ctx: &str) -> Result<Engine, Throw> {
             Err(_) => Err(invalid(ctx)),
         };
     }
-    let branches = cost.branches(LONGEST_PASS);
-    if branches == 0 || cost.comparing() > LONGEST_PASS {
+    if cost.comparing() > LONGEST_PASS {
         return Err(too_slow(ctx));
     }
     let regex = fancy_regex::RegexBuilder::new(source)
         .optimize(cost.optimize)
-        .max_prog_size(cost.instructions)
+        // Calls are compiled in place, and that can double the size again and again.
+        .max_prog_size(10_000)
         // Its default, 2 MB, if that isn't too much for all of them.
         .delegate_dfa_size_limit((2 << 20).min((32 << 20) / cost.parts.max(1) as usize))
         // Its default, a million, if that isn't too many.
-        .backtrack_limit(branches.min(1_000_000))
+        .backtrack_limit(cost.branches(LONGEST_PASS).min(1_000_000))
         .build();
     match regex {
         Ok(regex) => Ok(Engine::Backtracking(regex)),
@@ -242,18 +242,18 @@ pub fn find<'t>(
     groups: bool,
     ctx: &str,
 ) -> Result<Option<Found<'t>>, Throw> {
-    let limited = it.limits.steps.is_some() || it.check_hook.is_some();
     let range = from..text.len();
     let spans = match &re.engine {
         Engine::Plain(regex) => {
             let groups = groups && re.cost.groups() > 0 || re.cost.hoisted;
-            if !limited || re.cost.pass(range.len()) <= work::ONE_OPERATION {
+            if re.cost.pass(range.len()) <= work::ONE_OPERATION {
                 pass(it, re, regex, text, range, groups)?
             } else {
                 long_pass(it, re, regex, text, from, groups, ctx)?
             }
         }
         Engine::Backtracking(regex) => {
+            let limited = it.limits.steps.is_some() || it.check_hook.is_some();
             let step = re.cost.step(range.len());
             if limited && step > LONGEST_PASS {
                 return Err(too_slow(ctx));
@@ -341,8 +341,8 @@ fn long_pass(
     let vm = re.vm.get_or_init(|| Vm::new(plain));
     it.charge_time(start.elapsed())?;
     let vm = vm.as_ref().ok_or_else(|| invalid(ctx))?;
-    let mut spans = vm.find(it, text, range, found.is_ok(), groups)?;
-    if let (Some(spans), true) = (&mut spans, groups) {
+    let mut spans = vm.find(it, text, range)?;
+    if let Some(spans) = &mut spans {
         spans.resize(re.cost.groups() + 1, None);
     }
     Ok(spans)
@@ -467,13 +467,9 @@ struct Scanner {
 /// the pattern has a word boundary.
 struct Unsupported;
 
-/// The bytes that the states of each DFA of a [`Scanner`] may take.
-const SCANNER_CACHE: usize = 1 << 20;
-
 impl Scanner {
     fn new(plain: &str) -> Option<Scanner> {
         let config = dfa::DFA::config()
-            .cache_capacity(SCANNER_CACHE)
             .skip_cache_capacity_check(true)
             .unicode_word_boundary(true);
         let regex = lazy::Regex::builder().dfa(config).build(plain).ok()?;
@@ -514,11 +510,10 @@ impl Scanner {
             piece,
         }
         .last_match(it, from, end, true)?;
-        let start = match starts {
-            Ok(start) => start.unwrap_or(end),
-            Err(Unsupported) => return Ok(Err(Unsupported)),
-        };
-        Ok(Ok(Some((start, end))))
+        Ok(match starts {
+            Ok(Some(start)) => Ok(Some((start, end))),
+            _ => Err(Unsupported),
+        })
     }
 }
 
@@ -1010,21 +1005,15 @@ mod tests {
                         }
                     }
                     let vm = super::Vm::new(re.cost.plain.as_ref().unwrap()).unwrap();
-                    for (range, anchored) in [
-                        (Some((from, end)), false),
-                        // Again, with the threads of the last search left behind.
-                        (Some((from, end)), false),
-                        (bounds, true),
-                    ] {
+                    // Twice, to have the threads of a search left behind, and then only
+                    // over the match.
+                    for range in [Some((from, end)), Some((from, end)), bounds] {
                         let Some((start, end)) = range else { continue };
-                        let mut found = vm.find(&mut it, &text, start..end, anchored, true);
+                        let mut found = vm.find(&mut it, &text, start..end);
                         if let Ok(Some(spans)) = &mut found {
                             spans.resize(re.cost.groups() + 1, None);
                         }
                         assert_eq!(found.ok().unwrap(), right, "{}", context());
-                        let found = vm.find(&mut it, &text, start..end, anchored, false);
-                        let found = found.ok().unwrap().map(|spans| spans[0].unwrap());
-                        assert_eq!(found, bounds, "{}", context());
                     }
                 }
                 Engine::Backtracking(regex) => {
@@ -1044,6 +1033,71 @@ mod tests {
     fn a_group_that_never_runs_is_nil() {
         assert_eq!(ev(r#"(re-find #"(a)(b){0}" "ab")"#), r#"["a" "a" nil]"#);
         assert_eq!(ev(r#"(re-find #"(b){0}a(?=b)" "ab")"#), r#"["a" nil]"#);
+    }
+
+    /// An interpreter keeps a few patterns compiled, and only as much of them, with
+    /// what they need to run again, as fits in its heap limit.
+    #[test]
+    fn few_patterns_stay_compiled() {
+        let mut it = Interp::new();
+        for i in 0..20 {
+            it.eval_str(&format!("(re-find #\"a{i}\" \"a\")")).unwrap();
+        }
+        assert_eq!(it.regexes.0.len(), super::CACHED);
+        it.limits.heap_bytes = Some(64 << 20);
+        // Each of these takes 36 MB by estimate.
+        for i in 0..3 {
+            it.eval_str(&format!("(re-find #\"\\w{{200}}{i}\" \"a\")"))
+                .unwrap();
+        }
+        assert_eq!(it.regexes.0.len(), 1);
+        // The stack of the first one stays for the next time.
+        let text = "(apply str (repeat 400000 \"a\"))";
+        for i in 0..2 {
+            it.eval_str(&format!("(re-find #\"(?:(?=a)(a)){{1,}}{i}?\" {text})"))
+                .unwrap();
+        }
+        assert_eq!(it.regexes.0.len(), 1);
+    }
+
+    /// A DFA is used for the largest patterns too: without one, a long text takes a
+    /// hundred times as long.
+    #[test]
+    fn a_large_pattern_has_a_scanner() {
+        assert!(super::Scanner::new(r"\w{50}\W{50}Z").is_some());
+    }
+
+    /// The host's hook can run while the DFAs of a scanner work out new states,
+    /// which takes long for a large pattern.
+    #[test]
+    fn a_scan_is_charged_as_it_goes() {
+        let mut it = Interp::new();
+        it.limits.steps = Some(u64::MAX);
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counter = calls.clone();
+        it.check_hook = Some(Box::new(move || {
+            counter.set(counter.get() + 1);
+            Ok(())
+        }));
+        let source = r"^(?i)(?:\pL{1,100})*$".to_string();
+        let re = super::compile_source(&mut it, source, "test").ok().unwrap();
+        let scanner = super::Scanner::new(re.cost.plain.as_ref().unwrap()).unwrap();
+        let text = "𐐷".repeat(1000);
+        calls.set(0);
+        let found = scanner.find(&mut it, &text, 0, re.cost.new_state());
+        assert_eq!(found.ok().unwrap().ok().unwrap(), Some((0, 4000)));
+        assert!(calls.get() > 10, "{}", calls.get());
+    }
+
+    /// Without limits or a hook there is nothing to wait for, and no pattern is
+    /// refused.
+    #[test]
+    fn a_slow_pattern_runs_without_limits() {
+        let src = "(re-find #\"^(?=(?:a{1,50}){1,50}b*c)a\" (apply str (repeat 1000000 \"b\")))";
+        assert_eq!(ev(src), "nil");
+        let mut it = Interp::new();
+        it.limits.steps = Some(u64::MAX);
+        assert!(it.eval_str(src).is_err());
     }
 
     /// Repeats that backtrack: each group is what it matched last, and a
@@ -1140,6 +1194,10 @@ mod tests {
         assert_eq!(
             ev("(clojure.string/split \"abc\" #\"\" 2)"),
             "[\"a\" \"bc\"]"
+        );
+        assert_eq!(
+            ev("(clojure.string/split \"aBcD\" #\"(?=[A-Z])\")"),
+            "[\"a\" \"Bc\" \"D\"]"
         );
         assert_eq!(
             ev("(clojure.string/split \"abc\" #\"x*y?\")"),

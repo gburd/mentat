@@ -17,9 +17,9 @@ const LARGE_CLASS: u64 = 350;
 /// place and by recursion.
 const MAX_CALLS: usize = 50;
 
-/// The most groups inside each other, and in all, that `fancy-regex` copies for
-/// references to them. See [`Copies`].
-const MAX_COPIES: (usize, usize) = (19, 1024);
+/// The most groups inside each other that `fancy-regex` copies for references to
+/// them. See [`Copies`].
+const MAX_COPIES: usize = 19;
 
 pub struct Cost {
     /// The pattern in the syntax of the `regex` crate, if it is plain.
@@ -30,16 +30,13 @@ pub struct Cost {
     pub memory: u64,
     /// Whether `fancy-regex` may rewrite it first.
     pub optimize: bool,
-    /// The most instructions that it may have for `fancy-regex`.
-    pub instructions: usize,
     /// The pieces that `fancy-regex` hands to the `regex` crate.
     pub parts: u64,
     whole: Piece,
 }
 
 impl Cost {
-    /// `calls` is whether the pattern calls some of its groups.
-    pub fn new(source: &str, expr: &Expr, calls: bool) -> Cost {
+    pub fn new(source: &str, expr: &Expr) -> Cost {
         let mut groups = Groups::new(expr);
         let mut plain = String::new();
         let mut whole = Piece::of(expr, &mut groups);
@@ -59,7 +56,7 @@ impl Cost {
         let mut memory = whole.states.saturating_mul(500 + 32 * whole.groups);
         if !whole.plain {
             let mut copies = Copies::default();
-            copies.count(expr, &groups.called);
+            copies.count(expr, &groups.called, 0);
             memory = memory.saturating_add(300 * copies.nodes);
             // They take up to five times as much while they run.
             memory = memory.saturating_add(whole.parts.saturating_mul(1 << 16));
@@ -76,9 +73,8 @@ impl Cost {
         Cost {
             plain: whole.plain.then_some(plain),
             hoisted: hoisted.is_some(),
-            memory: memory.saturating_add(200 * source.len() as u64),
+            memory,
             optimize: source.len() <= 4096 && !expr.has_descendant_or_self(not_for),
-            instructions: if calls { 1000 } else { 10_000 },
             parts: whole.parts,
             whole,
         }
@@ -113,10 +109,7 @@ impl Cost {
         let far = self.whole.far.saturating_mul(bytes as u64);
         // No further than the end of a short text.
         let near = self.whole.near.min(self.pass(2 * bytes + 8));
-        // The end of an atomic group looks for each position saved in it among
-        // those that it has seen.
-        let cut = (self.stack(bytes) / 16).saturating_mul(self.whole.looped / 2);
-        far.max(near).max(cut).saturating_add(self.unseen())
+        far.max(near)
     }
 
     /// The nanoseconds for all steps that don't look at the text. To save a
@@ -264,21 +257,17 @@ impl Piece {
         for expr in exprs {
             if let Expr::Literal { val, casei } = expr {
                 text.push_str(val);
-                any_case = *casei;
+                any_case |= *casei;
             }
         }
         // The other case of a character can take more bytes.
         let states = text.len() as u64 * if any_case { 4 } else { 1 };
-        // All places in it that a pass is at have the same byte before them, apart
-        // from the first.
-        let positions = if any_case && !text.is_ascii() {
-            text.len()
-        } else {
-            let mut bytes = text.to_ascii_lowercase().into_bytes();
-            bytes.sort_unstable();
-            let most = bytes.chunk_by(|a, b| a == b).map(<[u8]>::len).max();
-            text.len().min(1 + most.unwrap_or(0))
-        };
+        // All places in it that a pass is at have the same byte before them, in any
+        // case, apart from the first.
+        let mut bytes = text.to_uppercase().to_lowercase().into_bytes();
+        bytes.sort_unstable();
+        let most = bytes.chunk_by(|a, b| a == b).map(<[u8]>::len).max();
+        let positions = text.len().min(1 + most.unwrap_or(0));
         Piece {
             steps: text.chars().count() as u64,
             ..Piece::leaf(positions, 4 * text.len(), states)
@@ -318,21 +307,15 @@ impl Piece {
             Expr::Literal { .. } => Piece::literal(std::slice::from_ref(expr)),
             Expr::Concat(exprs) => {
                 // The parser makes a literal of each character.
-                let run = |a: &Expr, b: &Expr| match (a, b) {
-                    (Expr::Literal { casei: a, .. }, Expr::Literal { casei: b, .. }) => a == b,
-                    _ => false,
-                };
-                let pieces = exprs.chunk_by(run).map(|exprs| match exprs {
-                    [Expr::Literal { .. }, ..] => Piece::literal(exprs),
-                    _ => Piece::of(&exprs[0], groups),
-                });
-                let mut all = Piece::all(pieces, true);
-                // `fancy-regex` can turn `X+Y?X+` into `X+(?:YX+|X)`.
-                if three_repeats(exprs).next().is_some() {
-                    all.far = all.far.saturating_mul(2);
-                    all.near = all.near.saturating_mul(2);
-                }
-                all
+                let literal = |expr: &Expr| matches!(expr, Expr::Literal { .. });
+                let pieces =
+                    exprs
+                        .chunk_by(|a, b| literal(a) && literal(b))
+                        .map(|exprs| match exprs {
+                            [Expr::Literal { .. }, ..] => Piece::literal(exprs),
+                            _ => Piece::of(&exprs[0], groups),
+                        });
+                Piece::all(pieces, true)
             }
             Expr::Alt(alternatives) => {
                 let (mut looks, mut empty) = (true, false);
@@ -368,15 +351,13 @@ impl Piece {
             }
             Expr::SubroutineCall(group) => groups.call(*group),
             // A group that hasn't matched, or the wrong place, makes these fail
-            // at once. Comparing in another case takes as long as a few positions. A
-            // group that refers to itself saves two positions more.
+            // at once. Comparing in another case takes as long as a few positions.
             Expr::Backref { .. }
             | Expr::KeepOut
             | Expr::ContinueFromPreviousMatchEnd
             | Expr::BackrefExistsCondition { .. }
             | Expr::BacktrackingControlVerb(_) => Piece {
                 far: 260,
-                saves: 2,
                 fails_unseen: true,
                 ..ANY_LENGTH
             },
@@ -474,14 +455,9 @@ impl Piece {
             self.saves = self.saves.saturating_add(2).saturating_mul(times);
         }
         self.empty |= lo == 0;
-        // It looks each time around. If not, an endless one ends when a time
-        // around takes no text, and that is one more than it needs.
-        let unseen = if self.looks {
-            2
-        } else {
-            times.saturating_add(1)
-        };
-        self.steps = self.steps.saturating_add(2).saturating_mul(unseen);
+        // Once is enough for the steps: it looks at the text each time around, or
+        // else the positions that it saves count for more.
+        self.steps = self.steps.saturating_add(2);
         self.looks &= lo > 0;
         self.node(2)
     }
@@ -502,13 +478,11 @@ fn needs_backtracking(a: &Assertion) -> bool {
 #[derive(Default)]
 struct Copies {
     nodes: u64,
-    references: usize,
-    /// The groups that this is in the place of.
-    inside: Vec<usize>,
 }
 
 impl Copies {
-    fn count(&mut self, expr: &Expr, groups: &[&Expr]) {
+    /// Add the copy of `expr`, which is inside `depth` references.
+    fn count(&mut self, expr: &Expr, groups: &[&Expr], depth: usize) {
         // That is 5 GB: more than any limit allows.
         if self.nodes > 1 << 24 {
             return;
@@ -518,17 +492,12 @@ impl Copies {
             _ => 1,
         };
         if let Expr::Backref { group, .. } | Expr::SubroutineCall(group) = expr {
-            let (deepest, most) = MAX_COPIES;
-            let copied = self.inside.len() < deepest && self.references < most;
-            if copied && *group < groups.len() && !self.inside.contains(group) {
-                self.references += 1;
-                self.inside.push(*group);
-                self.count(groups[*group], groups);
-                self.inside.pop();
+            if depth < MAX_COPIES && *group < groups.len() {
+                self.count(groups[*group], groups, depth + 1);
             }
         }
         expr.children_iter()
-            .for_each(|child| self.count(child, groups));
+            .for_each(|child| self.count(child, groups, depth));
     }
 }
 
@@ -583,9 +552,37 @@ impl<'a> Groups<'a> {
         let mut piece = Piece::of(self.called[group], self).node(4);
         self.depth -= 1;
         piece.plain = false;
-        piece.far = piece.far.max(piece.pass().saturating_mul(2));
         piece.groups = 0;
         self.known[group] = Some(piece);
         piece
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cost;
+    use fancy_regex::Expr;
+
+    /// The estimate for a pass isn't below what the slowest engine of the `regex`
+    /// crate was measured to take for each byte of the worst text.
+    #[test]
+    fn a_pass_is_not_underestimated() {
+        let many = |piece: &str, n| format!("(?:{}.)*b", piece.repeat(n));
+        let deep = |n| format!("{}a{}b", "(?:".repeat(n), ")*".repeat(n));
+        for (pattern, nanoseconds) in [
+            (many("(?:|)", 200), 1173),
+            (many("()", 200), 2269),
+            (many("(|)", 200), 3559),
+            (many(r"(?:\b|\B)", 200), 7473),
+            (deep(20), 236),
+            (format!(".*{}b", "ab".repeat(200)), 1459),
+            (format!("(?i).*{}b", "kK\u{212a}".repeat(200)), 4282),
+            (many("(a)?", 200), 18_106),
+            ("(?:a{1,50}){1,60}b".into(), 32_224),
+        ] {
+            let tree = Expr::parse_tree(&pattern).unwrap();
+            let pass = Cost::new(&pattern, &tree.expr).pass(1);
+            assert!(pass >= nanoseconds, "{pattern}: {pass}");
+        }
     }
 }
