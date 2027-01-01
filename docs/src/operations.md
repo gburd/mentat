@@ -830,9 +830,10 @@ This section describes the scripts of the packages up to 1.22.0. With the 1.23.0
 package, an update from 1.18.0 or earlier takes another script, 1.18.0 to 1.22.0, that
 does the same with two differences: it gets its locks beside steady writers
 ([section 10](#10-upgrading-to-1230)), and of excised entities it
-[deletes only what it can prove](#entities-excised-before-1190).
+[deletes only what it can prove](#entities-excised-before-1190). It is the one you get from
+`ALTER EXTENSION pg_mentat UPDATE` with no version. `TO '1.19.1'` still runs the old script.
 
-Update from 1.18.0 to 1.19.1 or later, not to 1.19.0:
+With a package up to 1.22.0, update from 1.18.0 to 1.19.1 or later, not to 1.19.0:
 `ALTER EXTENSION pg_mentat UPDATE` with no version (or `TO '1.19.1'`). The
 1.18.0 to 1.19.0 script takes its locks one at a time, as each step needs
 them; a `t()` or query that starts while it runs can deadlock with it, and
@@ -961,7 +962,7 @@ SELECT t('acme', '[{:db/ident :color/red}]');
 The ident then names the entity that has it by its `:db/ident` datom. What was written to
 the entity to which 1.18.0 had moved the ident is still there. To merge the two, insert the
 rows from a backup of `mentat_acme.idents` made before the update instead, and run
-`mentat.repair_moved_idents('acme')`.
+`SELECT mentat.repair_moved_idents('acme', false)`. Without the `false` it is a dry run.
 
 ## 10. Upgrading to 1.23.0
 
