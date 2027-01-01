@@ -185,7 +185,7 @@ With a few branches, each combination of them becomes a query of its own, which 
 (or-join [?e ?n] (and [?e :person/name ?n] [?e :person/age 30] [(!= ?n "Bob")]) ...)
 ```
 
-`not`s can be up to 50 deep inside each other.  A query with only one `or` is never refused, so if its branches use outside variables, many `not`s beside it can still need much memory: 100 branches beside 100 `not`s take about 2 GB to plan.
+`not`s can be up to 50 deep inside each other.  A query with only one `or` is never refused, so if its branches use outside variables, it can still need much memory to plan: about 2 GB with 100 branches beside 100 `not`s, and 5 GB beside 50 patterns with a variable or `_` as the attribute.
 
 ### OR-JOIN
 
