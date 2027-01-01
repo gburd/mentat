@@ -992,6 +992,43 @@ rows from a backup of `mentat_acme.idents` made before the update instead, and r
 
 ## 10. Upgrading to 1.23.0
 
+**If you have subscriptions or `on_write` views, check their queries first.** 1.23.0 reports
+mistakes that 1.22.0 passed over, such as an attribute that the store doesn't have in a `not`
+or a rule, or a variable of a `not-join` that nothing binds. Every write to the store runs
+these queries, so it fails from the moment the new library is loaded. To find them, install
+the new package, leave your application connected, and run this in a new session. It changes
+nothing, and the sessions that are open go on with the old library:
+
+```sql
+CREATE FUNCTION pg_temp.query_error(store text, query text) RETURNS text LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM public.mentat_explain_store(store, query, '{}');
+  RETURN NULL;
+EXCEPTION WHEN OTHERS THEN
+  RETURN SQLERRM;
+END $$;
+SELECT * FROM (
+  SELECT kind, store_name, name, pg_temp.query_error(store_name, query) AS error
+  FROM (SELECT refresh_policy || ' view' AS kind, store_name, view_name AS name, datalog_query AS query
+        FROM mentat.materialized_views
+        UNION ALL
+        SELECT 'subscription', store_name, name, query FROM mentat.subscriptions) AS q
+) AS checked
+WHERE error IS NOT NULL;
+```
+
+Each row names one and its error. Remove it with `SELECT drop_matview('<store>', '<name>')` or
+`SELECT unsubscribe('<store>', '<name>')`, and make it again with a corrected query. If
+pg_mentat is in `shared_preload_libraries`, no session has the new library before the restart:
+run the check on a restored copy of the database.
+
+**If you come from 1.18.0 or earlier and ever excised data**, read
+[Entities excised before 1.19.0](#entities-excised-before-1190) first. You have to stop the
+writers.
+
+**Replicas** whose clients read `mentat.edn` columns need the new library before the primary
+writes with it: 1.22.0 can't read such rows.
+
 A session keeps the library it has loaded until it ends, also when the file on disk is a
 new one. The library of 1.22.0 and before draws transaction ids too early, so two
 sessions that have it can write history out of order
@@ -1007,6 +1044,8 @@ fails:
 3. Run `ALTER EXTENSION pg_mentat UPDATE`.
 4. If you have subscriptions or `on_write` views, run
    `SELECT mentat.restore_triggers();` ([SQL functions](sql-functions.md)).
+5. Run `ANALYZE` if the store is small: autovacuum analyzes a table of current values only
+   after 10,000 changes.
 
 **A session that still has the old library after the update** can read, and every
 function that writes fails there with SQLSTATE 42883 and PostgreSQL's own message:

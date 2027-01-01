@@ -6,6 +6,341 @@ PostgreSQL extension, which share one front-end) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [1.23.0] - security fixes, correct history, and right answers from every engine
+
+This release fixes what a review of the whole project found.  Several of the
+security problems affect the released PostgreSQL packages, so update soon.
+
+### Upgrading
+
+The manual has the details: [Upgrading to 1.23.0](docs/src/operations.md#10-upgrading-to-1230).
+
+- pg_mentat: in this order, no write fails.  Install the package, reconnect every
+  session (or restart the server if pg_mentat is in `shared_preload_libraries`),
+  run `ALTER EXTENSION pg_mentat UPDATE` in a new session, then
+  `SELECT mentat.restore_triggers()` if you have subscriptions or `on_write` views.
+  A session that still has the old library after that can read, but its writes fail
+  until it reconnects.
+- Subscriptions and `on_write` views whose query is an error now make every write to
+  their store fail as soon as the new library is loaded.  The manual has a query that
+  finds them before you reconnect.
+- If you come from 1.18.0 or earlier and ever used `mentat_excise`, stop the writers
+  from before you install the package until the update is done.  The update also
+  deletes what the old `mentat_excise` left behind.  Read
+  [what it deletes and keeps](docs/src/operations.md#entities-excised-before-1190) first.
+- Read the WARNINGs of the update.  They name views and indexes that used functions of
+  other roles, and entities that need a look.
+- There is no way back to 1.22.0 except a backup.  Replicas that read `mentat.edn`
+  columns need the new library before the primary writes with it.
+- Run `ANALYZE` once on a small store.  Autovacuum analyzes a table of current values
+  only after 10,000 changes.
+- mentatd: update the extension first.  mentatd 1.23 refuses to work with an older one.
+- Docker: the image of the root `Dockerfile` needs `POSTGRES_PASSWORD` now.  A data
+  directory that the old image made still lets everybody in: change `trust` to
+  `scram-sha-256` in the last line of its `pg_hba.conf`, and set a password.
+- Rust: code that uses `Store::sqlite_ref`, `sqlite_mut`, or `dismantle` moves to
+  rusqlite 0.44.  See "Rust API" below.
+
+The PostgreSQL minimums of 1.21.0 (the November 2026 minor releases) still apply.
+
+### Security
+
+PostgreSQL, released packages included:
+
+- pg_mentat's SQL called PostgreSQL's functions and operators without their schema.  A
+  role that may create objects in a schema on a caller's `search_path` could add one
+  that fits better, and whoever used mentat ran it with their own rights, a superuser
+  included.  In databases from before PostgreSQL 15 every role may do that in `public`.
+  All SQL names the schema now, and the update takes such functions out of existing
+  views and indexes and names them.  Until you update, run
+  `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` in each database.
+- `mentat.retract_entity()`, `mentat.batch()`, and `mentat.jsonb_to_edn()` could turn a
+  stored or given string into transaction data, which then ran with the caller's rights.
+- A query that computes a variable from itself, such as `[(+ ?w 1) ?w]`, ran for ever.
+  A chain of functions that each use the one before twice doubled the SQL with every
+  step.  Reading a number with 4 million digits took 40 s.  No timeout, cancel, or
+  `pg_terminate_backend` stopped any of these.  Numbers have at most 10,000 characters
+  now.
+- `edn_pretty` of a very long list overflowed the stack, which restarts the server.
+- `mentat.create_turbovec_index()` put its `ops` argument into DDL as given.
+- `mentat_excise` could miss what an open transaction was writing on the entity and
+  still report success.  It waits for the store's open transactions now.  The manual
+  has a query for [excised entities that still have data](docs/src/operations.md#excised-entities-that-the-log-still-has).
+
+Scripts and transaction functions (the SQLite and DuckDB extensions, Rust with the `mino`
+feature, and pg_mentat built with `--features script`; the released PostgreSQL packages
+have no scripts):
+
+- A string argument of a transaction function could run as code.
+- `(mentat.store/open "<path>")` opened any mentat store that the process could read, and
+  created missing files, also from a transaction function during an ordinary `edn_t`.
+- A lookup ref by an attribute that isn't unique, or with a variable as its value, named
+  an entity that the writer couldn't name.
+- One call could run and allocate without regard to the step, memory, and time limits:
+  big integers, data with shared structure, large sets, regexes.
+- Ending a session in the middle of a script restarted the PostgreSQL server.  Deeply
+  nested data and some regexes crashed the process.
+
+mentatd and Docker:
+
+- `/ws` needs the API key, like every other route.
+- Requests with an `Origin` header are refused unless `allowed_origins` lists the origin,
+  so a web page can't use a visitor's mentatd.
+- `sslmode` and `sslrootcert` in the connection string work.  mentatd always connected
+  in clear text.
+- The log no longer shows a password given as `password=...`.
+- Everybody who reached port 5432 of the root `Dockerfile`'s image was superuser,
+  whatever `POSTGRES_PASSWORD` said.  The Compose file opened PostgreSQL, Prometheus,
+  Grafana, and the exporter to the network with default passwords.  It binds them to
+  127.0.0.1 now (`PG_BIND`, `MENTATD_BIND`, and `MONITORING_BIND` change that).
+
+All: serde_json 1.0.158 (RUSTSEC-2026-0649, -0650, and -0659).
+
+### Fixed: SQLite gave wrong results with more than ten texts or keywords
+
+In 0.14.0 to 1.22.0, a query of the SQLite engine, its extension, the CLI, or the C API
+with eleven or more such values could miss rows, or pair values that don't belong
+together, without an error.
+
+Count the values written in the query and those given as `:in` inputs together.  Each
+different text, uuid, and `#bytes` value counts once, also the patterns of `like` and the
+words of `fulltext`.  A keyword counts every time it is used as a value.  Numbers,
+booleans, instants, and entity ids never count.  Typical cases are pairs of texts
+(`:in [[?first ?last]]`), and a list of ten texts plus one more.  A single list
+(`:in [?name ...]`) and no other text was right.
+
+Stored data isn't changed by the bug, but a program that transacts what it has queried can
+have written wrong values.  In older releases, split the query.  PostgreSQL and DuckDB
+aren't affected.
+
+### Fixed: PostgreSQL, transactions and history
+
+- Transaction ids follow the order of the changes to each fact.  Two sessions that took
+  turns on one value could log them the wrong way round, so `asOf` showed replaced
+  values (#412).  The new `mentat.repair_tx_order()` repairs such history.
+- A transaction reads what it decides by under its locks: lookup refs, upserts, and the
+  values that `:db/retractEntity` retracts.  One that calls a transaction function has
+  the store to itself, so no update is lost (#410).
+- `mentat.rebuild_current_projection` and `mentat.verify_current_projection` read the
+  store they are given, not always the default one.  The rebuild changes only what the
+  log proves, and names what it deletes and what it can't settle.
+- The update from 1.18.0 or earlier cleans up after old excisions only where the store's
+  own rows prove one.  It went by the store's name and could delete idents of another
+  store.  It also gets in beside clients that write without a pause.
+- `subscribe()` refuses a query that fails.  One bad subscription stopped every write to
+  the store.  Errors of a write name the subscription or view that caused them.
+- `mentat_excise`, the rebuild, and the repair notify subscriptions and refresh
+  `on_write` views.  A listener no longer misses a result that equals an earlier one.
+- Two `on_write` views whose names differ only in case, or after 40 characters, shared
+  one trigger.
+- Malformed transaction data is an error.  Lists, scalars, extra arguments, and
+  `[:any-ns/add ...]` were skipped or misread, with success reported.
+- Retracting part of an attribute's definition is an error (#361).
+- Transaction reports are valid JSON for NaN, infinities, control characters, and quotes.
+- NaN, and 0.0 beside -0.0, no longer fail with "ON CONFLICT DO UPDATE command cannot
+  affect row a second time".  A value too large to store names its attribute.
+- `mentat.edn` keeps strings with quotes and backslashes.  A backslash made the row
+  unreadable, and with it every scan and `pg_dump` of the table.  Old rows that can be
+  read in two ways are found by `mentat.edn_is_uncertain()`; see
+  [the type's manual](crates/pg/pg_mentat/docs/EDN_TYPE.md).
+- `=` and `<>` work on `mentat.edn` whatever the `search_path` is.
+- Exports (`mentat.export_*`) can be imported again.
+- Subscriptions and `on_write` views work on PostgreSQL 13.
+
+### Fixed: PostgreSQL, queries and pulls
+
+- Values keep their type.  The string "02134" came back as the number 2134.
+- Wrong or missing rows, or SQL errors, with functions, `ground`, and inputs beside an
+  `or`; nested `or` and `not`; variables that a `not-join` or `or-join` doesn't list;
+  names such as `?x-1` in a function; rules with several recursive clauses; arithmetic
+  on doubles.
+- Inputs take the type of the place they are used in, in every form of `:in`.  Uuids,
+  instants, keywords, and booleans matched nothing, or everything, in some forms.
+- Pulls: reverse attributes in `mentat_pull_many`, `:limit`, an entity given twice, and
+  components below the first level.
+- `mentat.query_timeout_ms` stops queries and pulls.  It had no effect.
+- Queries on data that is newer than the last `ANALYZE`, or was never analyzed, no longer
+  take minutes: of 266 kinds of query, 50 that didn't end within 10 s on such data do now.
+- `mentat_index_health()`, `mentat_storage_stats()`, and `mentat_slow_queries()` failed or
+  left rows out.
+- The short names (`mentat.q`, `mentat.t`, ...) work when the extension isn't in `public`,
+  and the pg_partman helpers when pg_partman isn't in `partman`.
+
+### Fixed: SQLite and DuckDB engines
+
+- A map that upserts keeps all its identity values.  `{:p/name "ann" :p/email "a@x"}` on
+  an existing "ann" lost the email without an error.
+- Two maps that share a new identity value are one entity.  Moving an ident to another
+  entity in one transaction works (#421).
+- A failed `transact` inside an `InProgress` leaves nothing behind, and
+  `rollback_savepoint` also undoes the schema, ids, and cached values.  Half of a failed
+  transaction could be committed.
+- Attribute caches follow retractions, replaced values, and schema changes (#377).
+- Opening another application's SQLite file is refused.  It got mentat's tables.
+- C API: a path that isn't UTF-8 fails.  It opened an in-memory store, whose data was lost.
+- Values of different types are different, also when the attribute is a variable.  Fulltext
+  values can be read and searched in the past (#370, #372).  `or`, `not`, `not-join`, and
+  `or-join` give the right rows in many cases where they didn't (#401 among them).
+- Rules keep their variables apart from those of the query and of other rules.
+- `ground` and `get-else` take negative integers.  A count over no rows is 0.
+- Instants before 1970 with a fraction of a second are read correctly.
+- CLI: `--query`, `--transact`, and `--import` work.  Only the short forms did.  A failed
+  command gives exit code 1.
+- DuckDB compares longs and doubles exactly.
+
+### Fixed: all engines
+
+- A double with 16 or 17 digits that came as JSON could lose its last digit, about one in
+  ten.  A query given one as an input found nothing, and mentatd could store the wrong
+  value.
+- Malformed numbers, `#bytes`, and `:a/_` are errors with a position.  They ended the CLI.
+- Scripts: a stored string that starts with `:` stays a string, so a transaction function
+  that keeps names unique no longer accepts `":bob"` twice.  Instants keep their
+  microseconds.  `re-seq` steps over whole characters, and repeated groups in regexes
+  give the groups that the pattern asks for.
+
+### Fixed: mentatd
+
+- Query arguments, `:with`, `:tx-range`, `:datoms`, limits, offsets, timeouts, and every
+  form of `:find` work, for every value type in EDN and Transit.
+- An error of a request no longer says "Database unavailable", and 51 of them no longer
+  lock everybody out.
+- Results aren't up to five minutes old any more: the result cache is gone.
+- `/health` says 503 when PostgreSQL is down or pg_mentat is missing or too old.
+- Compose: mentatd was always "unhealthy", so Prometheus and Grafana never started.
+
+### Changed: what a query or transaction answers
+
+- A string never equals a number, also where a value can have any type, in all engines.
+  `!=` drops values of other types too.
+- PostgreSQL: `[:find (count ?e) :where ...]` without a dot returns `[[5]]`, not `5`, as
+  other relations do.  `[:find (count ?e) . :where ...]` still returns `5`.
+- PostgreSQL: mistakes that passed unnoticed are errors: an unknown attribute in any
+  clause, a lookup ref by an attribute that isn't unique, an unbound variable in a
+  `not-join`, arithmetic on a string, a source that `:in` doesn't declare, and `:order` by
+  a variable that isn't in the `:find` of an aggregate query.
+- PostgreSQL: NaN and the infinities in results are `{"_t": "double", "v": "NaN"}`.  They
+  were null.  In `tx-data` of a report, bytes and strings that start with `:` are tagged
+  like that too.
+- PostgreSQL: a pull deeper than `mentat.max_recursion_depth` (100) is an error, and
+  `{:p/boss ...}` returns only the attributes that its pattern names.
+- PostgreSQL: a query whose `or`s combine to more than 256 alternatives is refused.
+- PostgreSQL: with `asOf` or `since`, `fulltext`, `fuzzy-match`, and `similar-to` search the
+  values of that time.  `bm25-match`, `vector-near`, `turbovec-near`, and the `geom-`
+  functions are an error there.
+- A lookup ref by an attribute that isn't unique is `:db.error/lookup-ref-requires-unique`
+  everywhere.
+- In EDN, a number, name, or boolean has to end before the next value starts.  `[018]` and
+  `[1_000]` were read as two values each.  Printed EDN has escaped strings, and `5.0`
+  where it had `5`.
+- SQLite and DuckDB: NaN is refused.  A file that isn't a mentat store is refused, and so
+  are stores of Mozilla Mentat 0.10 or older (#272).
+- Exports name entities by tempids, so importing one into its own store makes new entities
+  unless they have an ident or a unique attribute.
+
+### Changed: PostgreSQL writers, subscriptions, and roles
+
+- A transaction notifies a subscription only if it changed an attribute that the query
+  reads.  A trigger of your own that writes to the `datoms_<type>_new` or `current_<type>`
+  tables no longer notifies: let it run `DELETE FROM mentat.datoms WHERE false` after that.
+- A write fails if the query of a subscription it changes takes longer than
+  `mentat.query_timeout_ms` (30 s).
+- Transactions of several calls can deadlock (SQLSTATE 40P01) where they didn't: a
+  transaction function or an excision after a write, for example.  Do these first, and
+  retry on 40P01.  `edn_t` no longer claims to retry by itself.
+- A role that excises, rebuilds, or repairs needs more privileges; see
+  [multi-tenancy](docs/src/multi-tenancy.md).
+- A negative entity id is an error in an assertion.  Giving one assertion twice is one
+  datom.
+
+### Changed: scripts
+
+- The SQLite extension and `ScriptInterpreter::with_default_path` open only the store they
+  were started with, and new in-memory ones.  `ScriptInterpreter::new()` opens in-memory
+  stores only.  A transaction function opens only its own store, and can't transact.
+- A regex that could take too much time or memory is refused.  Steps count native work, so
+  `mentat.script_max_steps` bounds the time of a script, one to three seconds by default.
+- PostgreSQL: a script gets `#inst` and `#uuid` values, not text or microseconds.
+
+### Changed: mentatd
+
+- `:create-db`, `:delete-db`, and `:list-dbs` work on stores of the connected database, no
+  longer on PostgreSQL databases.
+- Unknown settings in `mentatd.toml` are errors.  The settings of the result cache give a
+  warning.
+- `:db-id` outside queries and pulls is refused.  A write with one went to the default
+  store.
+- `:pull-many` has one time limit for all its entities.  SIGTERM stops mentatd.
+
+### Faster and slower
+
+- A transaction takes time in line with its size: 8,000 maps in 0.6 s, which took 4.5 to
+  7.2 s on PostgreSQL; 100,000 datoms in 0.5 s, which took 7 s on SQLite.
+- PostgreSQL: a one-datom transaction takes 1.7 ms with 200,000 idents (106 ms before), and
+  a find-pull of 1,000 entities 8 ms (642 ms).
+- SQLite: fulltext no longer reads all texts.  At 10,000 texts a search takes 0.4 ms (836 ms
+  before).  Stores get a table `fulltext_hashes` for that, and the first few writes after
+  the update take about 70 ms longer.
+- SQLite and DuckDB: `edn_eval` and calls of transaction functions take 0.2 ms, not 136 ms.
+- Slower on PostgreSQL: writes to an attribute that a subscribed query reads, when they
+  leave its result as it is (990 instead of 6,480 a second with 24 clients), concurrent
+  calls of transaction functions, and aggregates over all values of any type (0.3 s to
+  0.8 s at 125,000 entities).
+- Slower on SQLite: as-of and history queries for all attributes of one entity, 1.25 to
+  1.3 times.
+
+### Added
+
+- `"tagged": true` for queries and pulls returns values with their types, as
+  `{"_t": "inst", "v": 1705314600000000}`.  Inputs take the same form.
+- PostgreSQL: several `or`s in a query, `or` and `not` inside each other, `(min n ?x)`,
+  `(max n ?x)`, `(sample n ?x)`, `(distinct ?x)`, `:limit ?n`, and the type clause
+  `[(type ?v :db.type/long)]`.  In pulls, an attribute under several `:as` names, and
+  options on the attribute of a map.
+- PostgreSQL: nested maps and `(lookup-ref a v)` in transactions, `mentat.repair_tx_order()`,
+  `mentat.restore_triggers()`, and `mentat.edn_is_uncertain()`.
+- C API: `typed_value_into_timestamp_micros` and `value_at_index_into_timestamp_micros`.
+  The older functions return seconds, as they always did; their documentation said
+  microseconds.
+
+### Removed
+
+- mentatd: `:filter`, `:qseq`, the result cache, 8 metrics, and the alert
+  MentatdPoolExhaustion, which fired on every idle server.
+- About 14,000 lines of SQL tests, benchmarks, and sources that nothing ran or compiled.
+
+### Rust API
+
+- rusqlite 0.43 -> 0.44 (SQLite 3.55.0) is in mentatdb's API: `Store::sqlite_ref`,
+  `sqlite_mut`, and `dismantle`.
+- `InProgress.schema` is an `Arc<Schema>`.  Change it with `Arc::make_mut`.
+  `InProgress::rollback_savepoint` takes `&mut self`.
+- New variants: `MentatError::{InvalidBinding, TransactionRolledBack}`,
+  `DbErrorKind::{NotAStore, NotANumber}`, and `ProjectorError::NoTypeAvailable`.
+- `mentat_script::install_for_tx_fn` and `lookup_ref_query` have new parameters.
+- Deprecated: `create_empty_current_version`, `committed_metadata_assertions`,
+  `MentatStoring::unmatched_retractions`, `QueryOutput::empty_factory`,
+  `QueryValue::PrimitiveLong`, and `SimpleAggregate::use_static_value`.
+
+### Dependencies and documentation
+
+- pgrx 0.19.5, fancy-regex 0.22, and 123 other crates.  The Nix flake is back on
+  nixos-unstable, with LLVM 21.
+- CI runs every SQL example of the manual, upgrades from released versions, and mentatd
+  against a real server.  53 of 136 examples failed.
+- `mentat.timescale_attach_transactions()` and
+  `mentat.timescale_set_transaction_retention()` have never worked, and the manual says so.
+- PostgreSQL 19 was released without SQL/PGQ, so no released server runs what
+  `mentat.create_property_graph_ddl()` makes.
+
+### Known limitations
+
+- DuckDB: an `or` in which a variable is a constant of one type in one arm and of another
+  type in another arm is an error or returns the wrong type.  SQLite is right.
+- DuckDB: a closed database keeps its file locked until the process ends (#378).
+- PostgreSQL: with a `search_path` that lists `pg_catalog` after a schema in which others
+  may create objects, their operators still run.  Leave `pg_catalog` out of the setting.
+
 ## [1.22.0] — pg_gaps: probabilistic inference over mentat's missing values
 
 Upgrading pg_mentat: `ALTER EXTENSION pg_mentat UPDATE` from 1.21.1 adds the
