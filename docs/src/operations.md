@@ -965,6 +965,10 @@ repairs what was written before
 one that has the old library, it fails with `could not find function
 "start_rebuild_wrapper"`, and changes nothing.
 
+It defines the functions that write again, to give them their new C symbols. What you set
+on them stays: privileges, owner, comment, `SET` clauses, and the objects that use them. One
+thing is lost: `ALTER FUNCTION ... DEPENDS ON EXTENSION`. Run it again after the update.
+
 From 1.19.1 or later it takes milliseconds once no transaction that wrote to a store is
 open. It waits for such a moment for up to 30 s, and gets it beside clients that write
 without a pause, if their transactions are short: with 16 of them, 10 ms each, it took
