@@ -73,6 +73,11 @@ impl Joins {
         self.0[tables.min(GEQO_THRESHOLD)] += 1;
     }
 
+    /// The tables of the largest conjunction.
+    pub(crate) fn largest(&self) -> usize {
+        self.0.iter().rposition(|count| *count > 0).unwrap_or(0)
+    }
+
     pub(crate) fn add_all(&mut self, other: &Joins) {
         for (n, more) in self.0.iter_mut().zip(other.0) {
             *n = n.saturating_add(more);

@@ -307,6 +307,126 @@ mod tests {
         );
     }
 
+    /// A store of its own, so that no other test analyzes its tables: `n` entities
+    /// with the same number as :o/a and :o/b, and as text :o/s.
+    fn own_store(n: usize) {
+        setup();
+        Spi::run("SELECT create_store('ql_s')").expect("store");
+        schema(&[("o/a", "long"), ("o/b", "long"), ("o/s", "string")]);
+        entities(0..n, |i| format!(":o/a {i} :o/b {i} :o/s \"text {i}\""));
+    }
+
+    fn own_tx(edn: &str) {
+        crate::functions::transact::t("ql_s", edn).expect("tx");
+    }
+
+    fn schema(attrs: &[(&str, &str)]) {
+        let attr = |(name, ty): &(&str, &str)| {
+            format!(
+                "{{:db/ident :{name} :db/valueType :db.type/{ty} \
+                 :db/cardinality :db.cardinality/one}} "
+            )
+        };
+        own_tx(&format!("[{}]", attrs.iter().map(attr).collect::<String>()));
+    }
+
+    fn entities(of: std::ops::Range<usize>, values: impl Fn(usize) -> String) {
+        let entity = |i| format!("{{{}}} ", values(i));
+        own_tx(&format!("[{}]", of.map(entity).collect::<String>()));
+    }
+
+    fn own(query: &str, inputs: &str) -> String {
+        text(&format!(
+            "SELECT q('ql_s', '{query}', '{inputs}')->>'result'"
+        ))
+    }
+
+    /// PostgreSQL expects one row of an attribute or a transaction that its
+    /// statistics don't list. Those since the last ANALYZE can have many.
+    #[pg_test]
+    fn what_is_newer_than_the_statistics_is_not_rare() {
+        own_store(1000);
+        Spi::run("ANALYZE mentat_ql_s.current_text, mentat_ql_s.current_long").expect("analyze");
+        let analyzed = text("SELECT max(tx)::text FROM mentat_ql_s.current_long");
+        schema(&[("n/note", "string"), ("n/qty", "long"), ("n/few", "long")]);
+        entities(1000..5000, |i| {
+            format!(
+                ":o/a {i} :o/b {i} :o/s \"text {i}\" :n/note \"note {i}\" :n/qty {i} {}",
+                if i < 1050 { ":n/few 1" } else { "" }
+            )
+        });
+        Spi::run("SET LOCAL mentat.query_timeout_ms = 1000").expect("guc");
+        let search = "[(fulltext $ :n/note \"1077\") [[?e ?t]]]";
+        for (clauses, inputs, want) in [
+            (format!("{search} [?e :n/qty ?n]"), "{}".to_string(), "1"),
+            (
+                "[?e :o/a ?n] [?e :o/s ?t]".to_string(),
+                format!("{{\"since\": {analyzed}}}"),
+                "4000",
+            ),
+        ] {
+            let query = format!("[:find (count ?n) . :where {clauses}]");
+            assert_eq!(own(&query, &inputs), want, "{query} {inputs}");
+        }
+        // It is right about the attributes it lists, and about small ones.
+        let sql = |attr: &str| {
+            let query = format!("[:find ?e :where [?e {attr} 7]]");
+            text(&format!(
+                "SELECT mentat_query_sql_store('ql_s', '{query}', '{{}}')->>'sql'"
+            ))
+        };
+        for (attr, average) in [(":n/qty", true), (":n/few", false), (":o/a", false)] {
+            let sql = sql(attr);
+            assert_eq!(sql.contains("a = (SELECT "), average, "{attr}: {sql}");
+        }
+    }
+
+    /// When nested loops are left out: a table is small and without statistics,
+    /// or the joins have no constant to start from.
+    #[pg_test]
+    fn where_joins_are_guesswork() {
+        own_store(1500);
+        let values: String = (0..7).map(|i| format!("[?e :o/b ?v{i}] ")).collect();
+        let one = "[:find ?e . :where [?e :o/a 7] [?e :o/s ?t]]".to_string();
+        let nine = format!("[:find ?e . :where [?e :o/a 7] [?e :o/s ?t] {values}]");
+        let all = "[:find (count ?e) . :where [?e :o/a ?n] [?f :o/b ?n] [?f :o/s ?t]]".to_string();
+        let nested = |query: &str, options: &str| {
+            text(&format!(
+                "SELECT mentat_explain_store('ql_s', '{query}', '{options}')->>'explain_plan'"
+            ))
+            .contains("Nested Loop")
+        };
+        // As if the tables had so many rows.
+        let rows = |table: &str, rows: i64| {
+            Spi::run(&format!(
+                "UPDATE pg_class SET reltuples = {rows}, relpages = pg_relation_size(oid) / \
+                 current_setting('block_size')::int WHERE oid = 'mentat_ql_s.{table}'::regclass"
+            ))
+            .expect("rows");
+        };
+        let now = |want: [bool; 3], what: &str| {
+            let got = [&one, &nine, &all].map(|q| nested(q, "{}"));
+            assert_eq!(got, want, "{what}: one, nine, all");
+        };
+        now([false, false, false], "small");
+        rows("current_long", 1_000_000);
+        rows("current_text", 1_000_000);
+        now([true, true, false], "large");
+        rows("current_text", 1500);
+        now([true, false, false], "one large");
+        // The statistics of one of the two are there.
+        Spi::run("ANALYZE mentat_ql_s.current_long").expect("analyze");
+        now([false, false, false], "one unknown");
+        rows("current_long", 1_000_000);
+        rows("current_text", 1_000_000);
+        now([false, true, true], "one unknown, both large");
+        rows("current_long", 1500);
+        rows("current_text", 100);
+        assert!(nested(&one, "{}"), "the unknown one is tiny");
+        Spi::run("ANALYZE mentat_ql_s.current_text").expect("analyze");
+        assert!(nested(&one, "{}"), "both known");
+    }
+
     /// mentat.temp_file_limit = '-1' is no limit, as the error's hint says.
     #[pg_test]
     fn temp_file_limit_can_be_turned_off() {

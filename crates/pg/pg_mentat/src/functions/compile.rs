@@ -8,7 +8,7 @@
 //! before that.
 
 use crate::cache::{AttributeInfo, SchemaCache};
-use crate::functions::limits::Reads;
+use crate::functions::limits::{Reads, StoreTable};
 use crate::functions::query::TemporalOption;
 use crate::functions::scope::{shown, Joins};
 use crate::functions::term::{ColTy, Term, FALSE, TAG};
@@ -33,6 +33,10 @@ const MAX_INLINED: usize = 128;
 /// A function's value is computed once if it would else be an expression of
 /// more columns than this.
 const MAX_EXPRESSION: usize = 64;
+
+/// PostgreSQL's default join_collapse_limit: it puts no more tables than this in
+/// the best order together.
+const JOIN_COLLAPSE_LIMIT: usize = 8;
 
 /// The statement's parameters.
 #[derive(Default)]
@@ -287,6 +291,9 @@ pub(crate) struct Compiler<'q> {
     union_scans: usize,
     /// The tables of datoms the statement reads, without the schema.
     tables_read: std::cell::RefCell<BTreeSet<String>>,
+    /// For a table and a condition on it, whether PostgreSQL would expect far
+    /// too few rows ([`StoreTable`]).
+    unknown: std::cell::RefCell<HashMap<String, bool>>,
     /// Some alternative joins patterns none of which is anchored.
     unanchored: bool,
 }
@@ -333,6 +340,7 @@ impl<'q> Compiler<'q> {
             typed_scans: 0,
             union_scans: 0,
             tables_read: std::cell::RefCell::default(),
+            unknown: std::cell::RefCell::default(),
             unanchored: false,
         }
     }
@@ -415,6 +423,7 @@ impl<'q> Compiler<'q> {
             tables: self.tables_read.borrow().iter().cloned().collect(),
             as_of: self.as_of.is_some(),
             unanchored: self.unanchored,
+            wide: self.joins.largest() > JOIN_COLLAPSE_LIMIT,
         }
     }
 
@@ -581,18 +590,39 @@ impl<'q> Compiler<'q> {
     /// [`Compiler::datoms`] with `value` for the value's columns.
     fn scan(&self, ty: Ty, attr: Option<i64>, history: bool, value: &str) -> String {
         let (prefix, sid, table) = (&self.prefix, &self.sid, ty.table());
-        let a = attr.map(|a| format!(" AND a = {a}")).unwrap_or_default();
-        let bound = |p: &Option<String>, op: &str, tx: &str| match p {
-            Some(p) => format!(" AND {tx} {op} {p}"),
-            None => String::new(),
-        };
-        let since = bound(&self.since, ">", "g.tx");
         let current = self.as_of.is_none() && !history;
-        self.tables_read.borrow_mut().insert(if current {
+        let read = if current {
             format!("current_{table}")
         } else {
             format!("datoms_{table}_new")
+        };
+        // PostgreSQL does not look into a SELECT when it plans. Where it has no
+        // statistics for a value and would expect one row, this makes it expect
+        // those of an average attribute, or a third of the transactions.
+        let average = |unknown: bool, x: &str| match unknown {
+            true => format!("(SELECT {x}::bigint)"),
+            false => x.to_string(),
+        };
+        let stored = StoreTable {
+            prefix,
+            name: &read,
+            store_id: self.store_id,
+        };
+        let once = |condition: String, ask: &dyn Fn() -> bool| {
+            let mut unknown = self.unknown.borrow_mut();
+            *unknown.entry(condition).or_insert_with(ask)
+        };
+        let a = attr.map(|a| {
+            let unknown = once(format!("{read} {a}"), &|| stored.attribute_is_unknown(a));
+            format!(" AND a = {}", average(unknown, &a.to_string()))
         });
+        let since = self.since.as_ref().zip(self.temporal.since);
+        let since = since.map(|(p, tx)| {
+            let unknown = once(read.clone(), &|| stored.later_is_unknown(tx));
+            format!(" AND g.tx > {}", average(unknown, p))
+        });
+        let (a, since) = (a.unwrap_or_default(), since.unwrap_or_default());
+        self.tables_read.borrow_mut().insert(read);
         if current {
             return format!(
                 "SELECT g.e, g.a, {value}, g.tx, true AS added FROM {prefix}current_{table} AS g \
@@ -600,10 +630,11 @@ impl<'q> Compiler<'q> {
             );
         }
         let log = format!("{prefix}datoms_{table}_new");
+        let as_of = self.as_of.as_ref().map(|t| format!(" AND g.tx <= {t}"));
         let rows = format!(
             "SELECT g.e, g.a, {value}, g.tx, g.added FROM {log} AS g \
              WHERE g.store_id = {sid}{since}{}{a}",
-            bound(&self.as_of, "<=", "g.tx")
+            as_of.unwrap_or_default()
         );
         if history {
             return rows;
@@ -730,10 +761,11 @@ impl<'q> Compiler<'q> {
             }
         }
         // PostgreSQL makes a join of an EXISTS too, and orders those together
-        // with the others up to its join_collapse_limit, 8.
+        // with the others up to its join_collapse_limit.
         let tables = b.from.len();
         let subqueries = b.conds.iter().filter(|c| c.contains("EXISTS (")).count();
-        self.joins.add(tables.max((tables + subqueries).min(8)));
+        self.joins
+            .add(tables.max((tables + subqueries).min(JOIN_COLLAPSE_LIMIT)));
         Ok(b)
     }
 
