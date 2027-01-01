@@ -1254,6 +1254,16 @@ mod tests {
         assert!(calls.get() > 10, "{}", calls.get());
     }
 
+    /// A search that starts inside a text sees the character before it, in both
+    /// directions.
+    #[test]
+    fn a_scan_sees_what_is_before_its_start() {
+        let mut it = Interp::new();
+        let scanner = super::Scanner::new(r"\bab|b").unwrap();
+        let found = scanner.find(&mut it, "xab", 1, 20);
+        assert_eq!(found.ok().unwrap().ok().unwrap(), Some((2, 3)));
+    }
+
     /// Without limits or a hook there is nothing to wait for, and no pattern is
     /// refused.
     #[test]
