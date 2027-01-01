@@ -868,6 +868,17 @@ fn limited_scripts_use_limited_memory() {
                pattern (str (clojure.string/join (map part (range 450))) \"a\")]
            (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))"
             .to_string(),
+        // So has each call of a group, also from inside itself.
+        "(let [ab (fn [i] (if (< (mod (* i i i) 16381) 8190) \"a\" \"b\"))
+               pattern (str \"((?:a|b)*a(?:a|b){12}[^a-c])?\"
+                            (clojure.string/join (repeat 900 \"(?!\\\\g<1>)\")) \"a\")]
+           (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))"
+            .to_string(),
+        "(let [ab (fn [i] (if (< (mod (* i i i) 16381) 8190) \"a\" \"b\"))
+               part (fn [i] (str \"(?!(?:a|b)*a(?:a|b){12}[^a-c\" (char (+ 20000 i)) \"])\"))
+               pattern (str \"([ab]\" (clojure.string/join (map part (range 40))) \"\\\\g<1>?)\")]
+           (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))"
+            .to_string(),
         // Each pattern calls a function for its match that uses the next one.
         "(let [t (loop [i 0 s \"a\"] (if (< i 18) (recur (inc i) (str s s)) s))
                f (fn f [n] (if (= n 0) \"x\" (clojure.string/replace-first t

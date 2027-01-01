@@ -53,6 +53,9 @@ impl Cost {
         } else if whole.plain {
             expr.to_str(&mut plain, 0);
         }
+        if groups.recurs {
+            whole.parts = whole.parts.saturating_mul(INSIDE_ITSELF as u64);
+        }
         // The slowest engine keeps the groups for each state.
         let mut memory = whole.states.saturating_mul(500 + 32 * whole.groups);
         if !whole.plain {
@@ -656,6 +659,9 @@ struct Groups<'a> {
     /// The whole pattern, then what is in each group.
     called: Vec<&'a Expr>,
     known: Vec<Option<Piece>>,
+    /// The groups that this is in a call of, and whether any is called from inside itself.
+    inside: Vec<usize>,
+    recurs: bool,
 }
 
 impl<'a> Groups<'a> {
@@ -672,6 +678,8 @@ impl<'a> Groups<'a> {
         Groups {
             known: vec![None; called.len()],
             called,
+            inside: vec![],
+            recurs: false,
         }
     }
 
@@ -688,10 +696,17 @@ impl<'a> Groups<'a> {
         if let Some(piece) = self.known[group] {
             return piece;
         }
-        self.known[group] = Some(again);
+        if self.inside.contains(&group) {
+            self.recurs = true;
+            return again;
+        }
+        self.inside.push(group);
         let mut piece = Piece::of(self.called[group], self).node(4);
+        self.inside.pop();
         piece.plain = false;
         piece.groups = 0;
+        // Each call has its own copy of what the `regex` crate runs.
+        piece.parts = piece.parts.max(1);
         self.known[group] = Some(piece);
         piece
     }
