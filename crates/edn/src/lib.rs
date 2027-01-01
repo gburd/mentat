@@ -24,7 +24,7 @@ extern crate serde_derive;
 extern crate uuid;
 
 pub mod depth;
-pub use crate::depth::{check_nesting, MAX_NESTING};
+pub use crate::depth::{check_nesting, MAX_NESTING, MAX_NUMBER_LEN};
 pub mod entities;
 pub mod intern_set;
 pub use crate::intern_set::InternSet;
@@ -710,96 +710,97 @@ peg::parser!(grammar grammar() for str {
 
 });
 
-/// The parser. Every entry point rejects input nested deeper than
-/// [`MAX_NESTING`] before the grammar runs; see [`depth`] for why.
+/// The parser. Every entry point rejects input nested deeper than [`MAX_NESTING`], and
+/// a number longer than [`MAX_NUMBER_LEN`], before the grammar runs; see [`depth`] for
+/// why.
 pub mod parse {
     use super::*;
     pub fn nil(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::nil(input)
     }
     pub fn nan(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::nan(input)
     }
     pub fn infinity(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::infinity(input)
     }
     pub fn boolean(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::boolean(input)
     }
     pub fn raw_bigint(input: &str) -> Result<BigInt, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::raw_bigint(input)
     }
     pub fn raw_octalinteger(input: &str) -> Result<i64, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::raw_octalinteger(input)
     }
     pub fn raw_hexinteger(input: &str) -> Result<i64, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::raw_hexinteger(input)
     }
     pub fn raw_basedinteger(input: &str) -> Result<i64, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::raw_basedinteger(input)
     }
     pub fn raw_integer(input: &str) -> Result<i64, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::raw_integer(input)
     }
     pub fn raw_float(input: &str) -> Result<OrderedFloat<f64>, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::raw_float(input)
     }
     pub fn bigint(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::bigint(input)
     }
     pub fn octalinteger(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::octalinteger(input)
     }
     pub fn hexinteger(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::hexinteger(input)
     }
     pub fn basedinteger(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::basedinteger(input)
     }
     pub fn integer(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::integer(input)
     }
     pub fn float(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::float(input)
     }
     pub fn raw_text(input: &str) -> Result<String, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::raw_text(input)
     }
     pub fn text(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::text(input)
     }
     pub fn uuid(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::uuid(input)
     }
     pub fn bytes(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::bytes(input)
     }
     pub fn symbol(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::symbol(input)
     }
     pub fn keyword(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::keyword(input)
     }
     /// Whether `input` reads as one keyword and nothing else.
@@ -811,51 +812,51 @@ pub mod parse {
         grammar::symbol_text(input).is_ok()
     }
     pub fn list(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::list(input)
     }
     pub fn vector(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::vector(input)
     }
     pub fn set(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::set(input)
     }
     pub fn pair(input: &str) -> Result<(ValueAndSpan, ValueAndSpan), ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::pair(input)
     }
     pub fn map(input: &str) -> Result<SpannedValue, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::map(input)
     }
     pub fn value(input: &str) -> Result<ValueAndSpan, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::value(input)
     }
     pub fn op(input: &str) -> Result<OpType, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::op(input)
     }
     pub fn entity(input: &str) -> Result<Entity<ValueAndSpan>, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::entity(input)
     }
     pub fn entities(input: &str) -> Result<Vec<Entity<ValueAndSpan>>, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::entities(input)
     }
     pub fn where_fn(input: &str) -> Result<crate::query::WhereClause, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::where_fn(input)
     }
     pub fn parse_query(input: &str) -> Result<crate::query::ParsedQuery, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::parse_query(input)
     }
     pub fn pull_pattern(input: &str) -> Result<Vec<crate::query::PullAttributeSpec>, ParseError> {
-        crate::depth::check_nesting(input, crate::depth::MAX_NESTING)?;
+        crate::depth::check(input)?;
         grammar::pull_pattern(input)
     }
 }

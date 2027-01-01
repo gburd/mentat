@@ -216,7 +216,17 @@ fn to_edn_at(it: &mut Interp, v: &Value, depth: usize) -> Result<edn::Value, Thr
         Value::Nil => E::Nil,
         Value::Bool(b) => E::Boolean(*b),
         Value::Int(n) => E::Integer(*n),
-        Value::BigInt(n) => E::BigInteger(n.0.clone()),
+        Value::BigInt(n) => {
+            // The engine prints it and reads it again. A bit is 0.30103 digits, and the
+            // text has a sign and an `N`.
+            if n.0.bits() * 30_103 / 100_000 + 3 > edn::MAX_NUMBER_LEN as u64 {
+                return Err(throw_str(&format!(
+                    "a number of more than {} characters can't be sent to the store",
+                    edn::MAX_NUMBER_LEN
+                )));
+            }
+            E::BigInteger(n.0.clone())
+        }
         Value::Float(f) => E::from_float(*f),
         // By way of the shortest decimal: (float 0.1) is 0.1, not 0.10000000149.
         Value::Float32(f) => E::from_float(f.to_string().parse().unwrap_or(f64::from(*f))),
@@ -420,6 +430,8 @@ mod tests {
             "1/3",
             "inc",
             "(atom 1)",
+            // 31,269 digits.
+            "(reduce (fn [a _] (*' a a)) 3N (range 16))",
             "\\a",
             "(assoc #inst \"2020-01-01\" :months 13)",
             "(assoc #inst \"2020-01-01\" :hours -1)",

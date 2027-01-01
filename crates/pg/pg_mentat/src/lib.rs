@@ -996,8 +996,8 @@ mod mentat {
                 static WARNED: AtomicBool = AtomicBool::new(false);
                 warn_once(
                     &WARNED,
-                    "a stored mentat.edn value can't be read as EDN; it is shown as a string \
-                     that holds its text",
+                    "a stored mentat.edn value can't be read as EDN, or has a number of more \
+                     than 10000 characters; it is shown as a string that holds its text",
                 );
                 return Edn::new(edn::Value::Text(text));
             };
@@ -1603,6 +1603,36 @@ mod tests {
         }
     }
 
+    /// A number that would take long to convert is refused before that, in a value and in
+    /// a query. Nothing can stop a conversion, and 4 million digits took half a minute.
+    #[pg_test]
+    fn test_edn_long_number_is_refused() {
+        setup_test_db();
+        let start = std::time::Instant::now();
+        for sql in [
+            "SELECT ('{:a ' || repeat('9', 1000000) || 'N}')::mentat.edn",
+            "SELECT edn_q('[:find ?e :where [?e :a ' || repeat('9', 1000000) || 'N]]', '{}')",
+        ] {
+            let caught = PgTryBuilder::new(|| {
+                Spi::run(sql).unwrap();
+                String::new()
+            })
+            .catch_others(|e| match e {
+                pg_sys::panic::CaughtError::PostgresError(e)
+                | pg_sys::panic::CaughtError::ErrorReport(e)
+                | pg_sys::panic::CaughtError::RustPanic { ereport: e, .. } => {
+                    e.message().to_string()
+                }
+            })
+            .execute();
+            assert!(
+                caught.contains("error at 1:") && caught.contains("at most 10000 characters"),
+                "{caught}"
+            );
+        }
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    }
+
     /// Rows that versions up to 1.22.0 stored: a CBOR map with the key `inner`
     /// and the text without escapes. pgrx reads any bytea that is a valid
     /// value of the type, so the test makes one from the bytes themselves.
@@ -1630,6 +1660,9 @@ mod tests {
             assert_eq!(old(stored), value);
         }
         assert_eq!(old(&format!("[ 1{} ]", "0".repeat(300))), "[ 1e300 ]");
+        // 1.22.0 had no limit for a number.
+        let long = format!("[ {}N ]", "7".repeat(edn::MAX_NUMBER_LEN));
+        assert_eq!(old(&long), format!("\"{long}\""));
     }
 
     /// Old rows that aren't read with certainty give one warning, not one each,
