@@ -222,7 +222,6 @@ src/
     helpers.rs          -- lookup_by_ident, entity_attrs, attribute_values, retract_entity
     edn_helpers.rs      -- batch, export_edn, import_edn, query_export_edn, export_all_edn
     bootstrap.rs        -- bootstrap_schema() - Core schema initialization
-  storage.rs            -- SPI wrappers for entity allocation and lookups
   cache.rs              -- Schema cache (attribute ident resolution)
   error.rs              -- Error types with contextual messages
   planner/
