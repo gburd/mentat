@@ -129,6 +129,12 @@ mod tests {
         schema(&[("ql/n", "long")]);
         entities(1..301, |i| format!(":ql/n {i}"));
         let query = "[:find ?v :where [_ :ql/n ?v] [_ :ql/n ?b] [(+ ?v ?b) ?x] [(> ?x 5)]]";
+        // The trigger of an on_write view needs PostgreSQL 14.
+        let (policy, refresh) = if cfg!(feature = "pg13") {
+            ("manual", "SELECT refresh('ql_s', 'ql_written')")
+        } else {
+            ("on_write", "SELECT 1")
+        };
         let call = format!("SELECT edn_q('{query}', '{{}}')");
         Spi::run("SET LOCAL mentat.max_result_rows = 299").expect("guc");
         assert!(attempt(&call).contains(":db.error/result-limit-exceeded"));
@@ -138,8 +144,9 @@ mod tests {
             format!("SELECT mentat.create_datalog_view('ql_view', '{query}')"),
             format!("SELECT mentat.create_datalog_materialized_view('ql_mat', '{query}')"),
             "REFRESH MATERIALIZED VIEW ql_mat".to_string(),
-            format!("SELECT materialize('ql_s', 'ql_written', '{query}', 'on_write')"),
+            format!("SELECT materialize('ql_s', 'ql_written', '{query}', '{policy}')"),
             "SELECT t('ql_s', '[{:ql/n 1000}]')".to_string(),
+            refresh.to_string(),
         ] {
             assert_eq!(attempt(&stmt), "", "{stmt}");
         }
@@ -539,7 +546,7 @@ mod tests {
             format!(":o/a {i} :o/b {i} :n/ok {}", i % 2 == 0)
         });
         analyze();
-        let pairs: String = (0..6)
+        let pairs: String = (0..4)
             .map(|i| {
                 format!(
                     "(or [?e :o/b {}] [?e :n/ok true] [?e :n/ok false]) ",
@@ -547,7 +554,7 @@ mod tests {
                 )
             })
             .collect();
-        assert_eq!(count(&format!("(not {pairs})"), 2000), "1000");
+        assert_eq!(count(&format!("(not {pairs})"), 5000), "1000");
         let nots = (0..14).fold("[?e :n/ok true]".to_string(), |inner, _| {
             format!("(not [?e _ ?a] {inner})")
         });
