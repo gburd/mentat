@@ -677,9 +677,11 @@ For a named store, write `mentat_acme` for `mentat`.
 log, and is safe on such a store. It changes only what the log proves: a fact that was
 asserted and never retracted is live (in the default store, unless its entity was
 [excised](#excised-entities-that-the-log-still-has)), and one that was never asserted is
-not. It keeps such a value only if `mentat_excise` once removed an entity with that id,
-and names it in a `WARNING`: up to 1.18.0, a value that was [asserted again after an
-excision](#entities-excised-before-1190) wasn't logged. Where a fact was asserted and
+not, and is deleted. It keeps such a value only if `mentat_excise` once removed an entity
+with that id: up to 1.18.0, a value that was [asserted again after an
+excision](#entities-excised-before-1190) wasn't logged. A `WARNING` names the entities in both
+cases; if rows of the log are gone (deleted history, a restore without the log tables), the
+deleted values can have been right, so read it before you commit. Where a fact was asserted and
 retracted, and its newest log row disagrees with the current state, it keeps the current
 state and names the fact in a `WARNING`, with what each side says. `repair_tx_order`
 settles most of those, and lists the rest (see above). Up to 1.22.0 the newest row won,
@@ -895,16 +897,21 @@ showed. Each `WARNING` says what it did, with the number of the entities and the
 | `WARNING` | entity | what the update does |
 |---|---|---|
 | `deleted the values that mentat_excise had left` | excised, and nobody wrote to it since | deletes its current values, its `:db/ident`, vectors, and geometries |
-| `had a unique value or a :db/ident that another entity has now` | excised, and another entity has the value, with a row in the log | deletes that one value |
+| `had a unique value or a :db/ident that another entity has now` | excised, and another entity has the value, with a row in the log | deletes that one value; not the `:db/ident` of an entity that others refer to, see [below](#after-the-update) |
 | `keeps values of ... entities that its log lacks` | excised, and written to or referred to since | keeps all its values |
 | `were not looked at`, `could not look` | any, in a store whose tables have several owners, triggers, row security, or other changes | keeps all its values |
 
 It also deletes the texts in the fulltext table that no fact of the store has.
 
-**One loss it can't tell apart.** If somebody asserted old values of an excised entity again,
-by its entity id, all of them unchanged, and wrote nothing else to it, 1.18.0 left no trace
-of that. The update deletes these values, and names the entity. Assert them again, or keep
-them from being deleted, as below.
+**What it can't tell apart.** If somebody asserted values of an excised entity again, and all
+of them were values that the entity still showed, 1.18.0 left no trace of that. The update
+deletes these values, and names the entity. It makes no difference how they came back: by
+entity id, by the entity's `:db/ident`, with `import_edn` of an earlier export, or because the
+same file was loaded again after somebody had set the sequence of entity ids back. The same
+goes for an entity that got only a new vector or geometry since, and, up to 1.17.2, for one
+that was excised from the default store and whose id was also in a
+`mentat_excise(ids, 'acme')`, which deleted its log rows in the default store too. Assert the
+values again, or keep them from being deleted, as below.
 
 **A store whose log was edited by hand** is an exception to all this. The update takes a
 current value that the log has never asserted as the proof of an excision. If it finds such a
@@ -913,7 +920,8 @@ that store. That covers deleted history and a restore without the `datoms_<type>
 It doesn't cover single log rows that somebody deleted on an entity whose id is in
 `mentat.excision_log`.
 
-**To be sure before the update**, list on 1.18.0 what it can delete. In the default store:
+**To be sure before the update**, list what it can delete, with the version that you have,
+before you install the new package. In the default store:
 
 ```sql
 SELECT c.e AS entity, count(*) AS values
@@ -929,15 +937,41 @@ value of an entity that isn't listed, except a unique value that another entity 
 keep an entity, give the log a row of it: retract one of its values and assert it again, in
 two transactions.
 
-**After the update**, look at the entities that it kept, before you go on writing: a write by a
-unique value of such an entity goes to it. To delete all that the store has on one, excise it
-again. See also [Excised texts](#excised-texts).
+**Stop the writers** before you install the new package, and until the update is done. The
+libraries from 1.19.0 on look unique values up in the current state. So between the two, a
+write by a unique value of an excised entity (a customer who comes back) goes to the excised
+entity, and the update can only keep the mix of old and new values, and name it.
+
+The update has to run under READ COMMITTED, the default. If it runs out of disk space or
+memory while it looks at a store, it fails and changes nothing; make room and run it again.
+
+#### After the update
+
+Look at the entities that it kept, before you go on writing: a write by a unique value of such
+an entity goes to it. To delete all that the store has on one, excise it again. See also
+[Excised texts](#excised-texts).
 
 ```sql
 SELECT mentat_excise(ARRAY[1000004], 'default');
 ```
 
-`mentat.rebuild_current_projection` keeps these values too, and names them.
+Don't pass all ids of `mentat.excision_log` to `mentat_excise`: an entity can have been written
+again since, on purpose. In a store that the update didn't look at, the query above lists the
+entities of which only an excision can have left something, and the one under [Excised
+entities](#excised-entities-that-the-log-still-has) lists all that have data.
+
+`mentat.rebuild_current_projection` keeps the kept values too, and names them.
+`mentat.verify_current_projection` counts each of them, since the log lacks them. To settle
+one that is right, retract it and assert it again, in two transactions.
+
+If an excised entity was in use, and its ident was asserted again on another entity, both have
+it: `mentat.moved_idents('default')` lists the ident, and
+`mentat.repair_moved_idents('default', false)` merges the two ([above](#idents-moved-by-1180-and-earlier-415)).
+
+**A dump made with 1.18.0 or earlier, restored where 1.23.0 is installed**, doesn't get this
+clean-up, because no update runs. Upgrade before you dump. Otherwise run the query above in the
+restored database, before the first write, and excise what it lists. `mentat_excise` needs
+`allow_excision` of `mentat.partitions` for that, which such a dump doesn't restore.
 
 The packages 1.19.0 to 1.22.0 went by the store's name in `mentat.excision_log`. If a named
 store had taken the name of one with excisions, by a rename or after a `drop_store`, that
