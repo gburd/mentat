@@ -1,21 +1,15 @@
-# Property Graph Queries via PG19 SQL/PGQ
+# Property graph views (SQL/PGQ)
 
-PostgreSQL 19 adds [SQL/PGQ][pgq] (ISO/IEC 9075-16, Property Graph
-Queries) — `CREATE PROPERTY GRAPH` DDL and `GRAPH_TABLE` SELECT clauses
-that let you query relational tables using graph pattern matching
-syntax.
+SQL/PGQ (ISO/IEC 9075-16, Property Graph Queries) queries tables with graph
+patterns: `CREATE PROPERTY GRAPH` and `GRAPH_TABLE`.
 
-[pgq]: https://www.postgresql.org/docs/devel/queries-graph.html
+**No released PostgreSQL has it.**  It was in the PostgreSQL 19 betas, and was
+[taken out][revert] before 19.0.  `mentat.has_pg19_graph()` is false on every
+released version, and the text that `mentat.create_property_graph_ddl` makes
+doesn't run there.  The vertex and edge views work on every version, and are
+useful without SQL/PGQ: as tables of entities and of references for your own SQL.
 
-pg_mentat provides helpers that map its narrow EAV storage onto
-SQL/PGQ-compatible vertex and edge tables, so a Datalog datom store
-can be queried with cypher-style graph patterns alongside Datalog.
-
-**PG19 is in development** at the time of writing. The SQL/PGQ feature
-landed on `master` on 2026-03-16 (commit `2f094e7ac69`) and will ship
-in PG19. The integration here is **forward-looking**: the DDL
-generator produces well-formed text on any PG version, but executing
-the result requires PG19+. Detect with `mentat.has_pg19_graph()`.
+[revert]: https://git.postgresql.org/gitweb/?p=postgresql.git;a=commit;h=2b9e1aff4d3d933ae8ee377fef22c2af9c7797e8
 
 ## Data-model fit
 
@@ -60,8 +54,8 @@ SELECT mentat.create_vertex_view(':company/name');
 SELECT mentat.create_edge_view(':person/employer');
 -- => 'mentat.e__person_employer'
 
--- Generate the CREATE PROPERTY GRAPH DDL. Returns text — executing
--- it requires PG19+.
+-- Generate the CREATE PROPERTY GRAPH DDL. Returns text, which no released
+-- PostgreSQL can execute.
 SELECT mentat.create_property_graph_ddl(
   'social',
   ARRAY[':person/name', ':company/name'],
@@ -69,9 +63,9 @@ SELECT mentat.create_property_graph_ddl(
 );
 ```
 
-Output (well-formed DDL):
+Output:
 
-```sql,pg19
+```sql,ignore
 CREATE PROPERTY GRAPH social
     VERTEX TABLES (
         mentat.v__person_name LABEL "person/name",
@@ -85,9 +79,9 @@ CREATE PROPERTY GRAPH social
     );
 ```
 
-On PG19+, `EXECUTE` this DDL and then issue graph queries:
+A PostgreSQL with SQL/PGQ would execute this DDL and then answer graph queries:
 
-```sql,pg19
+```sql,ignore
 SELECT name FROM GRAPH_TABLE (social
   MATCH (p IS "person/name")-[IS "person/employer"]->(c IS "company/name")
   COLUMNS (c.label AS name));
@@ -97,7 +91,7 @@ SELECT name FROM GRAPH_TABLE (social
 
 | Function | Purpose |
 |:---|:---|
-| `mentat.has_pg19_graph()` | True if PG version >= 19 and SQL/PGQ catalog is present. |
+| `mentat.has_pg19_graph()` | True if this server has SQL/PGQ. No released version has. |
 | `mentat.create_vertex_view(:attr)` | Create / replace a vertex view for a value attribute: the entities that have a value for it now, with that value. Returns the qualified view name. |
 | `mentat.create_edge_view(:attr)` | Create / replace an edge view for a ref-typed attribute: the references entities have now. Returns the qualified view name. |
 | `mentat.drop_vertex_view(:attr)` | Drop the vertex view. Returns true if it existed. |
@@ -139,16 +133,12 @@ SELECT name FROM GRAPH_TABLE (social
 
 - **Native graph storage.** SQL/PGQ is a graph view over relational
   tables. For native graph workloads, integrate Apache AGE or Neo4j.
-- **Pre-PG19 support.** SQL/PGQ requires PG19+. On older versions,
-  use Datalog patterns directly — `[?p :person/employer ?c] [?c
-  :company/name ?cn]` expresses the same graph hop.
+- **Graph patterns today.** Use Datalog: `[?p :person/employer ?c] [?c
+  :company/name ?cn]` is the same hop.
 - **Heterogeneous edge types.** All edges in the generated DDL share
   the same source and destination labels. Multi-typed graphs (e.g.
   `person -> company` and `person -> person`) need hand-edited DDL.
-- **End-to-end CI tests.** The pgrx test cluster is PG16; happy-path
-  graph queries can't be exercised until pgrx supports PG19.
 
 ## See also
 
-- [PostgreSQL devel docs: Querying Graphs][pgq]
 - ISO/IEC 9075-16:2023 (SQL/PGQ standard)
