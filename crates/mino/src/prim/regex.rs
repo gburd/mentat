@@ -21,7 +21,7 @@
 use crate::collections::vector::PVec;
 use crate::error::{throw_classified, Throw};
 use crate::eval::Interp;
-use crate::prim::regex_cost::{define_once, levels, Cost};
+use crate::prim::regex_cost::{define_once, levels, recurs_in_place, Cost};
 use crate::prim::regex_vm::Vm;
 use crate::value::{RegexVal, Value};
 use crate::work;
@@ -214,7 +214,11 @@ fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<
         use LookAround::{LookBehind, LookBehindNeg};
         matches!(expr, Expr::LookAround(_, LookBehind | LookBehindNeg))
     };
-    if tree.expr.has_descendant_or_self(behind) {
+    let start = Instant::now();
+    let refused = tree.expr.has_descendant_or_self(behind)
+        || tree.contains_subroutines && recurs_in_place(&tree.expr);
+    it.charge_time(start.elapsed())?;
+    if refused {
         return Err(invalid(ctx));
     }
     let start = Instant::now();
@@ -1128,6 +1132,42 @@ mod tests {
     fn a_group_that_never_runs_is_nil() {
         assert_eq!(ev(r#"(re-find #"(a)(b){0}" "ab")"#), r#"["a" "a" nil]"#);
         assert_eq!(ev(r#"(re-find #"(b){0}a(?=b)" "ab")"#), r#"["a" nil]"#);
+    }
+
+    /// A group that can call itself where it starts is an error, and one that takes text
+    /// first isn't.
+    #[test]
+    fn a_group_can_not_call_itself_where_it_starts() {
+        let refused = |source| {
+            let tree = fancy_regex::Expr::parse_tree(source).unwrap();
+            super::recurs_in_place(&tree.expr)
+        };
+        for source in [
+            r"(\g<1>?a)",
+            r"((\g<1>?)a)",
+            r"(?=a)(()()(\g<1>?){2,})*$",
+            r"(a*(?=b)(?:x|(?>\g<1>)))",
+            r"(a?\g<2>b)(b?\g<1>?)",
+            r"(?:a|)\g<0>?",
+            r"((?((?=a))(\g<1>?)b|c))",
+        ] {
+            assert!(refused(source), "{source}");
+        }
+        for source in [
+            r"(\((?:[^()]++|\g<1>)*\))",
+            r"(a(\g<1>?)b)",
+            r"((?:x|y)(\g<1>?)){2,}",
+            r"(a|b)(\1\g<2>?)",
+            r"(a\g<2>?)(b\g<1>?)",
+            r"(?(DEFINE)(x(\g<1>?)))a",
+            r"(a)\g<1>\g<1>",
+            r"(c)?((?(1)a|b)(\g<2>?))",
+        ] {
+            assert!(!refused(source), "{source}");
+        }
+        assert!(Interp::new()
+            .eval_str(r#"(re-find #"((\g<1>?)a)(?!z)" "aaaa")"#)
+            .is_err());
     }
 
     /// A definition matches nothing, however often it is repeated.

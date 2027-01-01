@@ -706,6 +706,104 @@ impl Nesting {
     }
 }
 
+/// Whether a group can call itself before it has taken any text, as in `((\g<1>?)a)`.
+/// `fancy-regex` refuses `(\g<1>?a)`, but not a call that is in another group. All levels
+/// of such a recursion are at one place of the text, where nothing bounds what they keep.
+pub fn recurs_in_place(expr: &Expr) -> bool {
+    let groups = Groups::new(expr).called;
+    let mut starts = Starts {
+        takes_text: vec![None; groups.len()],
+        groups,
+    };
+    let (mut calling, mut left) = (vec![], vec![]);
+    for (group, body) in starts.groups.clone().into_iter().enumerate() {
+        let mut calls = vec![];
+        starts.walk(body, &mut calls);
+        left.push(!calls.is_empty());
+        if !calls.is_empty() {
+            calling.push((group, calls));
+        }
+    }
+    // Take out the groups that call none of those left. What stays gets back to itself.
+    // This goes round once for each call inside another, which `levels` bounds.
+    loop {
+        let before = calling.len();
+        calling.retain(|(group, calls)| {
+            left[*group] = calls.iter().any(|called| left[*called]);
+            left[*group]
+        });
+        if calling.len() == before {
+            return before > 0;
+        }
+    }
+}
+
+/// See [`recurs_in_place`].
+struct Starts<'a> {
+    groups: Vec<&'a Expr>,
+    /// Whether each group always takes text, if that is known.
+    takes_text: Vec<Option<bool>>,
+}
+
+impl<'a> Starts<'a> {
+    /// Whether `expr` can't match without taking text, or false if that isn't certain.
+    /// Adds the groups that it can call before it has taken any to `calls`.
+    fn walk(&mut self, expr: &'a Expr, calls: &mut Vec<usize>) -> bool {
+        match expr {
+            Expr::Any { .. }
+            | Expr::Literal { .. }
+            | Expr::LiteralBytes { .. }
+            | Expr::GeneralNewline { .. }
+            | Expr::Delegate { .. } => true,
+            // What these contain doesn't run.
+            Expr::DefineGroup { .. } | Expr::Repeat { hi: 0, .. } => false,
+            // It stops at the first that takes text.
+            Expr::Concat(exprs) => exprs.iter().any(|expr| self.walk(expr, calls)),
+            Expr::Alt(exprs) => {
+                let mut all = true;
+                for expr in exprs {
+                    all &= self.walk(expr, calls);
+                }
+                all
+            }
+            Expr::Group(expr) => self.walk(expr, calls),
+            Expr::AtomicGroup(expr) => self.walk(expr, calls),
+            Expr::Repeat { child, lo, .. } => self.walk(child, calls) && *lo > 0,
+            Expr::Conditional {
+                condition,
+                true_branch,
+                false_branch,
+            } => {
+                let holds = self.walk(condition, calls) || self.walk(true_branch, calls);
+                self.walk(false_branch, calls) && holds
+            }
+            Expr::SubroutineCall(group) if *group < self.groups.len() => {
+                calls.push(*group);
+                self.group_takes_text(*group)
+            }
+            Expr::Backref { group, .. } if *group < self.groups.len() => {
+                self.group_takes_text(*group)
+            }
+            _ => {
+                for child in expr.children_iter() {
+                    self.walk(child, calls);
+                }
+                false
+            }
+        }
+    }
+
+    fn group_takes_text(&mut self, group: usize) -> bool {
+        if let Some(known) = self.takes_text[group] {
+            return known;
+        }
+        self.takes_text[group] = Some(false);
+        let takes = self.walk(self.groups[group], &mut vec![]);
+        self.takes_text[group] = Some(takes);
+        takes
+    }
+}
+
 /// The groups of a pattern.
 struct Groups<'a> {
     /// The whole pattern, then what is in each group.
