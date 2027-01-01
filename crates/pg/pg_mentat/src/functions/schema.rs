@@ -42,8 +42,8 @@ pub fn schema(store: &str) -> Result<JsonB, Box<dyn std::error::Error + Send + S
 
     Spi::connect(|client| {
         let query = format!(
-            "SELECT entid, ident, value_type::TEXT, cardinality::TEXT, \
-                   unique_constraint::TEXT, indexed, fulltext, component, no_history \
+            "SELECT entid, ident, value_type::pg_catalog.text, cardinality::pg_catalog.text, \
+                   unique_constraint::pg_catalog.text, indexed, fulltext, component, no_history \
             FROM {schema}.schema \
             ORDER BY entid",
             schema = schema_name

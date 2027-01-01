@@ -242,8 +242,8 @@ impl SchemaCache {
         // Load all attributes from <schema>.schema in a single query
         let _ = Spi::connect(|client| {
             let query = format!(
-                "SELECT entid, ident, value_type::TEXT, cardinality::TEXT, \
-                 unique_constraint::TEXT, fulltext, indexed, component, no_history \
+                "SELECT entid, ident, value_type::pg_catalog.text, cardinality::pg_catalog.text, \
+                 unique_constraint::pg_catalog.text, fulltext, indexed, component, no_history \
                  FROM {}.schema",
                 schema
             );
