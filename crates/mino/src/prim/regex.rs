@@ -87,13 +87,35 @@ fn uses_unsupported(src: &str) -> bool {
     false
 }
 
+/// How many times the heap limit backtracking may keep: as much as the values of a script.
+const KEPT: u64 = 4;
+
 /// How many patterns an interpreter keeps compiled, if they fit in the heap
 /// limit.
 const CACHED: usize = 8;
 
-/// The patterns compiled last, the most recent at the end.
+/// The patterns compiled last, the most recent at the end. Nothing else keeps one while a
+/// script's function runs, or a function that `replace` calls for a match could use
+/// `replace` with the next pattern, and so on, until the memory is gone.
 #[derive(Default)]
 pub struct Cache(Vec<Rc<Compiled>>);
+
+impl Cache {
+    /// Drop patterns, the oldest first, until there is room in `heap` for what is left and
+    /// for `used`, which stays.
+    fn trim(&mut self, used: &Compiled, heap: u64) {
+        let over = |cache: &[Rc<Compiled>]| {
+            let sizes = cache.iter().map(|c| c.size());
+            cache.len() > CACHED || sizes.fold(0, u64::saturating_add) > heap
+        };
+        while over(&self.0) {
+            let Some(oldest) = self.0.iter().position(|c| !std::ptr::eq(&**c, used)) else {
+                break;
+            };
+            self.0.remove(oldest);
+        }
+    }
+}
 
 /// A compiled pattern.
 pub struct Compiled {
@@ -107,6 +129,13 @@ pub struct Compiled {
     /// See [`long_pass`]. Each is made when first needed; `None` if it can't be.
     scanner: OnceCell<Option<Scanner>>,
     vm: OnceCell<Option<Vm>>,
+}
+
+impl Compiled {
+    /// Its share of the heap limit: as much of it as [`compile_new`] and [`find`] allow.
+    fn size(&self) -> u64 {
+        self.cost.memory.saturating_add(self.kept.get() / KEPT)
+    }
 }
 
 enum Engine {
@@ -135,14 +164,8 @@ fn compile_source(it: &mut Interp, source: String, ctx: &str) -> Result<Rc<Compi
         Some(i) => cache.remove(i),
         None => Rc::new(compile_new(it, source, heap, ctx)?),
     };
-    let cache = &mut it.regexes.0;
-    cache.push(compiled.clone());
-    let size = |c: &Rc<Compiled>| c.cost.memory.saturating_add(c.kept.get());
-    while cache.len() > CACHED
-        || cache.len() > 1 && cache.iter().map(size).fold(0, u64::saturating_add) > heap
-    {
-        cache.remove(0);
-    }
+    it.regexes.0.push(compiled.clone());
+    it.regexes.trim(&compiled, heap);
     Ok(compiled)
 }
 
@@ -305,11 +328,13 @@ pub fn find<'t>(
                 return Err(too_slow(ctx));
             }
             let stack = re.cost.stack(range.len());
-            // As much as the values of a script may take.
-            if it.limits.heap_bytes.is_some_and(|heap| stack / 4 > heap) {
-                return Err(too_large(ctx));
-            }
             re.kept.set(re.kept.get().max(stack));
+            if let Some(heap) = it.limits.heap_bytes {
+                if stack / KEPT > heap {
+                    return Err(too_large(ctx));
+                }
+                it.regexes.trim(re, heap);
+            }
             backtrack(it, regex, text, from, step, ctx)?
         }
     };
@@ -1141,13 +1166,23 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(it.regexes.0.len(), 1);
-        // The stack of the first one stays for the next time.
+        // The stack of each one stays for the next time, and counts for a quarter.
         let text = "(apply str (repeat 400000 \"a\"))";
-        for i in 0..2 {
+        for i in 0..4 {
             it.eval_str(&format!("(re-find #\"(?:(?=a)(a)){{1,}}{i}?\" {text})"))
                 .unwrap();
         }
-        assert_eq!(it.regexes.0.len(), 1);
+        assert_eq!(it.regexes.0.len(), 2);
+    }
+
+    /// `replace` goes on with its pattern when the function that it calls has used more
+    /// patterns than stay compiled.
+    #[test]
+    fn a_replacement_can_use_many_patterns() {
+        let src = r#"(clojure.string/replace "a1b2" #"([a-z])(?=(\d))" (fn [[_ x n]]
+            (str (clojure.string/upper-case x) n
+                 (count (filter (fn [i] (re-find (re-pattern (str i "|[ab]")) x)) (range 20))))))"#;
+        assert_eq!(ev(src), r#""A1201B2202""#);
     }
 
     /// A DFA is used for the largest patterns too: without one, a long text takes a

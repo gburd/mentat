@@ -868,6 +868,12 @@ fn limited_scripts_use_limited_memory() {
                pattern (str (clojure.string/join (map part (range 450))) \"a\")]
            (re-find (re-pattern pattern) (clojure.string/join (map ab (range 16000)))))"
             .to_string(),
+        // Each pattern calls a function for its match that uses the next one.
+        "(let [t (loop [i 0 s \"a\"] (if (< i 18) (recur (inc i) (str s s)) s))
+               f (fn f [n] (if (= n 0) \"x\" (clojure.string/replace-first t
+                     (re-pattern (str \"(?:(?=a)(a))*(?:z\" n \")?\")) (fn [m] (f (dec n))))))]
+           (f 60))"
+            .to_string(),
         // A long pattern, and the pieces of a text.
         format!("(re-find (re-pattern (str {mb} {mb} {mb} {mb})) \"a\")"),
         format!("(clojure.string/split (str {mb} {mb} {mb}) #\"\")"),
