@@ -25,7 +25,9 @@ services:
     container_name: pg_mentat_postgres
     restart: unless-stopped
     ports:
-      - "${PG_PORT:-5432}:5432"
+      # On this machine only, unless PG_BIND says otherwise; change
+      # POSTGRES_PASSWORD before opening it up.
+      - "${PG_BIND:-127.0.0.1}:${PG_PORT:-5432}:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
@@ -74,7 +76,7 @@ services:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "exec 3<>/dev/tcp/localhost/8080 && echo -e 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q '200 OK'"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/localhost/8080 && echo -e 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q '200 OK'"]
       interval: 10s
       timeout: 5s
       start_period: 10s
@@ -96,7 +98,7 @@ services:
     container_name: pg_mentat_prometheus
     restart: unless-stopped
     ports:
-      - "${PROMETHEUS_PORT:-9090}:9090"
+      - "${MONITORING_BIND:-127.0.0.1}:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus/mentatd_alerts.yml:/etc/prometheus/mentatd_alerts.yml:ro
@@ -117,7 +119,7 @@ services:
     container_name: pg_mentat_grafana
     restart: unless-stopped
     ports:
-      - "${GRAFANA_PORT:-3000}:3000"
+      - "${MONITORING_BIND:-127.0.0.1}:${GRAFANA_PORT:-3000}:3000"
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-mentat}
@@ -137,7 +139,7 @@ services:
     container_name: pg_mentat_pg_exporter
     restart: unless-stopped
     ports:
-      - "${PG_EXPORTER_PORT:-9187}:9187"
+      - "${MONITORING_BIND:-127.0.0.1}:${PG_EXPORTER_PORT:-9187}:9187"
     environment:
       # SECURITY: Use sslmode=prefer in production. Within a Docker network
       # sslmode=disable is acceptable if the network is trusted, but prefer

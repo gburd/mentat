@@ -53,9 +53,11 @@ cargo pgrx install --release --no-default-features --features pg16
 docker build -t pg_mentat .
 docker run -d --name pg_mentat \
   -e POSTGRES_PASSWORD=secret \
-  -p 5432:5432 \
+  -p 127.0.0.1:5432:5432 \
   pg_mentat
 ```
+
+The password protects connections over the network; the container doesn't start without one.
 
 Or use Docker Compose for the full stack (pg_mentat + mentatd + Prometheus + Grafana):
 

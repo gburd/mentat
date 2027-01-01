@@ -1,7 +1,7 @@
 # Dockerfile for pg_mentat: a Mentat Datalog database as a PostgreSQL extension
 #
 # Build:  docker build -t pg_mentat .
-# Run:    docker run -d --name pg_mentat -p 5432:5432 pg_mentat
+# Run:    docker run -d --name pg_mentat -e POSTGRES_PASSWORD=... -p 5432:5432 pg_mentat
 # Connect: psql -h localhost -U postgres
 #
 # The container initializes with demo data on first start.
@@ -55,6 +55,3 @@ COPY --from=builder /usr/share/postgresql/16/extension/pg_mentat--*.sql \
 COPY demo.sql /docker-entrypoint-initdb.d/00_demo.sql
 
 EXPOSE 5432
-
-# Default postgres user password for the demo (override with -e POSTGRES_PASSWORD=...)
-ENV POSTGRES_HOST_AUTH_METHOD=trust

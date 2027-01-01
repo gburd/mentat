@@ -31,6 +31,7 @@ impl Fixture {
               {:db/ident :p/kind :db/valueType :db.type/keyword :db/cardinality :db.cardinality/one}
               {:db/ident :p/born :db/valueType :db.type/instant :db/cardinality :db.cardinality/one}
               {:db/ident :p/uid :db/valueType :db.type/uuid :db/cardinality :db.cardinality/one}
+              {:db/ident :p/key :db/valueType :db.type/bytes :db/cardinality :db.cardinality/one}
               {:db/ident :p/friend :db/valueType :db.type/ref :db/cardinality :db.cardinality/many}]}",
         )
         .await;
@@ -39,7 +40,7 @@ impl Fixture {
             r#"{:tx-data [
               {:db/id "a" :p/name "Alice" :p/age 30 :p/score 2.0 :p/kind :kind/x
                :p/born #inst "1969-12-31T23:59:59.500Z"
-               :p/uid #uuid "550e8400-e29b-41d4-a716-446655440000"}
+               :p/uid #uuid "550e8400-e29b-41d4-a716-446655440000" :p/key #bytes "00ff"}
               {:db/id "b" :p/name "Bob" :p/age 9 :p/friend "a"}]}"#,
         )
         .await;
@@ -132,6 +133,7 @@ async fn query_inputs_match_values_of_every_type() {
         (":p/kind", ":kind/x"),
         (":p/born", r#"#inst "1969-12-31T23:59:59.500Z""#),
         (":p/uid", r#"#uuid "550e8400-e29b-41d4-a716-446655440000""#),
+        (":p/key", r#"#bytes "00ff""#),
     ] {
         let query = format!("[:find [?n ...] :in $ ?v :where [?e {attribute} ?v] [?e :p/name ?n]]");
         assert_eq!(
@@ -420,4 +422,175 @@ async fn transit_over_http_and_streaming() {
          event: batch\ndata: {:result [[\"Bob\"]]}\n\n\
          event: done\ndata: {:result {:total-rows 1 :batches 1}}\n\n"
     );
+}
+
+/// Functions and operators in another schema of the role's search_path, whose
+/// argument types match better than the built-in ones, must not run.
+#[tokio::test]
+#[ignore = "requires live PostgreSQL"]
+async fn only_the_built_in_functions_run() {
+    let mut f = Fixture::new().await;
+    let decoys = format!("decoys_{}", f.store);
+    let config = mentatd::config::Config::from_env();
+    let pool = mentatd::pool::create_pool(&config.database, std::time::Duration::from_secs(9));
+    let client = pool.unwrap().get().await.unwrap();
+    let mut sql = format!("CREATE SCHEMA {decoys}; SET search_path = {decoys};");
+    let fails = "language plpgsql as $$ begin raise exception 'a decoy ran'; end $$;";
+    for signature in [
+        "to_jsonb(bigint) returns jsonb",
+        "to_jsonb(boolean) returns jsonb",
+        "jsonb_build_object(text, text, text, double precision) returns jsonb",
+        "jsonb_build_object(text, text, text, bigint) returns jsonb",
+        "jsonb_build_object(text, text, text, text) returns jsonb",
+        "jsonb_build_object(text, text, text, uuid) returns jsonb",
+        "to_timestamp(bigint) returns timestamptz",
+        "ltrim(text, \"char\") returns text",
+        "quote_ident(name) returns text",
+        "q(text, text, text) returns jsonb",
+        "q(text, text, jsonb) returns jsonb",
+        "t(text, text) returns text",
+        "\"with\"(text, text) returns text",
+        "pull(text, text, bigint, jsonb) returns jsonb",
+        "create_store(text) returns text",
+        "create_store(text, text) returns text",
+        "drop_store(text) returns text",
+        "big(bigint, integer) returns bigint",
+        "span(bigint, interval) returns interval",
+    ] {
+        sql += &format!("create function {signature} {fails}");
+    }
+    for (op, right, function) in [
+        ("%", "integer", "big"),
+        ("*", "integer", "big"),
+        ("/", "integer", "big"),
+        ("*", "interval", "span"),
+    ] {
+        sql += &format!(
+            "create operator {op} (leftarg = bigint, rightarg = {right}, function = {function});"
+        );
+    }
+    client.batch_execute(&sql).await.unwrap();
+
+    f.server = TestServer::start_with(|c| {
+        let url = &mut c.database.connection_string;
+        let separator = if url.contains('?') { '&' } else { '?' };
+        *url += &format!("{separator}options=-csearch_path%3D{decoys},public");
+    })
+    .await;
+    let alice = f.id_of("Alice").await;
+    for (op, args) in [
+        (":tx-range", "{}".to_string()),
+        (":datoms", "{:index :eavt}".to_string()),
+        (
+            ":index-range",
+            r#"{:attrid :p/born :start #inst "1960-01-01T00:00:00Z"}"#.to_string(),
+        ),
+        (
+            ":datoms",
+            "{:index :avet :components [:p/kind :kind/x]}".to_string(),
+        ),
+        (":pull", format!("{{:pattern [*] :entity-id {alice}}}")),
+        (":transact", r#"{:tx-data [{:p/name "Eve"}]}"#.to_string()),
+        (":with", r#"{:tx-data [{:p/name "Mallory"}]}"#.to_string()),
+        (":db-stats", "{}".to_string()),
+        (":delete-db", "{}".to_string()),
+        (":create-db", "{}".to_string()),
+    ] {
+        f.ok(op, &args).await;
+    }
+    let drop = format!("DROP SCHEMA {decoys} CASCADE");
+    client.batch_execute(&drop).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires live PostgreSQL"]
+async fn a_db_id_where_it_has_no_meaning_is_refused() {
+    let f = Fixture::new().await;
+    let id = format!("{}@{}", f.store, f.basis_t().await);
+    for (op, args) in [
+        (":transact", "{:tx-data []}"),
+        (":with", "{:tx-data []}"),
+        (":datoms", "{:index :eavt}"),
+        (":tx-range", "{}"),
+        (":basis-t", "{}"),
+    ] {
+        let args = args.strip_prefix('{').unwrap();
+        let request = format!("{{:op {op} :args {{:db-id {id:?} {args}}}");
+        let reply = f.raw(&request).await;
+        assert!(reply.contains(":db-id works with"), "{op}: {reply}");
+    }
+}
+
+/// serde_json can't read a reply this deep.
+#[tokio::test]
+#[ignore = "requires live PostgreSQL"]
+async fn a_reply_that_is_too_deep_is_an_error() {
+    let f = Fixture::new().await;
+    let chain: String = (0..140)
+        .map(|i| {
+            format!(
+                "{{:db/id \"n{i}\" :p/name \"n{i}\" :p/friend \"n{}\"}}",
+                i + 1
+            )
+        })
+        .collect();
+    let tx = format!("{{:tx-data [{chain} {{:db/id \"n140\" :p/name \"n140\"}}]}}");
+    f.ok(":transact", &tx).await;
+    let start = f.id_of("n0").await;
+    let pull = |depth| format!("{{:pattern [{{:p/friend {depth}}}] :entity-id {start}}}");
+    f.ok(":pull", &pull(20)).await;
+    let error = f.err(":pull", &pull(139)).await;
+    assert!(error.contains("recursion limit"), "{error}");
+}
+
+/// One time limit for all entities of a `:pull-many`.
+#[tokio::test]
+#[ignore = "requires live PostgreSQL"]
+async fn pull_many_has_one_time_limit() {
+    let mut f = Fixture::new().await;
+    f.server = TestServer::start_with(|c| c.server.timeout = 1).await;
+    let alice = f.id_of("Alice").await.to_string();
+    let args = format!(
+        "{{:pattern [*] :entity-ids [{}]}}",
+        vec![alice; 200_000].join(" ")
+    );
+    let start = std::time::Instant::now();
+    let error = f.err(":pull-many", &args).await;
+    assert!(
+        error.contains(":cognitect.anomalies/interrupted"),
+        "{error}"
+    );
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}
+
+/// Every double comes back as it was sent, in both directions and all formats.
+#[tokio::test]
+#[ignore = "requires live PostgreSQL"]
+async fn doubles_keep_every_digit() {
+    let f = Fixture::new().await;
+    // serde_json's fast parser gets the last digit of these wrong.
+    let doubles = [
+        "0.9073038322028689",
+        "0.9538142134665243",
+        "1.7976931348623157e308",
+    ];
+    let post = |body: String| {
+        let request = f.server.client.request(Method::POST, "/");
+        let request = request
+            .header("content-type", "application/transit+json")
+            .body(body);
+        async { request.send().await.unwrap().text().await.unwrap() }
+    };
+    for d in doubles {
+        let store = &f.store;
+        let tx = format!(
+            r#"["^ ","~:op","~:transact","~:args",["^ ","~:db-name","{store}","~:tx-data",[["~:db/add",["~:p/name","Bob"],"~:p/score",{d}]]]]"#
+        );
+        let report = post(tx).await;
+        assert!(report.contains("~:result"), "{report}");
+        let score = "[:find ?s . :where [?e :p/name \"Bob\"] [?e :p/score ?s]]";
+        assert_eq!(f.query(score, "[]").await, d);
+        let holder = "[:find ?n . :in ?s :where [?e :p/score ?s] [?e :p/name ?n]]";
+        assert_eq!(f.query(holder, &format!("[{d}]")).await, "\"Bob\"", "{d}");
+    }
 }

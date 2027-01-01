@@ -41,10 +41,16 @@ pub fn read_transit_msgpack(input: &[u8]) -> Res<Value> {
 /// Transit's code numbering: a code is one or two base-44 digits after `^`,
 /// and the numbering starts over when two digits are used up.
 #[derive(Default)]
-struct KeyCache(Vec<String>);
+struct KeyCache {
+    strings: Vec<String>,
+    /// How many bytes the codes so far stood for.
+    expanded: usize,
+}
 
 impl KeyCache {
     const DIGITS: usize = 44;
+    /// Codes of two bytes can stand for a string of megabytes, over and over.
+    const MAX_EXPANDED: usize = crate::server::MAX_BODY_SIZE;
 
     /// The string `s` stands for: itself, or the earlier one its code names.
     fn resolve(&mut self, s: &str, is_map_key: bool) -> Res<String> {
@@ -52,17 +58,21 @@ impl KeyCache {
             let index = s[1..].bytes().try_fold(0, |n, b| {
                 Some(n * Self::DIGITS + usize::from(b.checked_sub(b'0')?))
             });
-            return index
-                .and_then(|i| self.0.get(i))
-                .cloned()
-                .ok_or_else(|| invalid(format!("unknown cache code {s:?}")));
+            let string = index
+                .and_then(|i| self.strings.get(i))
+                .ok_or_else(|| invalid(format!("unknown cache code {s:?}")))?;
+            self.expanded += string.len();
+            if self.expanded > Self::MAX_EXPANDED {
+                return Err(invalid("the cache codes stand for too much text"));
+            }
+            return Ok(string.clone());
         }
         let tagged = ["~:", "~$", "~#"].iter().any(|t| s.starts_with(t));
         if s.len() > 3 && (is_map_key || tagged) {
-            if self.0.len() == Self::DIGITS * Self::DIGITS {
-                self.0.clear();
+            if self.strings.len() == Self::DIGITS * Self::DIGITS {
+                self.strings.clear();
             }
-            self.0.push(s.to_string());
+            self.strings.push(s.to_string());
         }
         Ok(s.to_string())
     }
@@ -177,7 +187,11 @@ fn decode_string(s: &str) -> Res<Value> {
         ':' => token(tagged)?,
         '$' => token(rest)?,
         'i' => Value::Integer(rest.parse().map_err(|_| bad())?),
-        'n' => Value::BigInteger(rest.parse().map_err(|_| bad())?),
+        // The EDN reader limits how long the number can be.
+        'n' => match read_edn(&format!("{rest}N"))? {
+            v @ Value::BigInteger(_) => v,
+            _ => return Err(bad()),
+        },
         'd' => Value::Float(rest.parse::<f64>().map_err(|_| bad())?.into()),
         'z' => Value::Float(
             match rest {
@@ -498,5 +512,14 @@ mod tests {
         let mut deep = vec![0x91; 70];
         deep.push(1);
         assert!(read_transit_msgpack(&deep).is_err());
+    }
+
+    #[test]
+    fn cache_codes_cannot_multiply_a_request() {
+        let long = "a".repeat(1 << 20);
+        let request = |codes: usize| format!("[\"~:{long}\"{}]", ",\"^0\"".repeat(codes));
+        assert!(read_transit_json(&request(10)).is_ok());
+        let error = read_transit_json(&request(3000)).unwrap_err();
+        assert!(error.to_string().contains("cache codes"), "{error}");
     }
 }

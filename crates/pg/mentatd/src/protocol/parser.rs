@@ -203,6 +203,12 @@ fn query(args: &Args, basis: Basis) -> Result<Query, ParseError> {
 /// The store the arguments name: `:db-name`, or the one `:connect` put in the
 /// `:connection-id`. A connection id with no store in it means the default.
 fn store(args: &Args) -> Result<String, ParseError> {
+    if get(args, "db-id").is_some() {
+        return Err(ParseError::Invalid(
+            ":db-id works with queries, :pull and :pull-many only; name the store with :db-name"
+                .to_string(),
+        ));
+    }
     if let Some(name) = text(args, "db-name")? {
         return Ok(name);
     }
@@ -258,6 +264,7 @@ fn input_json(value: &Value) -> Result<serde_json::Value, ParseError> {
         Value::Float(_) => json!({"_t": "double", "v": "-Infinity"}),
         Value::Instant(t) => json!({"_t": "inst", "v": t.to_micros()}),
         Value::Uuid(u) => json!({"_t": "uuid", "v": u.to_string()}),
+        Value::Bytes(b) => json!({"_t": "bytes", "v": hex::encode(b)}),
         Value::Vector(vs) => vs.iter().map(input_json).collect::<Result<_, _>>()?,
         Value::List(vs) => vs.iter().map(input_json).collect::<Result<_, _>>()?,
         Value::Set(vs) => vs.iter().map(input_json).collect::<Result<_, _>>()?,

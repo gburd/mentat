@@ -129,10 +129,11 @@ pg_mentat/
     src/
       main.rs             # Entry point
       server.rs           # Axum routes, request handling
+      ops.rs              # What each operation does in PostgreSQL
+      pool.rs             # Connections and TLS
       websocket.rs        # WebSocket support
       stream.rs           # Streaming query responses
-      db_cache.rs         # Database snapshot cache
-      session.rs          # Client session management
+      protocol/           # EDN and Transit
 ```
 
 ## Code Style
