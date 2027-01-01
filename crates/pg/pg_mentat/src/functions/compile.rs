@@ -801,9 +801,15 @@ impl<'q> Compiler<'q> {
     /// which is not what they are where a value can have any type.
     fn type_given(&self, b: &mut Body, clauses: &[WhereClause]) -> Result<(), Error> {
         for (var, given) in &mut b.lits {
+            let named = clauses.iter().find_map(|c| match c {
+                WhereClause::TypeAnnotation(t) if t.variable.as_str() == var => {
+                    annotated_type(t).ok().map(ColTy::One)
+                }
+                _ => None,
+            });
             let here = self.bound_type(&Variable::from_valid_name(var), clauses);
             let around = b.env.get(var).map(Term::ty);
-            for place in [around, here].into_iter().flatten() {
+            for place in [named, around, here].into_iter().flatten() {
                 let ColTy::One(ty) = place else { continue };
                 if ty != given.ty && self.lit_as(&given.lit, ty)?.is_some() {
                     given.ty = ty;
@@ -1582,11 +1588,7 @@ impl<'q> Compiler<'q> {
 
     /// `[(type ?v :db.type/long)]`.
     fn type_annotation(&mut self, b: &mut Body, t: &TypeAnnotation) -> Result<(), Error> {
-        let name = t.value_type.to_string();
-        let ty = name
-            .strip_prefix(":db.type/")
-            .and_then(Ty::from_name)
-            .ok_or_else(|| format!(":db.error/unknown-type {name} is not a value type."))?;
+        let ty = annotated_type(t)?;
         let var = t.variable.as_str();
         let Some(term) = self.term(b, var)? else {
             return Err(format!(
@@ -1925,6 +1927,13 @@ impl<'q> Compiler<'q> {
         rows.push(new);
         Ok(())
     }
+}
+
+fn annotated_type(t: &TypeAnnotation) -> Result<Ty, Error> {
+    let name = t.value_type.to_string();
+    name.strip_prefix(":db.type/")
+        .and_then(Ty::from_name)
+        .ok_or_else(|| format!(":db.error/unknown-type {name} is not a value type.").into())
 }
 
 /// The one variable that a function's result is bound to.

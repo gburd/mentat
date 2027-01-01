@@ -161,6 +161,19 @@ mod tests {
                 json!(5),
                 &["yes"],
             ),
+            (
+                "[(type ?v :db.type/ref)]",
+                "[?f _ ?v]",
+                json!(y),
+                &["no", "yes"],
+            ),
+            // The attribute has the last word.
+            (
+                "[?f :i/double ?v]",
+                "[(type ?v :db.type/long)]",
+                json!(5),
+                &[],
+            ),
             // A place in a not says nothing about the value outside of it.
             (
                 "[_ :i/id _]",
