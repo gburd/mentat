@@ -1,8 +1,11 @@
 use crate::config::Config;
 use crate::metrics;
-use crate::ops;
+use crate::ops::{self, OpError};
 use crate::pool::DbPool;
-use crate::protocol::{parser::parse_operation, Format, Response};
+use crate::protocol::{
+    parser::{parse_operation, ParseError},
+    Anomaly, Format, Response,
+};
 use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode},
@@ -13,7 +16,7 @@ use axum::{
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, warn};
 
 // ============================================================================
@@ -80,6 +83,17 @@ pub struct AppState {
     pool: DbPool,
     config: Arc<Config>,
     circuit_breaker: Arc<CircuitBreaker>,
+    extension_schema: Arc<OnceCell<String>>,
+}
+
+/// Is version `has` of pg_mentat new enough for version `needs` of mentatd:
+/// of the same minor version, or a later one?
+fn new_enough(has: &str, needs: &str) -> bool {
+    let minor = |v: &str| -> Option<(u32, u32)> {
+        let mut parts = v.split('.').map(|n| n.parse().ok());
+        Some((parts.next()??, parts.next()??))
+    };
+    minor(has) >= minor(needs)
 }
 
 impl AppState {
@@ -90,7 +104,36 @@ impl AppState {
             pool,
             config: Arc::new(config),
             circuit_breaker: Arc::new(circuit_breaker),
+            extension_schema: Arc::default(),
         }
+    }
+
+    /// The quoted name of the schema that pg_mentat's functions are in. An error
+    /// if the database has no pg_mentat or one that is too old; that isn't
+    /// remembered, so installing or updating it needs no restart.
+    pub async fn extension_schema(&self, client: &tokio_postgres::Client) -> Result<&str, OpError> {
+        let look_up = || async {
+            let sql = "SELECT pg_catalog.quote_ident(n.nspname::text), e.extversion \
+                       FROM pg_catalog.pg_extension e \
+                       JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+                       WHERE e.extname = 'pg_mentat'";
+            let Some(row) = client.query_opt(sql, &[]).await? else {
+                return Err(OpError::Extension(
+                    "pg_mentat isn't installed in this database: run CREATE EXTENSION pg_mentat"
+                        .to_string(),
+                ));
+            };
+            let (version, needs) = (row.get(1), env!("CARGO_PKG_VERSION"));
+            if !new_enough(version, needs) {
+                return Err(OpError::Extension(format!(
+                    "mentatd {needs} doesn't work with pg_mentat {version}: install the new \
+                     version and run ALTER EXTENSION pg_mentat UPDATE"
+                )));
+            }
+            Ok(row.get(0))
+        };
+        let schema = self.extension_schema.get_or_try_init(look_up).await?;
+        Ok(schema.as_str())
     }
 
     pub fn pool(&self) -> &DbPool {
@@ -245,15 +288,20 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     result == 0
 }
 
-/// Ready when a query gets through to PostgreSQL, within two seconds.
+/// Ready when a query gets through to PostgreSQL within two seconds, and the
+/// database has a pg_mentat that mentatd works with.
 async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
     let probe = async {
-        let client = state.pool.get().await.ok()?;
-        client.query_one("SELECT 1", &[]).await.ok()
+        let client = state.pool.get().await?;
+        state.extension_schema(&client).await?;
+        client.query_one("SELECT 1", &[]).await?;
+        Ok::<_, OpError>(())
     };
+    let unavailable = |why: &str| (StatusCode::SERVICE_UNAVAILABLE, why.to_string());
     match tokio::time::timeout(Duration::from_secs(2), probe).await {
-        Ok(Some(_)) => (StatusCode::OK, "mentatd ready"),
-        _ => (StatusCode::SERVICE_UNAVAILABLE, "database unavailable"),
+        Ok(Ok(())) => (StatusCode::OK, "mentatd ready".to_string()),
+        Ok(Err(OpError::Extension(why))) => unavailable(&why),
+        _ => unavailable("database unavailable"),
     }
 }
 
@@ -285,11 +333,11 @@ pub(crate) async fn answer(
         Ok(request) => {
             let result = match parse_operation(&request) {
                 Ok(op) => ops::execute(op, state).await.map_err(Into::into),
-                Err(e) => Err(e.into()),
+                Err(e) => Err(unreadable(e)),
             };
             (crate::protocol::parser::request_id(&request), result)
         }
-        Err(e) => (None, Err(e.into())),
+        Err(e) => (None, Err(unreadable(e))),
     };
     let response = match result {
         Ok(result) => Response::Success { result },
@@ -299,6 +347,13 @@ pub(crate) async fn answer(
         }
     };
     reply_format.write(&response, request_id.as_deref())
+}
+
+/// Counts a request that never became an operation; `ops::execute` counts the
+/// other errors.
+fn unreadable(error: ParseError) -> Anomaly {
+    metrics::ERROR_COUNT.inc();
+    error.into()
 }
 
 /// The format comes from `Content-Type`; the reply uses the one `Accept`
@@ -327,6 +382,21 @@ mod tests {
         assert!(constant_time_eq(b"", b""));
         assert!(!constant_time_eq(b"secret", b"secreT"));
         assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    }
+
+    #[test]
+    fn pg_mentat_must_be_of_the_same_minor_version_or_later() {
+        for (has, ok) in [
+            ("1.22.9", false),
+            ("1.23.0", true),
+            ("1.23.4", true),
+            ("1.100.0", true),
+            ("2.0.0", true),
+            ("0.99.0", false),
+            ("odd", false),
+        ] {
+            assert_eq!(new_enough(has, "1.23.1"), ok, "{has}");
+        }
     }
 
     #[tokio::test]

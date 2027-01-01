@@ -29,6 +29,8 @@ pub enum OpError {
     NotFound(String),
     #[error("Unexpected reply from pg_mentat: {0}")]
     Reply(String),
+    #[error("{0}")]
+    Extension(String),
     #[error(
         "Service temporarily unavailable: {errors} connection errors in the last {window_secs}s"
     )]
@@ -49,6 +51,7 @@ impl From<OpError> for Anomaly {
             ),
             OpError::NotFound(_) => (AnomalyCategory::NotFound, "not-found".to_string()),
             OpError::Reply(_) => (AnomalyCategory::Fault, "fault".to_string()),
+            OpError::Extension(_) => (AnomalyCategory::Unavailable, "unavailable".to_string()),
             OpError::Database(e) => classify(&e),
         };
         Self {
@@ -189,6 +192,7 @@ async fn run(op: Operation, state: &AppState) -> Res<ResponseValue> {
         Operation::Transact { store, tx_data } => transact(&store, &tx_data, state).await,
         op => {
             let client = state.pool().get().await?;
+            let ext = state.extension_schema(&client).await?;
             match op {
                 Operation::ListDatabases => {
                     let sql = "SELECT store_name FROM mentat.stores ORDER BY store_id";
@@ -198,11 +202,13 @@ async fn run(op: Operation, state: &AppState) -> Res<ResponseValue> {
                 }
                 // Datomic answers whether the call changed anything.
                 Operation::CreateDatabase { db_name } => {
-                    let done = client.execute("SELECT create_store($1)", &[&db_name]).await;
+                    let sql = format!("SELECT {ext}.create_store($1::text, NULL::text)");
+                    let done = client.execute(&sql, &[&db_name]).await;
                     Ok(Boolean(changed(done, "store-exists")?))
                 }
                 Operation::DeleteDatabase { db_name } => {
-                    let done = client.execute("SELECT drop_store($1)", &[&db_name]).await;
+                    let sql = format!("SELECT {ext}.drop_store($1::text)");
+                    let done = client.execute(&sql, &[&db_name]).await;
                     Ok(Boolean(changed(done, "store-not-found")?))
                 }
                 Operation::Connect { db_name } => connect(&client, &db_name).await,
@@ -227,18 +233,17 @@ async fn run(op: Operation, state: &AppState) -> Res<ResponseValue> {
                     basis,
                     pattern,
                     entity_id,
-                } => pull(&client, &basis, &pattern, entity_id).await,
+                } => {
+                    let entities = pull(&client, ext, &basis, &pattern, &[entity_id]).await?;
+                    Ok(entities.into_iter().next().unwrap_or(ResponseValue::Nil))
+                }
                 Operation::PullMany {
                     basis,
                     pattern,
                     entity_ids,
-                } => {
-                    let mut entities = Vec::with_capacity(entity_ids.len());
-                    for id in entity_ids {
-                        entities.push(pull(&client, &basis, &pattern, id).await?);
-                    }
-                    Ok(Vector(entities))
-                }
+                } => Ok(Vector(
+                    pull(&client, ext, &basis, &pattern, &entity_ids).await?,
+                )),
                 Operation::Datoms(datoms) => read_datoms(&client, &datoms).await,
                 Operation::TxRange { store, start, end } => {
                     tx_range(&client, &store, start, end).await
@@ -262,8 +267,8 @@ async fn run(op: Operation, state: &AppState) -> Res<ResponseValue> {
                     }
                 }
                 Operation::With { store, tx_data } => {
-                    let sql = r#"SELECT "with"($1, $2)"#;
-                    let row = client.query_one(sql, &[&store, &tx_data]).await?;
+                    let sql = format!(r#"SELECT {ext}."with"($1::text, $2::text)"#);
+                    let row = client.query_one(&sql, &[&store, &tx_data]).await?;
                     tx_report(row.get(0))
                 }
                 Operation::Health | Operation::Query(_) | Operation::Transact { .. } => {
@@ -287,7 +292,7 @@ fn changed(done: Result<u64, tokio_postgres::Error>, nothing_to_do: &str) -> Res
 /// that is what `:connect` accepted before it named stores.
 async fn connect(client: &Client, db_name: &str) -> Res<ResponseValue> {
     let sql = "SELECT EXISTS (SELECT 1 FROM mentat.stores WHERE store_name = $1), \
-               $1 = current_database()";
+               $1 = pg_catalog.current_database()";
     let row = client.query_one(sql, &[&db_name]).await?;
     let store = match (row.get(0), row.get(1)) {
         (true, _) => db_name,
@@ -319,13 +324,14 @@ pub async fn run_query(query: &Query, state: &AppState) -> Res<QueryResult> {
     if let Some(offset) = query.offset {
         options["offset"] = json!(offset);
     }
-    let sql = "SELECT q($1, $2, $3)";
     let params: [&(dyn ToSql + Sync); 3] = [&query.basis.store, &query.query, &options];
 
     let mut client = state.pool().get().await?;
+    let ext = state.extension_schema(&client).await?;
+    let sql = &format!("SELECT {ext}.q($1::text, $2::text, $3::jsonb)");
     let row = match query.timeout {
         // A request can shorten the server's limit, not lengthen it.
-        Some(ms) if ms < state.timeout_ms() => {
+        Some(ms) if state.timeout_ms() == 0 || ms < state.timeout_ms() => {
             let tx = client.transaction().await?;
             let ms = ms.max(1); // 0 would mean no limit at all
             tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
@@ -338,7 +344,7 @@ pub async fn run_query(query: &Query, state: &AppState) -> Res<QueryResult> {
     };
     metrics::QUERY_DURATION.observe(start.elapsed().as_secs_f64());
 
-    let mut reply: Json = row.get(0);
+    let mut reply = json_at(&row, 0)?;
     let result = reply
         .get_mut("result")
         .map(Json::take)
@@ -352,13 +358,33 @@ pub async fn run_query(query: &Query, state: &AppState) -> Res<QueryResult> {
     })
 }
 
-async fn pull(client: &Client, basis: &Basis, pattern: &str, entity: i64) -> Res<ResponseValue> {
+/// Pull every entity in one statement, so that one `statement_timeout` bounds
+/// them all.
+async fn pull(
+    client: &Client,
+    ext: &str,
+    basis: &Basis,
+    pattern: &str,
+    entities: &[i64],
+) -> Res<Vec<ResponseValue>> {
     let options = basis_options(basis);
-    let sql = "SELECT pull($1, $2, $3, $4)";
-    let row = client
-        .query_one(sql, &[&basis.store, &pattern, &entity, &options])
+    let sql = format!(
+        "SELECT {ext}.pull($1::text, $2::text, id, $4::jsonb) \
+         FROM pg_catalog.unnest($3::bigint[]) WITH ORDINALITY AS ids (id, n) ORDER BY n"
+    );
+    let rows = client
+        .query(&sql, &[&basis.store, &pattern, &entities, &options])
         .await?;
-    Ok(from_json(row.get(0)))
+    rows.iter().map(|r| json_at(r, 0).map(from_json)).collect()
+}
+
+/// The JSON in a column. serde_json refuses some that PostgreSQL can send: more
+/// than 128 levels of nesting.
+fn json_at(row: &tokio_postgres::Row, column: usize) -> Res<Json> {
+    row.try_get(column).map_err(|e| {
+        let cause = std::error::Error::source(&e).map_or(e.to_string(), ToString::to_string);
+        OpError::Reply(cause)
+    })
 }
 
 /// pg_mentat's options for a basis. `tagged` makes it mark the values JSON
@@ -386,10 +412,9 @@ async fn transact(store: &str, tx_data: &str, state: &AppState) -> Res<ResponseV
     let mut attempt = 1;
     let row = loop {
         let client = state.pool().get().await?;
-        match client
-            .query_one("SELECT t($1, $2)", &[&store, &tx_data])
-            .await
-        {
+        let ext = state.extension_schema(&client).await?;
+        let sql = format!("SELECT {ext}.t($1::text, $2::text)");
+        match client.query_one(&sql, &[&store, &tx_data]).await {
             Ok(row) => break row,
             // Both abort the transaction, so running it again is safe.
             Err(e) if is_retryable(&e) => {
@@ -437,7 +462,7 @@ fn tx_report(report: &str) -> Res<ResponseValue> {
 
 /// The quoted name of the schema that holds a store's tables.
 async fn schema_of(client: &Client, store: &str) -> Res<String> {
-    let sql = "SELECT quote_ident(schema_name) FROM mentat.stores WHERE store_name = $1";
+    let sql = "SELECT pg_catalog.quote_ident(schema_name) FROM mentat.stores WHERE store_name = $1";
     match client.query_opt(sql, &[&store]).await? {
         Some(row) => Ok(row.get(0)),
         None => Err(OpError::NotFound(format!("Database {store:?}"))),
@@ -446,7 +471,7 @@ async fn schema_of(client: &Client, store: &str) -> Res<String> {
 
 async fn basis_t(client: &Client, store: &str) -> Res<i64> {
     let schema = schema_of(client, store).await?;
-    let sql = format!("SELECT COALESCE(max(tx), 0) FROM {schema}.transactions");
+    let sql = format!("SELECT COALESCE(pg_catalog.max(tx), 0) FROM {schema}.transactions");
     Ok(client.query_one(&sql, &[]).await?.get(0))
 }
 
@@ -458,10 +483,10 @@ async fn entid(client: &Client, schema: &str, ident: &str) -> Res<Option<i64>> {
 async fn db_stats(client: &Client, store: &str) -> Res<ResponseValue> {
     let schema = schema_of(client, store).await?;
     let sql = format!(
-        "SELECT (SELECT count(*) FROM {schema}.datoms WHERE added), \
-                (SELECT count(*) FROM {schema}.transactions), \
-                (SELECT count(*) FROM {schema}.schema), \
-                (SELECT COALESCE(max(tx), 0) FROM {schema}.transactions)"
+        "SELECT (SELECT pg_catalog.count(*) FROM {schema}.datoms WHERE added), \
+                (SELECT pg_catalog.count(*) FROM {schema}.transactions), \
+                (SELECT pg_catalog.count(*) FROM {schema}.schema), \
+                (SELECT COALESCE(pg_catalog.max(tx), 0) FROM {schema}.transactions)"
     );
     let row = client.query_one(&sql, &[]).await?;
     let keys = ["datoms", "transactions", "schema-attributes", "basis-t"];
@@ -473,19 +498,27 @@ async fn db_stats(client: &Client, store: &str) -> Res<ResponseValue> {
     ))
 }
 
+// A name without its schema finds functions and operators in every schema of the
+// role's search_path, and an exact match for the argument types wins wherever it
+// is. So SQL here names pg_catalog, and casts operands to types it has an exact
+// operator for.
+
 /// A datom's value as pg_mentat's tagged JSON.
 const VALUE_JSON: &str = "CASE value_type_tag \
-     WHEN 0 THEN to_jsonb(v_ref) \
-     WHEN 1 THEN to_jsonb(v_bool) \
-     WHEN 2 THEN to_jsonb(v_long) \
-     WHEN 3 THEN jsonb_build_object('_t', 'double', 'v', v_double) \
-     WHEN 4 THEN jsonb_build_object('_t', 'inst', 'v', \
-         EXTRACT(EPOCH FROM date_trunc('second', v_instant))::bigint * 1000000 \
-         + EXTRACT(MICROSECONDS FROM v_instant)::bigint % 1000000) \
-     WHEN 7 THEN jsonb_build_object('_t', 'string', 'v', v_text) \
-     WHEN 8 THEN jsonb_build_object('_t', 'keyword', 'v', v_keyword) \
-     WHEN 10 THEN jsonb_build_object('_t', 'uuid', 'v', v_uuid) \
-     WHEN 11 THEN jsonb_build_object('_t', 'bytes', 'v', encode(v_bytes, 'hex')) END";
+     WHEN 0 THEN pg_catalog.to_jsonb(v_ref) \
+     WHEN 1 THEN pg_catalog.to_jsonb(v_bool) \
+     WHEN 2 THEN pg_catalog.to_jsonb(v_long) \
+     WHEN 3 THEN pg_catalog.jsonb_build_object('_t', 'double', 'v', v_double) \
+     WHEN 4 THEN pg_catalog.jsonb_build_object('_t', 'inst', 'v', \
+         (EXTRACT(EPOCH FROM pg_catalog.date_trunc('second', v_instant))::bigint \
+             OPERATOR(pg_catalog.*) 1000000::bigint) \
+         OPERATOR(pg_catalog.+) (EXTRACT(MICROSECONDS FROM v_instant)::bigint \
+             OPERATOR(pg_catalog.%) 1000000::bigint)) \
+     WHEN 7 THEN pg_catalog.jsonb_build_object('_t', 'string', 'v', v_text) \
+     WHEN 8 THEN pg_catalog.jsonb_build_object('_t', 'keyword', 'v', v_keyword) \
+     WHEN 10 THEN pg_catalog.jsonb_build_object('_t', 'uuid', 'v', v_uuid) \
+     WHEN 11 THEN pg_catalog.jsonb_build_object('_t', 'bytes', 'v', \
+         pg_catalog.encode(v_bytes, 'hex')) END";
 
 /// Index order among values: by type, then by value.
 const VALUE_ORDER: &str = "value_type_tag, v_ref, v_bool, v_long, v_double, \
@@ -544,20 +577,24 @@ impl Conditions {
             edn::Value::Keyword(k) => {
                 let p = self.param(k);
                 format!(
-                    "(v_keyword COLLATE \"C\" {op} ltrim({p}, ':') \
+                    "(v_keyword COLLATE \"C\" {op} pg_catalog.ltrim({p}, ':') \
                      OR v_ref {op} (SELECT entid FROM {schema}.idents WHERE ident = {p}))"
                 )
             }
             edn::Value::Instant(t) => {
                 let p = self.param(t.to_micros());
                 format!(
-                    "v_instant {op} to_timestamp({p}::bigint / 1000000) \
-                     + ({p}::bigint % 1000000) * interval '1 microsecond'"
+                    "v_instant {op} (pg_catalog.to_timestamp( \
+                         ({p}::bigint OPERATOR(pg_catalog./) 1000000::bigint)::float8) \
+                     OPERATOR(pg_catalog.+) \
+                         (({p}::bigint OPERATOR(pg_catalog.%) 1000000::bigint)::float8 \
+                         OPERATOR(pg_catalog.*) interval '1 microsecond'))"
                 )
             }
             edn::Value::Uuid(u) => format!("v_uuid {op} {}::uuid", self.param(u)),
             edn::Value::Bytes(b) => {
-                format!("v_bytes {op} decode({}, 'hex')", self.param(hex::encode(b)))
+                let p = self.param(hex::encode(b));
+                format!("v_bytes {op} pg_catalog.decode({p}, 'hex')")
             }
             other => {
                 return Err(ParseError::Invalid(format!("{other} can't be a datom's value")).into())
@@ -594,14 +631,14 @@ impl Conditions {
 }
 
 /// `[e a v tx added]`
-fn datom(row: &tokio_postgres::Row) -> ResponseValue {
-    ResponseValue::Vector(vec![
+fn datom(row: &tokio_postgres::Row) -> Res<ResponseValue> {
+    Ok(ResponseValue::Vector(vec![
         ResponseValue::Integer(row.get(0)),
         ResponseValue::Integer(row.get(1)),
-        from_json(row.get(2)),
+        from_json(json_at(row, 2)?),
         ResponseValue::Integer(row.get(3)),
         ResponseValue::Boolean(row.get(4)),
-    ])
+    ]))
 }
 
 async fn read_datoms(client: &Client, datoms: &Datoms) -> Res<ResponseValue> {
@@ -636,7 +673,8 @@ async fn read_datoms(client: &Client, datoms: &Datoms) -> Res<ResponseValue> {
     let rows = conditions
         .read(client, &source, &order.join(", "), datoms.limit)
         .await?;
-    Ok(ResponseValue::Vector(rows.iter().map(datom).collect()))
+    let datoms = rows.iter().map(datom).collect::<Res<_>>()?;
+    Ok(ResponseValue::Vector(datoms))
 }
 
 /// The log from `start` up to but not including `end`: `{:t tx :data [datom]}`
@@ -660,16 +698,14 @@ async fn tx_range(
     let rows = conditions.read(client, &source, &order, None).await?;
     let transactions = rows
         .chunk_by(|x, y| x.get::<_, i64>(3) == y.get::<_, i64>(3))
-        .map(|datoms| {
-            keyword_map(vec![
-                ("t", ResponseValue::Integer(datoms[0].get(3))),
-                (
-                    "data",
-                    ResponseValue::Vector(datoms.iter().map(datom).collect()),
-                ),
-            ])
+        .map(|rows| {
+            let datoms = rows.iter().map(datom).collect::<Res<_>>()?;
+            Ok(keyword_map(vec![
+                ("t", ResponseValue::Integer(rows[0].get(3))),
+                ("data", ResponseValue::Vector(datoms)),
+            ]))
         });
-    Ok(ResponseValue::Vector(transactions.collect()))
+    Ok(ResponseValue::Vector(transactions.collect::<Res<_>>()?))
 }
 
 fn keyword_map(entries: Vec<(&str, ResponseValue)>) -> ResponseValue {
@@ -699,12 +735,22 @@ fn from_json(json: Json) -> ResponseValue {
             if let Some(value) = tagged(&map) {
                 return value;
             }
-            let entries = map.into_iter().map(|(k, v)| {
-                let key = k.strip_prefix(':').unwrap_or(&k).to_string();
-                (ResponseValue::Keyword(key), from_json(v))
-            });
+            let entries = map.into_iter().map(|(k, v)| (map_key(k), from_json(v)));
             ResponseValue::Map(entries.collect())
         }
+    }
+}
+
+/// A keyword, except for a name a pull's `:as` gave that can't be one, such as
+/// `"two words"`.
+fn map_key(key: String) -> ResponseValue {
+    let name = key.strip_prefix(':').unwrap_or(&key);
+    let text = format!(":{name}");
+    match crate::protocol::parser::read_edn(&text) {
+        Ok(edn::Value::Keyword(k)) if k.to_string() == text => {
+            ResponseValue::Keyword(name.to_string())
+        }
+        _ => ResponseValue::String(key),
     }
 }
 
@@ -748,6 +794,23 @@ mod tests {
             (
                 json!({"_t": "bytes", "v": "00ff"}),
                 ResponseValue::Bytes(vec![0, 255]),
+            ),
+            (
+                json!({":as \"x\"": 1, "two words": 2, "Name": 3}),
+                ResponseValue::Map(vec![
+                    (
+                        ResponseValue::String(":as \"x\"".into()),
+                        ResponseValue::Integer(1),
+                    ),
+                    (
+                        ResponseValue::Keyword("Name".into()),
+                        ResponseValue::Integer(3),
+                    ),
+                    (
+                        ResponseValue::String("two words".into()),
+                        ResponseValue::Integer(2),
+                    ),
+                ]),
             ),
             (
                 json!({":db/id": 1, ":p/_boss": [2]}),
