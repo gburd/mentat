@@ -308,6 +308,68 @@ mod tests {
         }
     }
 
+    /// Up to 1.18.0 an excision left the current values of an entity, and a value asserted
+    /// again while the entity still showed it wasn't logged.  So a rebuild keeps current
+    /// values that the log lacks, and names them, if an excision ever had that entity id: up
+    /// to 1.17.2 one of a named store deleted log rows of the default store.  Without an
+    /// excision such a value is damage, and goes.
+    #[pg_test]
+    fn a_rebuild_keeps_what_was_asserted_again_after_an_excision() {
+        crate::ensure_extension_loaded();
+        // The default store's key first, as in a_rebuild_deletes_nothing_that_an_excision_left.
+        Spi::run("SELECT mentat._start_rebuild(0)").expect("lock");
+        Spi::run("SELECT create_store('exa')").expect("create_store");
+        // The rebuild as it is, but its WARNINGs are errors.
+        Spi::run(
+            "DO $d$ BEGIN EXECUTE replace(replace( \
+               pg_get_functiondef('mentat.rebuild_current_projection(bigint)'::regprocedure), \
+               'FUNCTION mentat.', 'FUNCTION pg_temp.'), 'RAISE WARNING', 'RAISE EXCEPTION'); END $d$; \
+             CREATE FUNCTION pg_temp.warning(store BIGINT) RETURNS TEXT LANGUAGE plpgsql AS $$ BEGIN \
+               PERFORM pg_temp.rebuild_current_projection(store); RETURN ''; \
+               EXCEPTION WHEN raise_exception THEN RETURN SQLERRM; END $$",
+        )
+        .expect("helpers");
+        for (store, sch) in [("default", "mentat"), ("exa", "mentat_exa")] {
+            Spi::run(&format!(
+                "SELECT t('{store}', '[{{:db/ident :x/plan :db/valueType :db.type/string \
+                                        :db/cardinality :db.cardinality/one}}]'); \
+                 SELECT t('{store}', '[{{:x/plan \"gold\"}}]'), t('{store}', '[{{:x/plan \"damage\"}}]'); \
+                 DELETE FROM {sch}.datoms_text_new WHERE v IN ('gold', 'damage'); \
+                 INSERT INTO mentat.excision_log (store_name, entity_ids) \
+                 SELECT 'exa', ARRAY[e] FROM {sch}.current_text WHERE v = 'gold'"
+            ))
+            .expect(store);
+            let id = text(&format!(
+                "SELECT store_id::text FROM mentat.stores WHERE store_name = '{store}'"
+            ));
+            let gold = text(&format!(
+                "SELECT e::text FROM {sch}.current_text WHERE v = 'gold'"
+            ));
+            let named = text(&format!("SELECT pg_temp.warning({id})"));
+            assert_eq!(
+                named,
+                format!("pg_mentat: 1 entities have current values that the log lacks, which stay: {gold}")
+            );
+            Spi::run(&format!("SELECT mentat.rebuild_current_projection({id})")).expect("rebuild");
+            let left = text(&format!(
+                "SELECT string_agg(v, ',') FROM {sch}.current_text WHERE v IN ('gold', 'damage')"
+            ));
+            assert_eq!(left, "gold", "{store}");
+
+            // What the WARNING's hint says to do to keep it for good.
+            Spi::run(&format!(
+                "SELECT t('{store}', '[[:db/retract {gold} :x/plan \"gold\"]]'); \
+                 SELECT t('{store}', '[[:db/add {gold} :x/plan \"gold\"]]')"
+            ))
+            .expect("log it");
+            assert_eq!(
+                text(&format!("SELECT pg_temp.warning({id})")),
+                "",
+                "{store}"
+            );
+        }
+    }
+
     /// A store can have the name of another one that is gone, and the same entity ids. A
     /// rebuild and a repair neither delete nor hide a fact of it because of the other's
     /// excisions, and an excision older than the store isn't even named. The log of

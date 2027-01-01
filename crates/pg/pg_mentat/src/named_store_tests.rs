@@ -4139,6 +4139,14 @@ mod tests {
 
             tx(store, "[{:ex/id \"dan\" :ex/tag \"new dan tag\"}]");
             assert_eq!(holder(&sch, "new dan tag"), dan, "{store}");
+            // A rebuild doesn't undo it.
+            let current = fact_rows(&sch);
+            Spi::run(&format!(
+                "SELECT mentat.rebuild_current_projection(store_id) FROM mentat.stores \
+                  WHERE store_name = '{store}'"
+            ))
+            .expect("rebuild");
+            assert_eq!(fact_rows(&sch), current, "{store}");
             // What the WARNING says to do about eve.
             Spi::run(&format!(
                 "SELECT mentat_excise(ARRAY[{}], '{store}')",

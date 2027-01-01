@@ -568,7 +568,8 @@ the repair deletes the spare rows, which recorded no change.
 
 A fact it reports as `skipped` has rows missing from its log, so no order fits:
 its current value and its history stay as they are. It doesn't list a current value that
-the log has never asserted: the rebuild removes that.
+the log has never asserted: the rebuild removes that, unless its entity was
+[once excised](#entities-excised-before-1190).
 
 The values of an attribute that was ever `:db.cardinality/many` are repaired one by
 one, also if it is `:db.cardinality/one` now: it could rightly hold several of them.
@@ -672,16 +673,18 @@ For a named store, write `mentat_acme` for `mentat`.
 
 #### What a rebuild does
 
-`mentat.rebuild_current_projection(store_id)` repairs the current-state tables
-from the log, and is safe on such a store. It changes only what the log proves: a
-fact that was asserted and never retracted is live (in the default store, unless its
-entity was [excised](#excised-entities-that-the-log-still-has)), and one that was never
-asserted is not. Where a fact was asserted and retracted, and its newest log row
-disagrees with the current state, it keeps the current state and names the fact
-in a `WARNING`, with what each side says. `repair_tx_order` settles most of those,
-and lists the rest (see above). Up to 1.22.0 the newest row won, so rows lost from
-the current-state tables came back, but so did replaced values. To get lost rows
-back now, run `repair_tx_order` with `trust => 'log'` after it.
+`mentat.rebuild_current_projection(store_id)` repairs the current-state tables from the
+log, and is safe on such a store. It changes only what the log proves: a fact that was
+asserted and never retracted is live (in the default store, unless its entity was
+[excised](#excised-entities-that-the-log-still-has)), and one that was never asserted is
+not. It keeps such a value only if `mentat_excise` once removed an entity with that id,
+and names it in a `WARNING`: up to 1.18.0, a value that was [asserted again after an
+excision](#entities-excised-before-1190) wasn't logged. Where a fact was asserted and
+retracted, and its newest log row disagrees with the current state, it keeps the current
+state and names the fact in a `WARNING`, with what each side says. `repair_tx_order`
+settles most of those, and lists the rest (see above). Up to 1.22.0 the newest row won,
+so rows lost from the current-state tables came back, but so did replaced values. To get
+lost rows back now, run `repair_tx_order` with `trust => 'log'` after it.
 
 Plan for the time, since every writer of the store waits during both. Measured on a
 c7i.8xlarge: a rebuild of 2 million log rows took 9 s. A real run of the repair with
@@ -932,6 +935,8 @@ again. See also [Excised texts](#excised-texts).
 ```sql
 SELECT mentat_excise(ARRAY[1000004], 'default');
 ```
+
+`mentat.rebuild_current_projection` keeps these values too, and names them.
 
 The packages 1.19.0 to 1.22.0 went by the store's name in `mentat.excision_log`. If a named
 store had taken the name of one with excisions, by a rename or after a `drop_store`, that
