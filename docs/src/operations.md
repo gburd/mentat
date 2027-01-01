@@ -623,8 +623,8 @@ that name, and in it the same ids are other entities.
 - In the default store, whose name never changes, a rebuild and a repair keep these facts
   out of the current state.
 - In a named store they treat these facts like all others, so **they can make excised data
-  current again**. The `WARNING` names every entity that `mentat_excise` removed from any
-  named store since this store was created, with the names those stores had.
+  current again**. For these, the `WARNING` goes by what `mentat_excise` removed from any
+  named store since this store was created, and says which names those stores had.
 
 **If you ever excised data that has to be gone**, for example personal data, those
 messages are not enough. The most common race left the value current, so the log and the
