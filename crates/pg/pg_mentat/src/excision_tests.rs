@@ -375,4 +375,55 @@ mod tests {
         .expect("an excision before the store was made");
         assert_eq!(named("exn_live"), (String::new(), String::new()));
     }
+
+    /// A rebuild that waited for an open transaction knows what that one wrote on an
+    /// excised entity, and keeps it out of the current state. In a database of its own: this
+    /// has to be committed in the default store.
+    #[pg_test]
+    fn a_rebuild_sees_what_the_writers_it_waited_for_left() {
+        use crate::upgrade_lock_tests::tests::{finish, get, on, setup};
+        const DB: &str = "mentat_exc_wait";
+        if !setup(DB) {
+            return;
+        }
+        get(
+            "up",
+            "t('default', '[{:db/ident :x/n :db/valueType :db.type/long \
+                             :db/cardinality :db.cardinality/one}]')",
+        );
+        on("rd", "BEGIN");
+        get("rd", "t('default', '[{:x/n 7}]')");
+        on(
+            "rd",
+            "INSERT INTO mentat.excision_log (entity_ids) \
+             SELECT ARRAY[e] FROM mentat.current_long WHERE v = 7",
+        );
+        on("rd", "DELETE FROM mentat.current_long WHERE v = 7");
+        Spi::run(
+            "SELECT dblink_send_query('up', 'SELECT mentat.rebuild_current_projection(0)::text')",
+        )
+        .expect("send");
+        let waits = format!(
+            "SELECT count(*)::text FROM pg_locks WHERE NOT granted AND locktype = 'advisory' \
+              AND database = (SELECT oid FROM pg_database WHERE datname = '{DB}')"
+        );
+        for _ in 0..200 {
+            if text(&waits) == "1" {
+                break;
+            }
+            Spi::run("SELECT pg_sleep(0.05)").expect("sleep");
+        }
+        let waited = text(&waits);
+        on("rd", "COMMIT");
+        for _ in 0..2 {
+            Spi::run("SELECT count(*) FROM dblink_get_result('up') AS t(r TEXT)").expect("rebuild");
+        }
+        let left = get(
+            "up",
+            "(SELECT count(*) FROM mentat.current_long WHERE v = 7) || ' ' || \
+             (SELECT count(*) FROM mentat.datoms_long_new WHERE v = 7)",
+        );
+        finish(DB);
+        assert_eq!((waited.as_str(), left.as_str()), ("1", "0 1"));
+    }
 }

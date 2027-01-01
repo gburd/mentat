@@ -1339,6 +1339,50 @@ mod tests {
         assert_eq!(left, "0");
     }
 
+    /// An on_write view has what a transaction wrote that was open when it was made: no
+    /// write gets in between its first rows and its trigger.
+    #[pg_test]
+    fn an_on_write_view_has_the_rows_of_an_open_writer() {
+        let Some(r) = Race::new("cw_first") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let raced = r.race_sql(
+            "t('cw_first', '[{:o/n 1}]')",
+            "materialize('cw_first', 'v', '[:find ?v :where [_ :o/n ?v]]', 'on_write')",
+        );
+        let rows = get(
+            "cw_a",
+            "SELECT string_agg(v::text, ',') FROM mentat_cw_first.v",
+        );
+        r.finish();
+        assert_eq!(raced, (true, String::new()));
+        assert_eq!(rows, "1");
+    }
+
+    /// subscribe() holds nothing while it waits for the store's writers, so one of them can
+    /// make a subscription of the same name first.
+    #[pg_test]
+    fn subscribe_waits_holding_nothing() {
+        let Some(r) = Race::new("cw_first_sub") else {
+            return;
+        };
+        r.t("cw_a", ORDER_SCHEMA);
+        let subscribe =
+            "SELECT subscribe('cw_first_sub', 'cw_first', '[:find ?v :where [_ :o/n ?v]]')";
+        on("cw_a", "BEGIN");
+        r.t("cw_a", "[{:o/n 1}]");
+        send("cw_b", subscribe);
+        let waited = waits("cw_b");
+        send("cw_a", subscribe);
+        let writer = error_of("cw_a");
+        on("cw_a", "COMMIT");
+        let second = error_of("cw_b");
+        r.finish();
+        assert_eq!((waited, writer.as_str()), (true, ""));
+        assert!(second.contains("already exists"), "{second}");
+    }
+
     /// Only an error that the query itself makes says that the query is broken, and that
     /// removing it helps. A timeout or a cancel is reported as it is.
     #[pg_test]

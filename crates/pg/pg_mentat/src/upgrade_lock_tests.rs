@@ -14,7 +14,7 @@
 
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
-mod tests {
+pub(crate) mod tests {
     use pgrx::prelude::*;
 
     const SCRIPT: &str = include_str!("../sql/pg_mentat--1.18.0--1.22.0.sql");
@@ -38,13 +38,13 @@ mod tests {
     }
 
     /// Run `sql` in session `c` (autocommit, or inside its open transaction).
-    fn on(c: &str, sql: &str) {
+    pub(crate) fn on(c: &str, sql: &str) {
         Spi::run_with_args("SELECT dblink_exec($1, $2)", &[c.into(), sql.into()])
             .unwrap_or_else(|e| panic!("{c}: {sql}: {e}"))
     }
 
     /// `SELECT <expr>` in session `c`, as text.
-    fn get(c: &str, expr: &str) -> String {
+    pub(crate) fn get(c: &str, expr: &str) -> String {
         Spi::get_one_with_args::<String>(
             "SELECT r FROM dblink($1, $2) AS t(r TEXT)",
             &[c.into(), format!("SELECT ({expr})::TEXT").into()],
@@ -83,7 +83,7 @@ mod tests {
     /// A fresh database `db` with pg_mentat and a named store lk_named, and
     /// sessions "up" (the upgrade) and "rd" (a client) on it. False without
     /// dblink. Each test has its own `db`: tests run in parallel.
-    fn setup(db: &str) -> bool {
+    pub(crate) fn setup(db: &str) -> bool {
         crate::ensure_extension_loaded();
         let available: i64 =
             Spi::get_one("SELECT count(*) FROM pg_available_extensions WHERE name = 'dblink'")
@@ -124,7 +124,7 @@ mod tests {
         true
     }
 
-    fn finish(db: &str) {
+    pub(crate) fn finish(db: &str) {
         Spi::run("SELECT dblink_disconnect('up'), dblink_disconnect('rd')").expect("close");
         on("lk_admin", &format!("DROP DATABASE {db}"));
         Spi::run("SELECT dblink_disconnect('lk_admin')").expect("close");
