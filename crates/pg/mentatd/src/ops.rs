@@ -202,12 +202,14 @@ async fn run(op: Operation, state: &AppState) -> Res<ResponseValue> {
                 }
                 // Datomic answers whether the call changed anything.
                 Operation::CreateDatabase { db_name } => {
-                    let sql = format!("SELECT {ext}.create_store($1::text, NULL::text)");
+                    let sql = format!(
+                        "SELECT {ext}.create_store($1::pg_catalog.text, NULL::pg_catalog.text)"
+                    );
                     let done = client.execute(&sql, &[&db_name]).await;
                     Ok(Boolean(changed(done, "store-exists")?))
                 }
                 Operation::DeleteDatabase { db_name } => {
-                    let sql = format!("SELECT {ext}.drop_store($1::text)");
+                    let sql = format!("SELECT {ext}.drop_store($1::pg_catalog.text)");
                     let done = client.execute(&sql, &[&db_name]).await;
                     Ok(Boolean(changed(done, "store-not-found")?))
                 }
@@ -267,7 +269,8 @@ async fn run(op: Operation, state: &AppState) -> Res<ResponseValue> {
                     }
                 }
                 Operation::With { store, tx_data } => {
-                    let sql = format!(r#"SELECT {ext}."with"($1::text, $2::text)"#);
+                    let sql =
+                        format!(r#"SELECT {ext}."with"($1::pg_catalog.text, $2::pg_catalog.text)"#);
                     let row = client.query_one(&sql, &[&store, &tx_data]).await?;
                     tx_report(row.get(0))
                 }
@@ -328,7 +331,8 @@ pub async fn run_query(query: &Query, state: &AppState) -> Res<QueryResult> {
 
     let mut client = state.pool().get().await?;
     let ext = state.extension_schema(&client).await?;
-    let sql = &format!("SELECT {ext}.q($1::text, $2::text, $3::jsonb)");
+    let sql =
+        &format!("SELECT {ext}.q($1::pg_catalog.text, $2::pg_catalog.text, $3::pg_catalog.jsonb)");
     let row = match query.timeout {
         // A request can shorten the server's limit, not lengthen it.
         Some(ms) if state.timeout_ms() == 0 || ms < state.timeout_ms() => {
@@ -369,7 +373,7 @@ async fn pull(
 ) -> Res<Vec<ResponseValue>> {
     let options = basis_options(basis);
     let sql = format!(
-        "SELECT {ext}.pull($1::text, $2::text, id, $4::jsonb) \
+        "SELECT {ext}.pull($1::pg_catalog.text, $2::pg_catalog.text, id, $4::pg_catalog.jsonb) \
          FROM pg_catalog.unnest($3::bigint[]) WITH ORDINALITY AS ids (id, n) ORDER BY n"
     );
     let rows = client
@@ -413,7 +417,7 @@ async fn transact(store: &str, tx_data: &str, state: &AppState) -> Res<ResponseV
     let row = loop {
         let client = state.pool().get().await?;
         let ext = state.extension_schema(&client).await?;
-        let sql = format!("SELECT {ext}.t($1::text, $2::text)");
+        let sql = format!("SELECT {ext}.t($1::pg_catalog.text, $2::pg_catalog.text)");
         match client.query_one(&sql, &[&store, &tx_data]).await {
             Ok(row) => break row,
             // Both abort the transaction, so running it again is safe.
@@ -535,7 +539,7 @@ struct Conditions {
 impl Conditions {
     fn param(&mut self, value: impl ToString) -> String {
         self.params.push(value.to_string());
-        format!("(${}::text)", self.params.len())
+        format!("(${}::pg_catalog.text)", self.params.len())
     }
 
     /// `e` or `a` equals an entity id, or the entity an ident names.
@@ -572,7 +576,7 @@ impl Conditions {
                 let p = self.param(i);
                 format!("(v_long {op} {p}::bigint OR v_ref {op} {p}::bigint)")
             }
-            edn::Value::Float(f) => format!("v_double {op} {}::float8", self.param(f.0)),
+            edn::Value::Float(f) => format!("v_double {op} {}::pg_catalog.float8", self.param(f.0)),
             edn::Value::Text(s) => format!("v_text COLLATE \"C\" {op} {}", self.param(s)),
             edn::Value::Keyword(k) => {
                 let p = self.param(k);
@@ -585,13 +589,13 @@ impl Conditions {
                 let p = self.param(t.to_micros());
                 format!(
                     "v_instant {op} (pg_catalog.to_timestamp( \
-                         ({p}::bigint OPERATOR(pg_catalog./) 1000000::bigint)::float8) \
+                         ({p}::bigint OPERATOR(pg_catalog./) 1000000::bigint)::pg_catalog.float8) \
                      OPERATOR(pg_catalog.+) \
-                         (({p}::bigint OPERATOR(pg_catalog.%) 1000000::bigint)::float8 \
+                         (({p}::bigint OPERATOR(pg_catalog.%) 1000000::bigint)::pg_catalog.float8 \
                          OPERATOR(pg_catalog.*) interval '1 microsecond'))"
                 )
             }
-            edn::Value::Uuid(u) => format!("v_uuid {op} {}::uuid", self.param(u)),
+            edn::Value::Uuid(u) => format!("v_uuid {op} {}::pg_catalog.uuid", self.param(u)),
             edn::Value::Bytes(b) => {
                 let p = self.param(hex::encode(b));
                 format!("v_bytes {op} pg_catalog.decode({p}, 'hex')")

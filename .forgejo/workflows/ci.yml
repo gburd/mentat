@@ -58,7 +58,7 @@ jobs:
         run: python3 scripts/pg/check-script-search-path.py
       # And what runs later, as the caller, names the schema of what it uses.
       - name: SQL names the schema of every function, catalog and type
-        run: python3 scripts/pg/check-sql-names.py crates/pg/pg_mentat
+        run: python3 scripts/pg/check-sql-names.py
       - name: The GitHub and Forgejo workflows are the same
         run: |
           jobs() { sed -n '/^on:/,$p' "$1"; }

@@ -113,7 +113,7 @@ impl AppState {
     /// remembered, so installing or updating it needs no restart.
     pub async fn extension_schema(&self, client: &tokio_postgres::Client) -> Result<&str, OpError> {
         let look_up = || async {
-            let sql = "SELECT pg_catalog.quote_ident(n.nspname::text), e.extversion \
+            let sql = "SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text), e.extversion \
                        FROM pg_catalog.pg_extension e \
                        JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
                        WHERE e.extname = 'pg_mentat'";
