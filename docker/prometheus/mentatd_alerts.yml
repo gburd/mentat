@@ -49,20 +49,7 @@ groups:
             p99 transaction latency is {{ $value | humanizeDuration }}.
             Check disk I/O and WAL configuration.
 
-      # Connection pool near capacity
-      - alert: MentatdPoolExhaustion
-        expr: |
-          mentatd_connection_pool_available < 2
-        for: 2m
-        labels:
-          severity: warning
-        annotations:
-          summary: "mentatd connection pool nearly exhausted"
-          description: >
-            Only {{ $value }} connections available.
-            Consider increasing pool_size or optimizing queries.
-
-      # Connection pool fully exhausted
+      # Connection pool exhausted
       - alert: MentatdPoolExhausted
         expr: |
           mentatd_connection_pool_available == 0 and mentatd_connection_pool_waiting > 0
