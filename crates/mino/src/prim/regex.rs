@@ -21,7 +21,7 @@
 use crate::collections::vector::PVec;
 use crate::error::{throw_classified, Throw};
 use crate::eval::Interp;
-use crate::prim::regex_cost::Cost;
+use crate::prim::regex_cost::{levels, Cost};
 use crate::prim::regex_vm::Vm;
 use crate::value::{RegexVal, Value};
 use crate::work;
@@ -98,6 +98,8 @@ pub struct Cache(Vec<Rc<Compiled>>);
 /// A compiled pattern.
 pub struct Compiled {
     source: String,
+    /// See [`levels`].
+    levels: usize,
     cost: Cost,
     engine: Engine,
     /// The most bytes that a match with it can have kept for the next one.
@@ -144,15 +146,46 @@ fn compile_source(it: &mut Interp, source: String, ctx: &str) -> Result<Rc<Compi
     Ok(compiled)
 }
 
+/// The most stack that one level of a script's calls takes, and that compiling takes for
+/// each of the [`levels`] of a pattern.
+const STACK: (usize, usize) = match cfg!(debug_assertions) {
+    true => (3200, 14 << 10),
+    false => (750, 2 << 10),
+};
+
+/// The levels that a pattern may have here. The script and the pattern share the stack,
+/// and so the `depth` limit, which is 1000 for an interpreter without one.
+fn levels_left(it: &Interp) -> usize {
+    let calls = it.limits.depth.unwrap_or(1000).saturating_sub(it.depth);
+    calls as usize * STACK.0 / STACK.1
+}
+
+/// An error if the stack doesn't have room to compile a pattern of `levels` levels.
+fn check_levels(it: &mut Interp, levels: usize, ctx: &str) -> Result<(), Throw> {
+    if levels > levels_left(it) {
+        return Err(too_deep(ctx));
+    }
+    it.check_stack(levels * STACK.1)
+}
+
 fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<Compiled, Throw> {
     // Parsing takes memory in proportion to the source.
     if 200 * source.len() as u64 > heap {
         return Err(too_large(ctx));
     }
+    // The parser takes about as much stack for each parenthesis, and allows 63 of them
+    // inside each other. That isn't part of the limit.
+    it.check_stack(source.matches('(').count().min(63) * STACK.1)?;
+    let most = levels_left(it);
     let start = Instant::now();
-    let cost = Expr::parse_tree(&source).map(|tree| Cost::new(&source, &tree.expr));
+    let tree = Expr::parse_tree(&source).map(|tree| (levels(&tree.expr, most), tree));
     it.charge_time(start.elapsed())?;
-    let cost = cost.map_err(|_| invalid(ctx))?;
+    let (levels, tree) = tree.map_err(|_| invalid(ctx))?;
+    check_levels(it, levels, ctx)?;
+    let start = Instant::now();
+    let cost = Cost::new(&source, &tree.expr);
+    drop(tree);
+    it.charge_time(start.elapsed())?;
     if cost.memory > heap {
         return Err(too_large(ctx));
     }
@@ -162,6 +195,7 @@ fn compile_new(it: &mut Interp, source: String, heap: u64, ctx: &str) -> Result<
     Ok(Compiled {
         engine: engine?,
         source,
+        levels,
         cost,
         kept: Cell::new(0),
         scanner: OnceCell::new(),
@@ -319,11 +353,7 @@ fn long_pass(
     groups: bool,
     ctx: &str,
 ) -> Result<Spans, Throw> {
-    let plain = re.cost.plain.as_deref().unwrap_or_default();
-    let start = Instant::now();
-    let scanner = re.scanner.get_or_init(|| Scanner::new(plain));
-    it.charge_time(start.elapsed())?;
-    let found = match scanner {
+    let found = match make(it, re, &re.scanner, Scanner::new, ctx)? {
         Some(scanner) => scanner.find(it, text, from, re.cost.new_state())?,
         None => Err(Unsupported),
     };
@@ -337,15 +367,30 @@ fn long_pass(
     if re.cost.pass(range.len()) <= LONGEST_PASS {
         return pass(it, re, regex, text, range, groups);
     }
-    let start = Instant::now();
-    let vm = re.vm.get_or_init(|| Vm::new(plain));
-    it.charge_time(start.elapsed())?;
-    let vm = vm.as_ref().ok_or_else(|| invalid(ctx))?;
+    let vm = make(it, re, &re.vm, Vm::new, ctx)?.ok_or_else(|| invalid(ctx))?;
     let mut spans = vm.find(it, text, range)?;
     if let Some(spans) = &mut spans {
         spans.resize(re.cost.groups() + 1, None);
     }
     Ok(spans)
+}
+
+/// What `new` makes of a plain pattern, the first time that it is needed.
+fn make<'a, T>(
+    it: &mut Interp,
+    re: &Compiled,
+    made: &'a OnceCell<Option<T>>,
+    new: fn(&str) -> Option<T>,
+    ctx: &str,
+) -> Result<Option<&'a T>, Throw> {
+    if made.get().is_none() {
+        // The pattern can have been compiled by a script that was less deep.
+        check_levels(it, re.levels, ctx)?;
+        let start = Instant::now();
+        made.get_or_init(|| new(re.cost.plain.as_deref().unwrap_or_default()));
+        it.charge_time(start.elapsed())?;
+    }
+    Ok(made.get().and_then(Option::as_ref))
 }
 
 /// Run one match of a pattern that backtracks. The engine asks its input for
@@ -632,6 +677,18 @@ fn too_large(ctx: &str) -> Throw {
             "{ctx}: this pattern is too large: it could take more memory than the heap limit \
              allows, for itself or on a text of this size; repeat less, or use smaller \
              classes, such as [0-9A-Za-z_] for \\w"
+        ),
+    )
+}
+
+fn too_deep(ctx: &str) -> Throw {
+    throw_classified(
+        "eval/contract",
+        "MCT001",
+        &format!(
+            "{ctx}: this pattern is nested too deeply, counting the groups that it calls, for what \
+             the script leaves of its depth limit; nest less, or match in a function that is \
+             called less deeply"
         ),
     )
 }

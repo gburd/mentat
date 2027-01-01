@@ -126,6 +126,10 @@ just a careless one.
   Exceeding any of them throws an `:eval/limit` error. `statement_timeout` still
   applies on top, via an interrupt check hook that also wires in
   `pg_cancel_backend()` and `stack_is_too_deep()`.
+
+  A regex shares the depth with the script that runs it: each level of its
+  nesting counts as about three, and a group called by `\g<name>` is nested
+  inside the call. A pattern that needs more than is left is an ordinary error.
 - **No privilege gain.** A script runs through SPI as the calling role, so it
   reaches only the stores that role can already query with
   `edn_q`/`edn_t` or `q`/`t`: opening a named store the role has no `USAGE`

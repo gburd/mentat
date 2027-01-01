@@ -8,14 +8,15 @@
 //! on a server from 2023.
 
 use fancy_regex::{Assertion, Expr, LookAround};
+use std::ops::Range;
 
 /// The states that the `regex` crate needs for a class such as `\w`, which has
 /// 700 ranges.
 const LARGE_CLASS: u64 = 350;
 
-/// The most calls of groups inside each other. `fancy-regex` compiles a call in
-/// place and by recursion.
-const MAX_CALLS: usize = 50;
+/// How many times `fancy-regex` compiles a group inside itself, if the group calls
+/// itself.
+const INSIDE_ITSELF: usize = 19;
 
 /// The most groups inside each other, and in all, that `fancy-regex` copies for
 /// references to them. See [`Copies`].
@@ -508,13 +509,122 @@ impl Copies {
     }
 }
 
+/// The most nodes of a pattern inside each other, where a call of a group and a
+/// reference to one have the group inside them. [`Cost::new`] and `fancy-regex` go
+/// through them by recursion. If there are more than `most`, this can be any number
+/// above it.
+pub fn levels(expr: &Expr, most: usize) -> usize {
+    let mut nesting = Nesting::default();
+    nesting.groups.push((0, 0..0));
+    let (levels, last) = nesting.walk(expr);
+    nesting.groups[0] = (last, 0..nesting.calls.len());
+    levels + last + nesting.called(most).max(nesting.copied())
+}
+
+#[derive(Default)]
+struct Nesting {
+    /// The whole pattern, then each group: how many levels down its last call or
+    /// reference is, or 0 if it has none, and which of `calls` are in it.
+    groups: Vec<(usize, Range<usize>)>,
+    /// The groups that are called, and that are referred to.
+    calls: Vec<usize>,
+    references: Vec<usize>,
+}
+
+impl Nesting {
+    /// How many levels `expr` has, and how many down to its last call or reference.
+    fn walk(&mut self, expr: &Expr) -> (usize, usize) {
+        let (mut levels, mut last) = (0, 0);
+        let (group, first) = (self.groups.len(), self.calls.len());
+        match expr {
+            Expr::Group(_) => self.groups.push((0, 0..0)),
+            Expr::SubroutineCall(group) => {
+                self.calls.push(*group);
+                last = 1;
+            }
+            Expr::Backref { group, .. } => {
+                self.references.push(*group);
+                last = 1;
+            }
+            _ => {}
+        }
+        // Rewriting puts three repeats in a row two levels further down.
+        let here = match expr {
+            Expr::Concat(exprs) if three_repeats(exprs).next().is_some() => 3,
+            _ => 1,
+        };
+        for child in expr.children_iter() {
+            let (below, to_last) = self.walk(child);
+            levels = levels.max(below);
+            if to_last > 0 {
+                last = last.max(to_last + here);
+            }
+        }
+        if let Expr::Group(_) = expr {
+            self.groups[group] = (last, first..self.calls.len());
+        }
+        (levels + here, last)
+    }
+
+    fn last(&self, group: usize) -> usize {
+        self.groups.get(group).map_or(0, |(last, _)| *last)
+    }
+
+    /// The groups that `group` calls.
+    fn calls(&self, group: usize) -> &[usize] {
+        let calls = self.groups.get(group).map(|(_, calls)| calls.clone());
+        &self.calls[calls.unwrap_or_default()]
+    }
+
+    /// The levels from one call to the next, for the longest way through calls.
+    fn called(&self, most: usize) -> usize {
+        let mut groups = self.calls.clone();
+        groups.sort_unstable();
+        groups.dedup();
+        groups.retain(|group| self.last(*group) > 0);
+        let once = groups.iter().map(|group| self.last(*group)).sum();
+        if once > most {
+            return once;
+        }
+        let times = |group: usize| if self.recurs(group) { INSIDE_ITSELF } else { 1 };
+        let all = groups.iter().map(|group| times(*group) * self.last(*group));
+        all.sum()
+    }
+
+    /// Whether a group calls itself, or one that gets back to it.
+    fn recurs(&self, group: usize) -> bool {
+        let mut seen = vec![false; self.groups.len()];
+        let mut todo = vec![group];
+        while let Some(next) = todo.pop() {
+            for called in self.calls(next) {
+                if *called == group {
+                    return true;
+                }
+                if seen.get(*called) == Some(&false) {
+                    seen[*called] = true;
+                    todo.push(*called);
+                }
+            }
+        }
+        false
+    }
+
+    /// The same for the groups that [`Copies`] puts inside each other.
+    fn copied(&self) -> usize {
+        let mut groups = [&self.calls[..], &self.references].concat();
+        groups.sort_unstable();
+        groups.dedup();
+        let mut lasts: Vec<usize> = groups.iter().map(|group| self.last(*group)).collect();
+        lasts.sort_unstable();
+        lasts.iter().rev().take(MAX_COPIES.0).sum()
+    }
+}
+
 /// The groups of a pattern.
 struct Groups<'a> {
     /// The whole pattern, then what is in each group.
     called: Vec<&'a Expr>,
     known: Vec<Option<Piece>>,
-    /// The calls that this is in.
-    depth: usize,
 }
 
 impl<'a> Groups<'a> {
@@ -531,7 +641,6 @@ impl<'a> Groups<'a> {
         Groups {
             known: vec![None; called.len()],
             called,
-            depth: 0,
         }
     }
 
@@ -548,16 +657,8 @@ impl<'a> Groups<'a> {
         if let Some(piece) = self.known[group] {
             return piece;
         }
-        if self.depth == MAX_CALLS {
-            return Piece {
-                states: u64::MAX,
-                ..again
-            };
-        }
         self.known[group] = Some(again);
-        self.depth += 1;
         let mut piece = Piece::of(self.called[group], self).node(4);
-        self.depth -= 1;
         piece.plain = false;
         piece.groups = 0;
         self.known[group] = Some(piece);
