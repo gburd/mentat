@@ -1,3 +1,53 @@
+-- The schema an optional extension is installed in, quoted, for the SQL that the helpers
+-- below (and in the files after this one) build.  Without the extension it is pg_catalog, so
+-- that the name isn't found: looked up through the search path, it could be anybody's.
+CREATE OR REPLACE FUNCTION mentat._extension_schema(ext TEXT)
+RETURNS TEXT
+LANGUAGE sql STABLE
+AS $$
+    SELECT COALESCE((SELECT pg_catalog.quote_ident(n.nspname::pg_catalog.text)
+                       FROM pg_catalog.pg_extension e
+                       JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+                      WHERE e.extname = ext), 'pg_catalog');
+$$;
+
+-- Run `call`, a function call in which every function belongs to extension `ext`, and return
+-- its result as text.  For functions that can't be called with exactly the types they are
+-- declared with: one has an argument of any type, or arguments that depend on its version.
+-- An overload that somebody added in the extension's schema could fit better then.  The call is
+-- made a view first, because PostgreSQL records what functions and operators a view uses.
+CREATE OR REPLACE FUNCTION mentat._extension_call(ext TEXT, call TEXT)
+RETURNS TEXT
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    other pg_catalog.text;
+    result pg_catalog.text;
+BEGIN
+    EXECUTE pg_catalog.format('CREATE TEMPORARY VIEW mentat_extension_call AS SELECT %s AS result', call);
+    SELECT pg_catalog.pg_describe_object(d.refclassid, d.refobjid, 0) INTO other
+      FROM pg_catalog.pg_rewrite r
+      JOIN pg_catalog.pg_depend d ON d.objid = r.oid
+       AND d.classid = 'pg_catalog.pg_rewrite'::pg_catalog.regclass::pg_catalog.oid
+     WHERE r.ev_class = 'pg_temp.mentat_extension_call'::pg_catalog.regclass::pg_catalog.oid
+       AND d.refclassid <> 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid
+       AND NOT EXISTS (
+           SELECT 1 FROM pg_catalog.pg_depend m
+             JOIN pg_catalog.pg_extension e ON e.oid = m.refobjid
+            WHERE m.classid = d.refclassid AND m.objid = d.refobjid
+              AND m.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass::pg_catalog.oid
+              AND m.deptype = 'e' AND e.extname = ext)
+     LIMIT 1;
+    IF other IS NOT NULL THEN
+        RAISE EXCEPTION 'pg_mentat: % is not part of extension %, and a call of that extension would run it. Drop it, or move it to another schema.',
+            other, ext USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    EXECUTE 'SELECT result::pg_catalog.text FROM pg_temp.mentat_extension_call' INTO result;
+    DROP VIEW pg_temp.mentat_extension_call;
+    RETURN result;
+END;
+$$;
+
 -- pg_mentat <-> pg_tre integration helpers.
 --
 -- pg_tre is a PostgreSQL 18+ extension that adds a native index access
@@ -17,7 +67,7 @@ RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
     SELECT EXISTS (
-        SELECT 1 FROM pg_extension WHERE extname = 'pg_tre'
+        SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_tre'
     );
 $$;
 
@@ -46,8 +96,8 @@ LANGUAGE plpgsql VOLATILE
 AS $$
 DECLARE
     attr_entid bigint;
-    attr_type  text;
-    idx_name   text;
+    attr_type  pg_catalog.text;
+    idx_name   pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pg_tre() THEN
         RAISE EXCEPTION USING
@@ -59,7 +109,7 @@ BEGIN
                       'then run CREATE EXTENSION pg_tre; before retrying.';
     END IF;
 
-    SELECT s.entid, s.value_type::text
+    SELECT s.entid, s.value_type::pg_catalog.text
       INTO attr_entid, attr_type
       FROM mentat.schema s
      WHERE s.ident = attr_ident;
@@ -67,7 +117,7 @@ BEGIN
     IF attr_entid IS NULL THEN
         RAISE EXCEPTION USING
             ERRCODE = 'undefined_object',
-            MESSAGE = ':db.error/attribute-not-found Attribute ' || quote_literal(attr_ident) ||
+            MESSAGE = ':db.error/attribute-not-found Attribute ' || pg_catalog.quote_literal(attr_ident) ||
                       ' is not defined in mentat.schema. Define it first via mentat_transact ' ||
                       'with :db/valueType :db.type/string and :db/cardinality :db.cardinality/one.';
     END IF;
@@ -75,7 +125,7 @@ BEGIN
     IF attr_type <> 'string' THEN
         RAISE EXCEPTION USING
             ERRCODE = 'invalid_parameter_value',
-            MESSAGE = ':db.error/wrong-type-for-tre-index Attribute ' || quote_literal(attr_ident) ||
+            MESSAGE = ':db.error/wrong-type-for-tre-index Attribute ' || pg_catalog.quote_literal(attr_ident) ||
                       ' has value type ''' || attr_type || ''' but pg_tre indexes only :db.type/string. ' ||
                       'For other types use the existing AVET / AEVT covering indexes ' ||
                       '(automatically maintained on every datoms_<type>_new table).';
@@ -87,15 +137,15 @@ BEGIN
     -- is not in the projection). Index name derives from the attribute entid
     -- so it is stable across ident renames and DROP+CREATE cycles. The
     -- projection has no `added` column.
-    idx_name := format('idx_current_text_tre_a%s', attr_entid);
+    idx_name := pg_catalog.format('idx_current_text_tre_a%s', attr_entid);
 
-    EXECUTE format(
+    EXECUTE pg_catalog.format(
         'CREATE INDEX IF NOT EXISTS %I ON mentat.current_text USING tre (v) ' ||
         'WHERE store_id = 0 AND a = %s',
         idx_name, attr_entid
     );
 
-    RETURN format(
+    RETURN pg_catalog.format(
         'TRE index %s created on mentat.current_text for attribute %s (entid %s). ' ||
         'Use (fuzzy-match $ %s "pattern" k) to query.',
         idx_name, attr_ident, attr_entid, attr_ident
@@ -109,6 +159,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat.drop_tre_index(attr_ident text)
 RETURNS text
 LANGUAGE plpgsql VOLATILE
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     attr_entid bigint;

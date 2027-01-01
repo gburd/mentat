@@ -15,7 +15,7 @@ RETURNS TEXT
 LANGUAGE plpgsql
 AS $fn$
 DECLARE
-    _result TEXT;
+    _result pg_catalog.text;
 BEGIN
     IF p_schema = 'mentat' THEN
         _result := @extschema@.edn_t(p_edn);

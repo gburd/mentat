@@ -25,7 +25,7 @@ CREATE OR REPLACE FUNCTION mentat.has_pg_cron()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_cron');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_cron');
 $$;
 
 -- Schedule a one-line SQL command on a cron schedule. Returns the
@@ -53,8 +53,7 @@ BEGIN
         RAISE EXCEPTION ':db.error/missing-extension pg_cron is not installed (or not in shared_preload_libraries). See docs/src/pg_cron.md.';
     END IF;
     -- cron.schedule(name, schedule, command) returns the job id.
-    EXECUTE format('SELECT cron.schedule(%L, %L, %L)', job_name, schedule, command)
-        INTO v_id;
+    EXECUTE 'SELECT cron.schedule($1, $2, $3)' INTO v_id USING job_name, schedule, command;
     RETURN v_id;
 END;
 $$;
@@ -70,7 +69,7 @@ BEGIN
     IF NOT mentat.has_pg_cron() THEN
         RAISE EXCEPTION ':db.error/missing-extension pg_cron is not installed.';
     END IF;
-    EXECUTE format('SELECT cron.unschedule(%L)', job_name) INTO v_existed;
+    EXECUTE 'SELECT cron.unschedule($1)' INTO v_existed USING job_name;
     RETURN v_existed;
 END;
 $$;

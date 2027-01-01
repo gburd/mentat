@@ -22,8 +22,8 @@ CREATE OR REPLACE FUNCTION mentat.has_pg19_graph()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT current_setting('server_version_num')::int >= 190000
-       AND EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'pg_get_propertygraphdef');
+    SELECT pg_catalog.current_setting('server_version_num')::int >= 190000
+       AND EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE proname = 'pg_get_propertygraphdef');
 $$;
 
 -- Build the per-attribute vertex view name. Deterministic so users
@@ -32,7 +32,7 @@ CREATE OR REPLACE FUNCTION mentat._pg19_vertex_view_name(attr_ident TEXT)
 RETURNS TEXT
 LANGUAGE sql STABLE
 AS $$
-    SELECT 'v_' || regexp_replace(attr_ident, '[^a-zA-Z0-9_]', '_', 'g');
+    SELECT 'v_' || pg_catalog.regexp_replace(attr_ident, '[^a-zA-Z0-9_]', '_', 'g');
 $$;
 
 -- Build the per-attribute edge view name.
@@ -40,7 +40,7 @@ CREATE OR REPLACE FUNCTION mentat._pg19_edge_view_name(attr_ident TEXT)
 RETURNS TEXT
 LANGUAGE sql STABLE
 AS $$
-    SELECT 'e_' || regexp_replace(attr_ident, '[^a-zA-Z0-9_]', '_', 'g');
+    SELECT 'e_' || pg_catalog.regexp_replace(attr_ident, '[^a-zA-Z0-9_]', '_', 'g');
 $$;
 
 -- Materialize a vertex view for a string/long/ref attribute.
@@ -58,6 +58,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat.create_vertex_view(attr_ident TEXT)
 RETURNS TEXT
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_entid BIGINT;
@@ -106,6 +107,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat.create_edge_view(attr_ident TEXT)
 RETURNS TEXT
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_entid BIGINT;
@@ -137,6 +139,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat.drop_vertex_view(attr_ident TEXT)
 RETURNS boolean
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_view TEXT;
@@ -153,6 +156,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat.drop_edge_view(attr_ident TEXT)
 RETURNS boolean
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_view TEXT;
@@ -185,6 +189,7 @@ CREATE OR REPLACE FUNCTION mentat.create_property_graph_ddl(
 )
 RETURNS TEXT
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     -- Per-attribute clauses

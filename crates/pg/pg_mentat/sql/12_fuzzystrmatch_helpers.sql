@@ -16,6 +16,6 @@ RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
     SELECT EXISTS (
-        SELECT 1 FROM pg_extension WHERE extname = 'fuzzystrmatch'
+        SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'fuzzystrmatch'
     );
 $$;

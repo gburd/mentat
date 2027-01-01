@@ -47,8 +47,8 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $fn$
 DECLARE
-    ty TEXT;
-    col TEXT;
+    ty pg_catalog.text;
+    col pg_catalog.text;
 BEGIN
     IF NEW.tx IS NULL OR NEW.added IS NULL THEN
         RAISE EXCEPTION '%.datoms INSERT requires tx and added to be non-NULL', TG_TABLE_SCHEMA;
@@ -62,7 +62,7 @@ BEGIN
     IF ty IS NULL THEN
         RAISE EXCEPTION '%.datoms INSERT: unknown value_type_tag %', TG_TABLE_SCHEMA, NEW.value_type_tag;
     END IF;
-    EXECUTE format('INSERT INTO %I.datoms_%s_new (e, a, v, tx, added) VALUES ($1, $2, ($3).%I, $4, $5) '
+    EXECUTE pg_catalog.format('INSERT INTO %I.datoms_%s_new (e, a, v, tx, added) VALUES ($1, $2, ($3).%I, $4, $5) '
                    'ON CONFLICT DO NOTHING', TG_TABLE_SCHEMA, ty, col)
         USING NEW.e, NEW.a, NEW, NEW.tx, NEW.added;
     RETURN NEW;
@@ -74,14 +74,14 @@ RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $fn$
 DECLARE
-    ty TEXT;
+    ty pg_catalog.text;
 BEGIN
     SELECT m.ty INTO ty
       FROM (VALUES (0, 'ref'), (1, 'boolean'), (2, 'long'), (3, 'double'), (4, 'instant'),
                    (7, 'text'), (8, 'keyword'), (10, 'uuid'), (11, 'bytes')) AS m(tag, ty)
      WHERE m.tag = OLD.value_type_tag;
     IF ty IS NOT NULL THEN
-        EXECUTE format('DELETE FROM %I.datoms_%s_new WHERE e = $1 AND a = $2 AND tx = $3',
+        EXECUTE pg_catalog.format('DELETE FROM %I.datoms_%s_new WHERE e = $1 AND a = $2 AND tx = $3',
                        TG_TABLE_SCHEMA, ty)
             USING OLD.e, OLD.a, OLD.tx;
     END IF;

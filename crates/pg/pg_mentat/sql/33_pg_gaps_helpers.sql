@@ -104,28 +104,28 @@ AS $$
 DECLARE
     -- Where an unqualified view_name goes: the caller's first schema, read
     -- before this function pins search_path below.
-    v_target  TEXT := current_schema();
-    v_path    TEXT := current_setting('search_path');
-    v_view    TEXT;
-    v_schema  TEXT;
+    v_target  pg_catalog.text := pg_catalog.current_schema();
+    v_path    pg_catalog.text := pg_catalog.current_setting('search_path');
+    v_view    pg_catalog.text;
+    v_schema  pg_catalog.text;
     v_store   BIGINT;
-    v_attr    TEXT;
+    v_attr    pg_catalog.text;
     v_entid   BIGINT;
-    v_type    TEXT;
-    v_card    TEXT;
-    v_col     TEXT;
-    v_cols    TEXT[] := '{}';
-    v_select  TEXT := '';
-    v_pop     TEXT := '';
-    v_expr    TEXT;
-    v_sql     TEXT;
+    v_type    pg_catalog.text;
+    v_card    pg_catalog.text;
+    v_col     pg_catalog.text;
+    v_cols    pg_catalog.text[] := '{}';
+    v_select  pg_catalog.text := '';
+    v_pop     pg_catalog.text := '';
+    v_expr    pg_catalog.text;
+    v_sql     pg_catalog.text;
     v_i       INT;
 BEGIN
     -- From here on names resolve in pg_catalog only, as in the other helpers;
     -- the caller's path is restored before returning, and on error the
     -- transaction (or subtransaction) that set it is rolled back. (A
     -- function-level SET would hide the caller's path, which v_target needs.)
-    PERFORM set_config('search_path', 'pg_catalog, pg_temp', true);
+    PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     -- security_invoker views are PostgreSQL 15+. Without it the view would
     -- read the store's tables as its owner, bypassing the caller's privileges
     -- and row-level security, so refuse rather than degrade.
@@ -261,7 +261,7 @@ BEGIN
     FOR v_i IN 1 .. array_length(attrs, 1) LOOP
         EXECUTE format('COMMENT ON COLUMN %s.%I IS %L', v_view, v_cols[v_i], attrs[v_i]);
     END LOOP;
-    PERFORM set_config('search_path', v_path, true);
+    PERFORM pg_catalog.set_config('search_path', v_path, true);
     RETURN v_view;
 END;
 $$;

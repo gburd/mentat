@@ -13,12 +13,12 @@ CREATE TABLE IF NOT EXISTS mentat.managed_indexes (
     attr              BIGINT      NOT NULL,
     kind              TEXT        NOT NULL,
     reason            TEXT        NOT NULL,
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     scans_at_creation BIGINT      NOT NULL DEFAULT 0,
-    last_checked      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_checked      TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     -- Vestigial-rule state: the index's idx_scan and its table's write
     -- counter as of the last time the index was seen in use (or created).
-    last_used         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used         TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     last_scans        BIGINT      NOT NULL DEFAULT 0,
     writes_at_use     BIGINT      NOT NULL DEFAULT 0
 );
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS mentat.index_evidence (
     attr       BIGINT NOT NULL,
     table_name TEXT   NOT NULL CHECK (table_name ~ '^mentat\.datoms_[a-z]+_new$'),
     hits       BIGINT NOT NULL DEFAULT 0,
-    last_seen  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen  TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
     PRIMARY KEY (store_id, attr, table_name)
 );
 
@@ -38,21 +38,23 @@ CREATE TABLE IF NOT EXISTS mentat.index_evidence (
 -- current transaction's not-yet-flushed counts.
 CREATE OR REPLACE FUNCTION mentat._auto_index_scans(idx REGCLASS) RETURNS BIGINT
 LANGUAGE sql STABLE AS $$
-    SELECT pg_stat_get_numscans(idx) + pg_stat_get_xact_numscans(idx)
+    SELECT pg_catalog.pg_stat_get_numscans(idx) + pg_catalog.pg_stat_get_xact_numscans(idx)
 $$;
 
 CREATE OR REPLACE FUNCTION mentat._auto_index_writes(tbl REGCLASS) RETURNS BIGINT
 LANGUAGE sql STABLE AS $$
-    SELECT pg_stat_get_tuples_inserted(tbl) + pg_stat_get_tuples_updated(tbl)
-         + pg_stat_get_tuples_deleted(tbl) + pg_stat_get_xact_tuples_inserted(tbl)
-         + pg_stat_get_xact_tuples_updated(tbl) + pg_stat_get_xact_tuples_deleted(tbl)
+    SELECT pg_catalog.pg_stat_get_tuples_inserted(tbl) + pg_catalog.pg_stat_get_tuples_updated(tbl)
+         + pg_catalog.pg_stat_get_tuples_deleted(tbl) + pg_catalog.pg_stat_get_xact_tuples_inserted(tbl)
+         + pg_catalog.pg_stat_get_xact_tuples_updated(tbl) + pg_catalog.pg_stat_get_xact_tuples_deleted(tbl)
 $$;
 
 -- The rules. Returns what was (or, with dry_run, would be) done.
 CREATE OR REPLACE FUNCTION mentat._tune_indexes(
     dry_run BOOLEAN, min_queries BIGINT, min_rows BIGINT, idle_window_s BIGINT)
 RETURNS TABLE(action TEXT, index_name TEXT, table_name TEXT, reason TEXT)
-LANGUAGE plpgsql AS $fn$
+LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $fn$
 #variable_conflict use_column
 DECLARE
     ev RECORD;
@@ -174,6 +176,7 @@ CREATE OR REPLACE FUNCTION mentat._auto_index_tick(
     lock_ms BIGINT)
 RETURNS BOOLEAN
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $fn$
 DECLARE
     r RECORD;

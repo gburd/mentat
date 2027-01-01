@@ -318,10 +318,10 @@ fn trigger_function_sql(
             r"
     -- What the t() / edn_t() that fires this changed (functions/transact.rs), if it says so.
     changed := pg_catalog.string_to_array(pg_catalog.current_setting('mentat.changed_attributes', true), '/');
-    IF changed[1] = pg_catalog.pg_trigger_depth()::TEXT THEN
+    IF changed[1] = pg_catalog.pg_trigger_depth()::pg_catalog.text THEN
         EXECUTE pg_catalog.format(
             'SELECT pg_catalog.count(*) = {n} FROM %I.schema WHERE ident = ANY ($1) AND entid <> ALL ($2)',
-            TG_TABLE_SCHEMA) INTO unrelated USING ARRAY[{idents}]::TEXT[], changed[2]::BIGINT[];
+            TG_TABLE_SCHEMA) INTO unrelated USING ARRAY[{idents}]::pg_catalog.text[], changed[2]::BIGINT[];
         IF unrelated THEN
             RETURN NULL;
         END IF;
@@ -357,7 +357,7 @@ BEGIN{unrelated_test}
     -- Re-evaluate the subscribed Datalog query. If it fails, so does the write: say
     -- whose query it is.
     BEGIN
-        SELECT {q_fn}(sub_store, {query_literal}, '{{}}'::jsonb) INTO result_json;
+        SELECT {q_fn}(sub_store, {query_literal}, '{{}}'::pg_catalog.jsonb) INTO result_json;
     EXCEPTION WHEN query_canceled OR OTHERS THEN
         IF NOT {IS_QUERY_ERROR} THEN
             RAISE;
@@ -372,13 +372,13 @@ BEGIN{unrelated_test}
     END;
 
     -- Compute hash of current results
-    new_hash := pg_catalog.md5(result_json::TEXT);
+    new_hash := pg_catalog.md5(result_json::pg_catalog.text);
 
     IF pg_catalog.current_setting('{var_name}', true) IS DISTINCT FROM new_hash THEN
         sent := COALESCE(NULLIF(pg_catalog.current_setting('{count_name}', true), '')::INT, 0);
         PERFORM pg_catalog.set_config('{var_name}', new_hash, true),
-                pg_catalog.set_config('{count_name}', (sent + 1)::TEXT, true);
-        payload := result_json::TEXT;
+                pg_catalog.set_config('{count_name}', (sent + 1)::pg_catalog.text, true);
+        payload := result_json::pg_catalog.text;
         -- PostgreSQL's NOTIFY payload limit (NOTIFY_PAYLOAD_MAX_LENGTH): over
         -- it pg_notify raises, and the write would fail with it (#400).
         {token_only_test} >=
@@ -394,14 +394,14 @@ BEGIN{unrelated_test}
                 tx_id := NULL;
             END;
             payload := pg_catalog.jsonb_build_object('tx', tx_id, 'hash', new_hash)
-                || CASE WHEN {token_only} THEN '{{}}'::JSONB
+                || CASE WHEN {token_only} THEN '{{}}'::pg_catalog.jsonb
                         ELSE pg_catalog.jsonb_build_object('too_large', true) END;
         END IF;
         -- PostgreSQL drops a payload the transaction has sent before, so after
         -- 1, 2, 1 a listener would be left with 2. The count in white space, 32
         -- characters, tells them apart, and it is still the same JSON.
         IF sent > 0 THEN
-            payload := payload || pg_catalog.translate(sent::BIT(32)::TEXT, '01', E' \t');
+            payload := payload || pg_catalog.translate(sent::BIT(32)::pg_catalog.text, '01', E' \t');
         END IF;
         PERFORM pg_catalog.pg_notify('{channel}', payload);
     END IF;
@@ -739,7 +739,7 @@ fn restore_triggers() -> Result<i64, Box<dyn std::error::Error + Send + Sync>> {
     // With the view, NULL if it is gone, and an older view that has the same trigger.
     let views = rows_of(
         "SELECT v.store_name, v.view_name, \
-                (SELECT c.relname::text FROM pg_catalog.pg_class c \
+                (SELECT c.relname::pg_catalog.text FROM pg_catalog.pg_class c \
                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                   WHERE n.nspname = st.schema_name AND c.relname = v.view_name \
                     AND c.relkind = 'm'), \
@@ -869,13 +869,13 @@ pub fn list_subscriptions(
 
         let rows = match store_name {
             Some(name) => client.select(
-                "SELECT store_name, name, query, created_at::TEXT \
+                "SELECT store_name, name, query, created_at::pg_catalog.text \
                  FROM mentat.subscriptions WHERE store_name = $1 ORDER BY created_at",
                 None,
                 &[DatumWithOid::from(name)],
             )?,
             None => client.select(
-                "SELECT store_name, name, query, created_at::TEXT \
+                "SELECT store_name, name, query, created_at::pg_catalog.text \
                  FROM mentat.subscriptions ORDER BY created_at",
                 None,
                 &[],

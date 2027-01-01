@@ -27,11 +27,11 @@ RETURNS TEXT
 LANGUAGE plpgsql VOLATILE STRICT
 AS $$
 BEGIN
-    IF current_setting('mentat.warned_transact', true) IS DISTINCT FROM 'on' THEN
+    IF pg_catalog.current_setting('mentat.warned_transact', true) IS DISTINCT FROM 'on' THEN
         RAISE WARNING 'mentat_transact is deprecated since 1.9.0; use edn_t instead';
-        PERFORM set_config('mentat.warned_transact', 'on', false);
+        PERFORM pg_catalog.set_config('mentat.warned_transact', 'on', false);
     END IF;
-    RETURN public.edn_t(edn_tx);
+    RETURN @extschema@.edn_t(edn_tx);
 END;
 $$;
 COMMENT ON FUNCTION public.mentat_transact(TEXT) IS 'Deprecated since 1.9.0: use edn_t';
@@ -41,11 +41,11 @@ RETURNS JSONB
 LANGUAGE plpgsql VOLATILE STRICT
 AS $$
 BEGIN
-    IF current_setting('mentat.warned_query', true) IS DISTINCT FROM 'on' THEN
+    IF pg_catalog.current_setting('mentat.warned_query', true) IS DISTINCT FROM 'on' THEN
         RAISE WARNING 'mentat_query is deprecated since 1.9.0; use edn_q instead';
-        PERFORM set_config('mentat.warned_query', 'on', false);
+        PERFORM pg_catalog.set_config('mentat.warned_query', 'on', false);
     END IF;
-    RETURN public.edn_q(query, inputs);
+    RETURN @extschema@.edn_q(query, inputs);
 END;
 $$;
 COMMENT ON FUNCTION public.mentat_query(TEXT, JSONB) IS 'Deprecated since 1.9.0: use edn_q';
@@ -55,11 +55,11 @@ RETURNS JSONB
 LANGUAGE plpgsql VOLATILE STRICT
 AS $$
 BEGIN
-    IF current_setting('mentat.warned_pull', true) IS DISTINCT FROM 'on' THEN
+    IF pg_catalog.current_setting('mentat.warned_pull', true) IS DISTINCT FROM 'on' THEN
         RAISE WARNING 'mentat_pull is deprecated since 1.9.0; use edn_pull instead';
-        PERFORM set_config('mentat.warned_pull', 'on', false);
+        PERFORM pg_catalog.set_config('mentat.warned_pull', 'on', false);
     END IF;
-    RETURN public.edn_pull(pattern, entity_id);
+    RETURN @extschema@.edn_pull(pattern, entity_id);
 END;
 $$;
 COMMENT ON FUNCTION public.mentat_pull(TEXT, BIGINT) IS 'Deprecated since 1.9.0: use edn_pull';

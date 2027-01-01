@@ -20,7 +20,7 @@ CREATE OR REPLACE FUNCTION mentat.has_postgis()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'postgis');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'postgis');
 $$;
 
 -- Attach a per-attribute geometry aux table.
@@ -41,7 +41,7 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_table TEXT;
+    v_table pg_catalog.text;
 BEGIN
     IF NOT mentat.has_postgis() THEN
         RAISE EXCEPTION ':db.error/missing-extension PostGIS is not installed in this database. CREATE EXTENSION postgis;';
@@ -54,7 +54,7 @@ BEGIN
 
     -- PostGIS rejects unknown geom_type; whitelist common values for
     -- a clearer error than "geometry type X is unknown".
-    IF upper(geom_type) NOT IN (
+    IF pg_catalog.upper(geom_type) NOT IN (
         'GEOMETRY', 'POINT', 'LINESTRING', 'POLYGON',
         'MULTIPOINT', 'MULTILINESTRING', 'MULTIPOLYGON',
         'GEOMETRYCOLLECTION', 'CIRCULARSTRING', 'COMPOUNDCURVE',
@@ -63,13 +63,13 @@ BEGIN
         RAISE EXCEPTION ':db.error/fn-arg geom_type % is not a recognized PostGIS geometry subtype.', geom_type;
     END IF;
 
-    v_table := format('attr_%s_geom', v_entid);
-    EXECUTE format(
+    v_table := pg_catalog.format('attr_%s_geom', v_entid);
+    EXECUTE pg_catalog.format(
         'CREATE TABLE IF NOT EXISTS mentat.%I (' ||
         '    e BIGINT PRIMARY KEY,' ||
-        '    geom geometry(%s, %s) NOT NULL' ||
+        '    geom %s.geometry(%s, %s) NOT NULL' ||
         ')',
-        v_table, upper(geom_type), srid
+        v_table, mentat._extension_schema('postgis'), pg_catalog.upper(geom_type), srid
     );
     RETURN 'mentat.' || v_table;
 END;
@@ -87,17 +87,17 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_table TEXT;
+    v_table pg_catalog.text;
 BEGIN
     SELECT entid INTO v_entid FROM mentat.schema WHERE ident = attr_ident;
     IF v_entid IS NULL THEN
         RAISE EXCEPTION ':db.error/unknown-attribute Attribute % is not registered.', attr_ident;
     END IF;
-    v_table := format('attr_%s_geom', v_entid);
-    EXECUTE format(
-        'INSERT INTO mentat.%I (e, geom) VALUES ($1, ST_GeomFromText($2, $3)) ' ||
+    v_table := pg_catalog.format('attr_%s_geom', v_entid);
+    EXECUTE pg_catalog.format(
+        'INSERT INTO mentat.%I (e, geom) VALUES ($1, %s.ST_GeomFromText($2, $3)) ' ||
         'ON CONFLICT (e) DO UPDATE SET geom = EXCLUDED.geom',
-        v_table
+        v_table, mentat._extension_schema('postgis')
     ) USING e, wkt_text, srid;
 END;
 $$;
@@ -112,15 +112,15 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_table TEXT;
+    v_table pg_catalog.text;
     v_existed boolean;
 BEGIN
     SELECT entid INTO v_entid FROM mentat.schema WHERE ident = attr_ident;
     IF v_entid IS NULL THEN
         RAISE EXCEPTION ':db.error/unknown-attribute Attribute % is not registered.', attr_ident;
     END IF;
-    v_table := format('attr_%s_geom', v_entid);
-    EXECUTE format('DELETE FROM mentat.%I WHERE e = $1 RETURNING true', v_table)
+    v_table := pg_catalog.format('attr_%s_geom', v_entid);
+    EXECUTE pg_catalog.format('DELETE FROM mentat.%I WHERE e = $1 RETURNING true', v_table)
         INTO v_existed USING e;
     RETURN COALESCE(v_existed, false);
 END;
@@ -135,8 +135,8 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_table TEXT;
-    v_idx TEXT;
+    v_table pg_catalog.text;
+    v_idx pg_catalog.text;
 BEGIN
     IF NOT mentat.has_postgis() THEN
         RAISE EXCEPTION ':db.error/missing-extension PostGIS is not installed.';
@@ -145,9 +145,9 @@ BEGIN
     IF v_entid IS NULL THEN
         RAISE EXCEPTION ':db.error/unknown-attribute Attribute % is not registered.', attr_ident;
     END IF;
-    v_table := format('attr_%s_geom', v_entid);
-    v_idx := format('attr_%s_geom_gist', v_entid);
-    EXECUTE format(
+    v_table := pg_catalog.format('attr_%s_geom', v_entid);
+    v_idx := pg_catalog.format('attr_%s_geom_gist', v_entid);
+    EXECUTE pg_catalog.format(
         'CREATE INDEX IF NOT EXISTS %I ON mentat.%I USING GIST (geom)',
         v_idx, v_table
     );
@@ -160,6 +160,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat.detach_geometry_attribute(attr_ident TEXT)
 RETURNS boolean
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_entid BIGINT;

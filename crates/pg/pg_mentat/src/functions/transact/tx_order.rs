@@ -194,7 +194,7 @@ fn out_of_order(ty: &str, rows: &Rows<'_>) -> Result<Vec<History>, BoxErr> {
                            AND pg_catalog.sum(CASE WHEN d.added THEN 1 ELSE -1 END) \
                                  OVER (PARTITION BY d.e, d.a ORDER BY d.tx) > 1) AS bad \
                      FROM {qs}.datoms_{ty}_new d \
-                     JOIN (SELECT entid, cardinality::text = 'many' OR EXISTS ( \
+                     JOIN (SELECT entid, cardinality::pg_catalog.text = 'many' OR EXISTS ( \
                                     SELECT 1 FROM {qs}.datoms_ref_new c \
                                      WHERE c.store_id = $1 AND c.e = entid \
                                        AND c.a = {DB_CARDINALITY} AND c.v = {MANY}) AS many \

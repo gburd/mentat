@@ -24,7 +24,7 @@ CREATE OR REPLACE FUNCTION mentat.has_pg_turbovec()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_turbovec');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_turbovec');
 $$;
 
 -- mentat.attach_turbovec_attribute(attr_ident text, dim int)
@@ -38,7 +38,7 @@ CREATE OR REPLACE FUNCTION mentat.attach_turbovec_attribute(attr_ident TEXT, dim
 RETURNS TEXT
 LANGUAGE plpgsql VOLATILE
 AS $$
-DECLARE v_entid BIGINT; v_table TEXT;
+DECLARE v_entid BIGINT; v_table pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pg_turbovec() THEN
         RAISE EXCEPTION USING ERRCODE = 'feature_not_supported',
@@ -51,15 +51,15 @@ BEGIN
     SELECT entid INTO v_entid FROM mentat.schema WHERE ident = attr_ident;
     IF v_entid IS NULL THEN
         RAISE EXCEPTION USING ERRCODE = 'undefined_object',
-            MESSAGE = ':db.error/attribute-not-found Attribute ' || quote_literal(attr_ident) ||
+            MESSAGE = ':db.error/attribute-not-found Attribute ' || pg_catalog.quote_literal(attr_ident) ||
                       ' is not registered in mentat.schema.';
     END IF;
     IF dim <= 0 OR dim > 16000 THEN
         RAISE EXCEPTION USING ERRCODE = 'invalid_parameter_value',
-            MESSAGE = ':db.error/fn-arg vector dimensionality must be in (0, 16000], got ' || dim || '.';
+            MESSAGE = ':db.error/fn-arg vector dimensionality must be in (0, 16000], got ' || dim::pg_catalog.text || '.';
     END IF;
-    v_table := 'attr_' || v_entid || '_tvec';
-    EXECUTE format(
+    v_table := 'attr_' || v_entid::pg_catalog.text || '_tvec';
+    EXECUTE pg_catalog.format(
         'CREATE TABLE IF NOT EXISTS mentat.%I (e BIGINT PRIMARY KEY, ' ||
         'v turbovec.vector NOT NULL CHECK (turbovec.vector_dims(v) = %s))',
         v_table, dim);
@@ -81,8 +81,8 @@ LANGUAGE plpgsql VOLATILE
 AS $$
 DECLARE
     v_entid  BIGINT;
-    v_table  TEXT;
-    idx_name TEXT;
+    v_table  pg_catalog.text;
+    idx_name pg_catalog.text;
 BEGIN
     -- `ops` goes into the DDL as written, so it must be a plain, optionally
     -- schema-qualified name.
@@ -107,8 +107,8 @@ BEGIN
                       ' is not registered in mentat.schema.';
     END IF;
 
-    v_table  := 'attr_' || v_entid || '_tvec';
-    idx_name := 'mentat_tvec_' || v_entid;
+    v_table  := 'attr_' || v_entid::pg_catalog.text || '_tvec';
+    idx_name := 'mentat_tvec_' || v_entid::pg_catalog.text;
     EXECUTE pg_catalog.format(
         'CREATE INDEX IF NOT EXISTS %I ON mentat.%I USING turbovec (v %s)',
         idx_name, v_table, ops

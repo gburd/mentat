@@ -19,7 +19,7 @@ CREATE OR REPLACE FUNCTION mentat.has_pg_partman()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_partman');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_partman');
 $$;
 
 -- Bootstrap declarative partitioning on mentat.transactions.
@@ -44,16 +44,17 @@ RETURNS TEXT
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    v_count BIGINT;
-    v_existing TEXT;
+    v_partman pg_catalog.text := mentat._extension_schema('pg_partman');
+    v_existing pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pg_partman() THEN
         RAISE EXCEPTION ':db.error/missing-extension pg_partman is not installed in this database. CREATE EXTENSION pg_partman SCHEMA partman;';
     END IF;
 
     -- Detect whether already partman-managed.
-    SELECT parent_table INTO v_existing FROM partman.part_config
-        WHERE parent_table = 'mentat.transactions';
+    EXECUTE pg_catalog.format(
+        'SELECT parent_table::pg_catalog.text FROM %s.part_config WHERE parent_table = %L',
+        v_partman, 'mentat.transactions') INTO v_existing;
     IF v_existing IS NOT NULL THEN
         RAISE NOTICE 'mentat.transactions is already managed by pg_partman; skipping.';
         RETURN v_existing;
@@ -68,9 +69,9 @@ BEGIN
     -- conversion which is more invasive than this helper provides.
     -- Refuse with a clear message in that case.
     IF NOT EXISTS (
-        SELECT 1 FROM pg_partitioned_table pt
-        JOIN pg_class c ON pt.partrelid = c.oid
-        JOIN pg_namespace n ON c.relnamespace = n.oid
+        SELECT 1 FROM pg_catalog.pg_partitioned_table pt
+        JOIN pg_catalog.pg_class c ON pt.partrelid = c.oid
+        JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
         WHERE n.nspname = 'mentat' AND c.relname = 'transactions'
     ) THEN
         RAISE EXCEPTION ':db.error/manual-step mentat.transactions is not a partitioned table. Convert it manually first by recreating it as PARTITION BY RANGE (tx_instant) and migrating rows; then re-run partman_attach_transactions. See docs/src/pg_partman.md.';
@@ -78,15 +79,15 @@ BEGIN
 
     -- pg_partman 5 partitions natively only and names the kind ('range');
     -- pg_partman 4 calls the same thing 'native'.
-    PERFORM partman.create_parent(
-        p_parent_table := 'mentat.transactions',
-        p_control      := 'tx_instant',
-        p_type         := CASE WHEN (SELECT extversion FROM pg_catalog.pg_extension
-                                     WHERE extname = 'pg_partman') LIKE '4.%'
-                               THEN 'native' ELSE 'range' END,
-        p_interval     := interval_str,
-        p_premake      := premake
-    );
+    PERFORM mentat._extension_call('pg_partman', pg_catalog.format(
+        '%s.create_parent(p_parent_table := %L, p_control := %L, p_type := %L, '
+        'p_interval := %L, p_premake := %L)',
+        v_partman, 'mentat.transactions', 'tx_instant',
+        CASE WHEN (SELECT extversion FROM pg_catalog.pg_extension
+                   WHERE extname = 'pg_partman') LIKE '4.%'
+             THEN 'native' ELSE 'range' END,
+        interval_str, premake
+    ));
     RETURN 'mentat.transactions';
 END;
 $$;
@@ -97,14 +98,17 @@ CREATE OR REPLACE FUNCTION mentat.partman_set_transaction_retention(keep_for TEX
 RETURNS void
 LANGUAGE plpgsql
 AS $$
+DECLARE
+    n BIGINT;
 BEGIN
     IF NOT mentat.has_pg_partman() THEN
         RAISE EXCEPTION ':db.error/missing-extension pg_partman is not installed.';
     END IF;
-    UPDATE partman.part_config
-       SET retention = keep_for, retention_keep_table = false
-     WHERE parent_table = 'mentat.transactions';
-    IF NOT FOUND THEN
+    EXECUTE pg_catalog.format(
+        'UPDATE %s.part_config SET retention = $1, retention_keep_table = false WHERE parent_table = %L',
+        mentat._extension_schema('pg_partman'), 'mentat.transactions') USING keep_for;
+    GET DIAGNOSTICS n = ROW_COUNT;
+    IF n = 0 THEN
         RAISE EXCEPTION ':db.error/missing-config mentat.transactions is not registered with pg_partman. Run mentat.partman_attach_transactions first.';
     END IF;
 END;
@@ -120,12 +124,11 @@ BEGIN
     IF NOT mentat.has_pg_partman() THEN
         RAISE EXCEPTION ':db.error/missing-extension pg_partman is not installed.';
     END IF;
-    -- Limit to mentat-managed parents.
-    PERFORM partman.run_maintenance(
-        p_parent_table := pc.parent_table,
-        p_analyze      := true
-    )
-    FROM partman.part_config pc
-    WHERE pc.parent_table LIKE 'mentat.%';
+    -- Limit to mentat-managed parents. The arguments are the parent table, p_analyze and
+    -- p_jobmon (true is its default).
+    EXECUTE pg_catalog.format(
+        'SELECT %1$s.run_maintenance(pc.parent_table::pg_catalog.text, true, true) '
+        'FROM %1$s.part_config pc WHERE pc.parent_table LIKE %2$L',
+        mentat._extension_schema('pg_partman'), 'mentat.%');
 END;
 $$;

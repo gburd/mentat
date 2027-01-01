@@ -15,7 +15,7 @@ CREATE OR REPLACE FUNCTION mentat.has_timescaledb()
 RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'timescaledb');
+    SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'timescaledb');
 $$;
 
 -- Convert mentat.transactions into a hypertable partitioned by
@@ -53,10 +53,10 @@ BEGIN
 
     -- create_hypertable returns a SETOF (hypertable_id, schema_name,
     -- table_name, created); call as `(create_hypertable(...)).hypertable_id`.
-    EXECUTE format(
-        'SELECT (create_hypertable(%L, by_range(%L, %L::INTERVAL), if_not_exists => true)).hypertable_id',
-        'mentat.transactions', 'tx_instant', chunk_time_interval
-    ) INTO v_hyper_id;
+    v_hyper_id := mentat._extension_call('timescaledb', pg_catalog.format(
+        '(%1$s.create_hypertable(%2$L, %1$s.by_range(%3$L, %4$L::INTERVAL), if_not_exists => true)).hypertable_id',
+        mentat._extension_schema('timescaledb'), 'mentat.transactions', 'tx_instant', chunk_time_interval
+    ));
 
     RETURN v_hyper_id;
 END;
@@ -89,10 +89,10 @@ BEGIN
             WHERE schema_name = 'mentat' AND table_name = 'datoms_instant_new';
         RETURN v_hyper_id;
     END IF;
-    EXECUTE format(
-        'SELECT (create_hypertable(%L, by_range(%L, %L::INTERVAL), if_not_exists => true)).hypertable_id',
-        'mentat.datoms_instant_new', 'v', chunk_time_interval
-    ) INTO v_hyper_id;
+    v_hyper_id := mentat._extension_call('timescaledb', pg_catalog.format(
+        '(%1$s.create_hypertable(%2$L, %1$s.by_range(%3$L, %4$L::INTERVAL), if_not_exists => true)).hypertable_id',
+        mentat._extension_schema('timescaledb'), 'mentat.datoms_instant_new', 'v', chunk_time_interval
+    ));
     RETURN v_hyper_id;
 END;
 $$;
@@ -112,10 +112,10 @@ BEGIN
     IF NOT mentat.has_timescaledb() THEN
         RAISE EXCEPTION ':db.error/missing-extension TimescaleDB is not installed.';
     END IF;
-    EXECUTE format(
-        'SELECT add_retention_policy(%L, INTERVAL %L)',
-        'mentat.transactions', keep_for
-    ) INTO v_job_id;
+    v_job_id := mentat._extension_call('timescaledb', pg_catalog.format(
+        '%s.add_retention_policy(%L, INTERVAL %L)',
+        mentat._extension_schema('timescaledb'), 'mentat.transactions', keep_for
+    ));
     RETURN v_job_id;
 END;
 $$;

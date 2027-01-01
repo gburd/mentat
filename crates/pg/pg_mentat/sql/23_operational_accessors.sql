@@ -51,10 +51,10 @@ RETURNS TEXT
 LANGUAGE plpgsql STABLE
 AS $$
 DECLARE
-    v_type TEXT;
-    v_out  TEXT;
+    v_type pg_catalog.text;
+    v_out  pg_catalog.text;
 BEGIN
-    SELECT value_type::text INTO v_type FROM mentat.schema WHERE entid = p_a;
+    SELECT value_type::pg_catalog.text INTO v_type FROM mentat.schema WHERE entid = p_a;
 
     -- Dispatch on the declared type: a single indexed lookup.
     IF v_type = 'string' THEN
@@ -66,19 +66,19 @@ BEGIN
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'long' THEN
-        SELECT v::text INTO v_out FROM mentat.current_long
+        SELECT v::pg_catalog.text INTO v_out FROM mentat.current_long
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'ref' THEN
-        SELECT v::text INTO v_out FROM mentat.current_ref
+        SELECT v::pg_catalog.text INTO v_out FROM mentat.current_ref
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'double' THEN
-        SELECT v::text INTO v_out FROM mentat.current_double
+        SELECT v::pg_catalog.text INTO v_out FROM mentat.current_double
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'boolean' THEN
-        SELECT v::text INTO v_out FROM mentat.current_boolean
+        SELECT v::pg_catalog.text INTO v_out FROM mentat.current_boolean
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'instant' THEN
@@ -87,7 +87,7 @@ BEGIN
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'uuid' THEN
-        SELECT v::text INTO v_out FROM mentat.current_uuid
+        SELECT v::pg_catalog.text INTO v_out FROM mentat.current_uuid
             WHERE store_id = p_store AND e = p_e AND a = p_a
             ORDER BY tx DESC LIMIT 1;
     ELSIF v_type = 'bytes' THEN
@@ -99,12 +99,12 @@ BEGIN
         SELECT value INTO v_out FROM (
             SELECT v AS value, tx FROM mentat.current_text    WHERE store_id=p_store AND e=p_e AND a=p_a
             UNION ALL SELECT v, tx FROM mentat.current_keyword WHERE store_id=p_store AND e=p_e AND a=p_a
-            UNION ALL SELECT v::text, tx FROM mentat.current_long    WHERE store_id=p_store AND e=p_e AND a=p_a
-            UNION ALL SELECT v::text, tx FROM mentat.current_ref     WHERE store_id=p_store AND e=p_e AND a=p_a
-            UNION ALL SELECT v::text, tx FROM mentat.current_double  WHERE store_id=p_store AND e=p_e AND a=p_a
-            UNION ALL SELECT v::text, tx FROM mentat.current_boolean WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::pg_catalog.text, tx FROM mentat.current_long    WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::pg_catalog.text, tx FROM mentat.current_ref     WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::pg_catalog.text, tx FROM mentat.current_double  WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::pg_catalog.text, tx FROM mentat.current_boolean WHERE store_id=p_store AND e=p_e AND a=p_a
             UNION ALL SELECT pg_catalog.to_char(v AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"'), tx FROM mentat.current_instant WHERE store_id=p_store AND e=p_e AND a=p_a
-            UNION ALL SELECT v::text, tx FROM mentat.current_uuid    WHERE store_id=p_store AND e=p_e AND a=p_a
+            UNION ALL SELECT v::pg_catalog.text, tx FROM mentat.current_uuid    WHERE store_id=p_store AND e=p_e AND a=p_a
             UNION ALL SELECT pg_catalog.encode(v,'hex'), tx FROM mentat.current_bytes WHERE store_id=p_store AND e=p_e AND a=p_a
             ORDER BY tx DESC LIMIT 1
         ) probe;
@@ -147,30 +147,30 @@ AS $$
     WITH tbl AS (
         SELECT
             s.ident                                   AS attr_ident,
-            s.value_type::text                        AS value_type,
-            'mentat.datoms_' || CASE s.value_type::text
+            s.value_type::pg_catalog.text                        AS value_type,
+            'mentat.datoms_' || CASE s.value_type::pg_catalog.text
                 WHEN 'string'  THEN 'text'
                 WHEN 'boolean' THEN 'boolean'
-                ELSE s.value_type::text
+                ELSE s.value_type::pg_catalog.text
             END || '_new'                             AS backing_table,
             s.entid                                   AS a
         FROM mentat.schema s
     ),
     deadstats AS (
         SELECT
-            ('mentat.' || c.relname)                  AS backing_table,
+            ('mentat.' || c.relname::pg_catalog.text) AS backing_table,
             n_live_tup, n_dead_tup,
             CASE WHEN (n_live_tup + n_dead_tup) > 0
-                 THEN round(100.0 * n_dead_tup / (n_live_tup + n_dead_tup), 1)
+                 THEN pg_catalog.round(100.0 * n_dead_tup::numeric / (n_live_tup + n_dead_tup)::numeric, 1)
                  ELSE 0 END                           AS dead_pct
-        FROM pg_stat_user_tables c
-        WHERE c.schemaname = 'mentat' AND c.relname LIKE 'datoms_%_new'
+        FROM pg_catalog.pg_stat_user_tables c
+        WHERE c.schemaname = 'mentat' AND c.relname::pg_catalog.text LIKE 'datoms_%_new'
     )
     SELECT
         t.attr_ident,
         t.value_type,
         t.backing_table,
-        (SELECT count(*) FROM mentat.current_datoms WHERE a = t.a)::BIGINT AS live_datoms,
+        (SELECT pg_catalog.count(*) FROM mentat.current_datoms WHERE a = t.a)::BIGINT AS live_datoms,
         COALESCE(d.dead_pct, 0) AS dead_pct
     FROM tbl t
     LEFT JOIN deadstats d ON d.backing_table = t.backing_table

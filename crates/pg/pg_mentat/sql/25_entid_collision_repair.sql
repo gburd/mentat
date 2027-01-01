@@ -49,7 +49,7 @@ AS $$
     ),
     non_tx AS (
         -- entids that carry a real (non-txInstant) datom as an entity
-        SELECT d.e, count(*) AS n
+        SELECT d.e, pg_catalog.count(*) AS n
         FROM mentat.datoms d
         WHERE d.added AND d.a <> 50   -- 50 = :db/txInstant
         GROUP BY d.e
@@ -58,7 +58,7 @@ AS $$
         t.e AS entid,
         nt.n AS non_tx_datoms,
         EXISTS (SELECT 1 FROM mentat.datoms a WHERE a.a = t.e) AS is_attribute,
-        (SELECT count(*) FROM mentat.datoms r
+        (SELECT pg_catalog.count(*) FROM mentat.datoms r
           WHERE r.value_type_tag = 0 AND r.v_ref = t.e AND r.added) AS ref_incoming
     FROM tx_entids t
     JOIN non_tx nt ON nt.e = t.e
@@ -73,7 +73,7 @@ CREATE OR REPLACE FUNCTION mentat.entid_collision_count(store BIGINT DEFAULT 0)
 RETURNS BIGINT
 LANGUAGE sql STABLE
 AS $$
-    SELECT count(*) FROM mentat.entid_collision_report(store)
+    SELECT pg_catalog.count(*) FROM mentat.entid_collision_report(store)
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -102,11 +102,11 @@ RETURNS BIGINT
 LANGUAGE plpgsql
 AS $$
 DECLARE
-    rec        RECORD;
+    rec        pg_catalog.record;
     new_e      BIGINT;
     remapped   BIGINT := 0;
-    ty         TEXT;
-    types      TEXT[] := ARRAY['ref','long','text','double','instant',
+    ty         pg_catalog.text;
+    types      pg_catalog.text[] := ARRAY['ref','long','text','double','instant',
                                'keyword','uuid','bytes','boolean'];
 BEGIN
     FOR rec IN SELECT entid FROM mentat.entid_collision_report(store) LOOP
@@ -116,22 +116,22 @@ BEGIN
         END IF;
 
         -- Allocate a fresh id from the user partition for the NON-tx entity.
-        new_e := nextval('mentat.partition_user_seq');
+        new_e := pg_catalog.nextval('mentat.partition_user_seq');
 
         -- Rewrite `e` and `a` across all typed log tables, but ONLY the
         -- non-tx datoms (a <> 50); the txInstant datom (a = 50) belongs to the
         -- transaction and must keep e = old id.
         FOREACH ty IN ARRAY types LOOP
-            EXECUTE format(
+            EXECUTE pg_catalog.format(
                 'UPDATE mentat.datoms_%s_new SET e = $1 WHERE store_id = $2 AND e = $3 AND a <> 50',
                 ty) USING new_e, store, rec.entid;
-            EXECUTE format(
+            EXECUTE pg_catalog.format(
                 'UPDATE mentat.datoms_%s_new SET a = $1 WHERE store_id = $2 AND a = $3',
                 ty) USING new_e, store, rec.entid;
-            EXECUTE format(
+            EXECUTE pg_catalog.format(
                 'UPDATE mentat.current_%s SET e = $1 WHERE store_id = $2 AND e = $3',
                 ty) USING new_e, store, rec.entid;
-            EXECUTE format(
+            EXECUTE pg_catalog.format(
                 'UPDATE mentat.current_%s SET a = $1 WHERE store_id = $2 AND a = $3',
                 ty) USING new_e, store, rec.entid;
         END LOOP;

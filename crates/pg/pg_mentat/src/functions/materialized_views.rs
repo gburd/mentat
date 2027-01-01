@@ -395,7 +395,7 @@ pub fn materialize(
     let create_sql = if store_name == "default" {
         format!(
             "CREATE MATERIALIZED VIEW {schema}.{view} AS \
-             SELECT {cols} FROM {f}('{query}', '{{}}'::jsonb)",
+             SELECT {cols} FROM {f}('{query}', '{{}}'::pg_catalog.jsonb)",
             f = ext_qualified("pg_mentat", "mentat_query_view"),
             schema = quoted_schema,
             view = quote_ident(view_name),
@@ -416,7 +416,7 @@ pub fn materialize(
             "CREATE MATERIALIZED VIEW {schema}.{view} AS \
              SELECT {cols} FROM {f}(\
                (SELECT store_name FROM mentat.stores WHERE store_id = {store_id}), \
-               '{query}', '{{}}'::jsonb)",
+               '{query}', '{{}}'::pg_catalog.jsonb)",
             f = ext_qualified("pg_mentat", "mentat_query_view_store"),
             schema = quoted_schema,
             view = quote_ident(view_name),
@@ -601,13 +601,13 @@ pub fn list_matviews(
 
         let rows = match store_name {
             Some(name) => client.select(
-                "SELECT store_name, view_name, datalog_query, refresh_policy, created_at::TEXT \
+                "SELECT store_name, view_name, datalog_query, refresh_policy, created_at::pg_catalog.text \
                  FROM mentat.materialized_views WHERE store_name = $1 ORDER BY created_at",
                 None,
                 &[DatumWithOid::from(name)],
             )?,
             None => client.select(
-                "SELECT store_name, view_name, datalog_query, refresh_policy, created_at::TEXT \
+                "SELECT store_name, view_name, datalog_query, refresh_policy, created_at::pg_catalog.text \
                  FROM mentat.materialized_views ORDER BY created_at",
                 None,
                 &[],

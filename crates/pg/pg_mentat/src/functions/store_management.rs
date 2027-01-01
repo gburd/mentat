@@ -282,7 +282,7 @@ pub fn list_stores() -> Result<JsonB, Box<dyn std::error::Error + Send + Sync>> 
         let mut result = Vec::new();
 
         let rows = client.select(
-            "SELECT store_name, schema_name, description, created_at::TEXT \
+            "SELECT store_name, schema_name, description, created_at::pg_catalog.text \
              FROM mentat.stores ORDER BY created_at",
             None,
             &[],
@@ -485,13 +485,18 @@ mod tests {
         assert_eq!(get_schema_for_store("default"), "mentat");
     }
 
-    // The 1.17.2 -> 1.18.0 upgrade installs the same layout functions as a
-    // fresh install; the two copies must not drift.
+    // An upgraded database gets the same layout functions as a fresh install: from
+    // the 1.17.2 -> 1.18.0 script, or from a later one that replaces them.
     #[test]
-    fn upgrade_script_carries_store_layout_verbatim() {
+    fn upgrade_scripts_carry_the_store_layout_verbatim() {
         let layout = include_str!("../../sql/30_store_layout.sql");
         let upgrade = include_str!("../../sql/pg_mentat--1.17.2--1.18.0.sql");
-        assert!(upgrade.contains(layout.trim()));
+        let later = include_str!("../../sql/pg_mentat--1.22.0--1.23.0.sql");
+        for def in layout.split("CREATE OR REPLACE FUNCTION ").skip(1) {
+            // Without the comment that belongs to the next one.
+            let def = def.split("\n\n-- ").next().unwrap().trim();
+            assert!(later.contains(def) || upgrade.contains(def), "{def}");
+        }
     }
 
     // The upgrade's DO block runs as superuser. It must read only catalogs

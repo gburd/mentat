@@ -111,7 +111,7 @@ BEGIN
         RAISE WARNING 'mentat_eval is deprecated since 1.9.0; use edn_eval instead';
         PERFORM pg_catalog.set_config('mentat.warned_eval', 'on', false);
     END IF;
-    RETURN public.edn_eval(script);
+    RETURN @extschema@.edn_eval(script);
 END;
 $$;
 COMMENT ON FUNCTION public.mentat_eval(TEXT) IS 'Deprecated since 1.9.0: use edn_eval';

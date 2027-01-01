@@ -17,7 +17,7 @@ RETURNS boolean
 LANGUAGE sql STABLE
 AS $$
     SELECT EXISTS (
-        SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'
+        SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_trgm'
     );
 $$;
 
@@ -40,8 +40,8 @@ LANGUAGE plpgsql
 AS $$
 DECLARE
     v_entid BIGINT;
-    v_idx_name TEXT;
-    v_sql TEXT;
+    v_idx_name pg_catalog.text;
+    v_sql pg_catalog.text;
 BEGIN
     IF NOT mentat.has_pg_trgm() THEN
         RAISE EXCEPTION ':db.error/missing-extension pg_trgm is not installed in this database. Run CREATE EXTENSION pg_trgm;';
@@ -53,16 +53,16 @@ BEGIN
     END IF;
 
     -- Index name is deterministic so re-runs are idempotent.
-    v_idx_name := 'current_text_trgm_' || v_entid;
+    v_idx_name := 'current_text_trgm_' || v_entid::pg_catalog.text;
 
     -- Built on the current-state projection (mentat.current_text), so the
     -- (similar-to ...) where-fn searches only LIVE values -- a replaced/
     -- retracted string is not in current_text. The projection holds one row
     -- per live (e,a,v) and has no `added` column.
-    v_sql := format(
+    v_sql := pg_catalog.format(
         'CREATE INDEX IF NOT EXISTS %I ON mentat.current_text ' ||
-        'USING GIN (v gin_trgm_ops) WHERE a = %s',
-        v_idx_name, v_entid
+        'USING GIN (v %s.gin_trgm_ops) WHERE a = %s',
+        v_idx_name, mentat._extension_schema('pg_trgm'), v_entid
     );
     EXECUTE v_sql;
 
@@ -75,6 +75,7 @@ $$;
 CREATE OR REPLACE FUNCTION mentat.drop_trgm_index(attr_ident TEXT)
 RETURNS boolean
 LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
 AS $$
 DECLARE
     v_entid BIGINT;

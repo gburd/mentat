@@ -124,7 +124,7 @@ CREATE INDEX IF NOT EXISTS idx_datoms_text_new_vaet
 CREATE INDEX IF NOT EXISTS idx_datoms_text_new_tx
     ON mentat.datoms_text_new (store_id, tx DESC) INCLUDE (e, a, v) WHERE added;
 CREATE INDEX IF NOT EXISTS idx_datoms_text_new_fts
-    ON mentat.datoms_text_new USING gin(to_tsvector('english', v)) WHERE added;
+    ON mentat.datoms_text_new USING gin(pg_catalog.to_tsvector('english'::pg_catalog.regconfig, v)) WHERE added;
 
 -- double, instant: standard three-way coverage + VAET for equality resolution
 CREATE INDEX IF NOT EXISTS idx_datoms_double_new_eavt
@@ -259,9 +259,9 @@ ALTER TABLE mentat.transactions SET (
 CREATE OR REPLACE VIEW mentat.datoms AS
     SELECT e, a,  0::SMALLINT AS value_type_tag,
            v AS v_ref, NULL::BOOLEAN AS v_bool, NULL::BIGINT AS v_long,
-           NULL::DOUBLE PRECISION AS v_double, NULL::TEXT AS v_text,
-           NULL::TEXT AS v_keyword, NULL::TIMESTAMPTZ AS v_instant,
-           NULL::UUID AS v_uuid, NULL::BYTEA AS v_bytes, tx, added
+           NULL::DOUBLE PRECISION AS v_double, NULL::pg_catalog.text AS v_text,
+           NULL::pg_catalog.text AS v_keyword, NULL::pg_catalog.timestamptz AS v_instant,
+           NULL::pg_catalog.uuid AS v_uuid, NULL::pg_catalog.bytea AS v_bytes, tx, added
     FROM mentat.datoms_ref_new WHERE store_id = 0
     UNION ALL
     SELECT e, a, 1::SMALLINT, NULL, v, NULL, NULL, NULL, NULL, NULL, NULL, NULL, tx, added
@@ -409,7 +409,7 @@ CREATE STATISTICS IF NOT EXISTS mentat.stats_datoms_instant_new_ae
 CREATE OR REPLACE FUNCTION mentat.current_store_id()
 RETURNS BIGINT AS $$
 BEGIN
-    RETURN current_setting('mentat.current_store_id', true)::BIGINT;
+    RETURN pg_catalog.current_setting('mentat.current_store_id', true)::BIGINT;
 EXCEPTION
     WHEN OTHERS THEN
         -- Setting unset, empty, or non-integer -> default store.
@@ -504,7 +504,8 @@ BEGIN
     END LOOP;
     RETURN n;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp;
 
 COMMENT ON FUNCTION mentat.enable_multi_tenant_rls(boolean) IS
   'Toggle Row-Level Security on the nine narrow datom tables and the nine '
