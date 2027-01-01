@@ -138,6 +138,12 @@ DECLARE
     old_timeout TEXT := pg_catalog.current_setting('lock_timeout');
     old_path TEXT := pg_catalog.current_setting('search_path');
 BEGIN
+    -- With one snapshot for the whole transaction, a store that is made while this waits
+    -- would be missed.
+    IF pg_catalog.current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'pg_mentat upgrade: must run under READ COMMITTED, not %',
+            pg_catalog.current_setting('transaction_isolation');
+    END IF;
     PERFORM pg_catalog.set_config('search_path', 'pg_catalog, pg_temp', true);
     SELECT greatest(1, least(250, setting::INT / 2)) INTO max_patience
       FROM pg_settings WHERE name = 'deadlock_timeout';
@@ -314,6 +320,7 @@ DECLARE
     -- and nothing was logged if somebody asserted such a value again.
     listed BIGINT[];
     unlogged BIGINT[] := '{}';
+    deleted BIGINT[] := '{}';
     ids BIGINT[];
     -- What the log says of each datom: asserted at all, retracted at all, live
     -- in its latest row, and its latest assertion.
@@ -334,11 +341,15 @@ BEGIN
     listed := ARRAY(SELECT DISTINCT unnest(entity_ids) FROM mentat.excision_log);
     FOREACH ty IN ARRAY types LOOP
         EXECUTE format($q$
-            DELETE FROM %1$I.current_%2$s c
-             WHERE c.store_id = $1 AND NOT EXISTS (SELECT 1 FROM unnest($2) AS i WHERE i = c.e)
-               AND NOT EXISTS (SELECT 1 FROM ($q$ || log || $q$) l
-                                WHERE (l.e, l.a, l.v) = (c.e, c.a, c.v) AND l.asserted)$q$, s, ty)
-            USING store, listed;
+            WITH x AS (
+                DELETE FROM %1$I.current_%2$s c
+                 WHERE c.store_id = $1 AND NOT EXISTS (SELECT 1 FROM unnest($2) AS i WHERE i = c.e)
+                   AND NOT EXISTS (SELECT 1 FROM ($q$ || log || $q$) l
+                                    WHERE (l.e, l.a, l.v) = (c.e, c.a, c.v) AND l.asserted)
+                RETURNING c.e)
+            SELECT array_agg(DISTINCT e) FROM x$q$, s, ty)
+            INTO ids USING store, listed;
+        deleted := deleted || ids;
         EXECUTE format($q$
             SELECT array_agg(DISTINCT c.e) FROM %1$I.current_%2$s c
              WHERE c.store_id = $1 AND c.e IN (SELECT unnest($2))
@@ -385,6 +396,14 @@ BEGIN
             array_to_string(ids[1:20], ', ') || CASE WHEN cardinality(ids) > 20 THEN ', ...' ELSE '' END
             USING HINT = 'mentat_excise removed entities with these ids. Up to 1.18.0 it left such values, and did not log it if they were asserted again. '
                          'To delete all that the store has on one of them, run mentat_excise again. To keep a value for good, retract it and assert it again, in two transactions.';
+    END IF;
+    ids := ARRAY(SELECT DISTINCT unnest(deleted) ORDER BY 1);
+    IF cardinality(ids) > 0 THEN
+        RAISE WARNING 'pg_mentat: deleted current values of % entities that the log never asserted: %',
+            cardinality(ids),
+            array_to_string(ids[1:20], ', ') || CASE WHEN cardinality(ids) > 20 THEN ', ...' ELSE '' END
+            USING HINT = 'They were damage, or rows of the log are gone: old history that somebody deleted, or a restore without the log tables. '
+                         'If they were right, roll back.';
     END IF;
     RETURN total;
 END;

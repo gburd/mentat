@@ -367,6 +367,21 @@ mod tests {
                 "",
                 "{store}"
             );
+
+            // A value whose log rows are gone without an excision isn't deleted silently.
+            Spi::run(&format!(
+                "SELECT t('{store}', '[{{:x/plan \"pruned\"}}]'); \
+                 DELETE FROM {sch}.datoms_text_new WHERE v = 'pruned'"
+            ))
+            .expect("prune the log");
+            let pruned = text(&format!(
+                "SELECT e::text FROM {sch}.current_text WHERE v = 'pruned'"
+            ));
+            assert_eq!(
+                text(&format!("SELECT pg_temp.warning({id})")),
+                format!("pg_mentat: deleted current values of 1 entities that the log never asserted: {pruned}")
+            );
+            Spi::run(&format!("SELECT mentat.rebuild_current_projection({id})")).expect("rebuild");
         }
 
         // What an excision left in the log of the default store stays out of the current

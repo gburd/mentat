@@ -304,6 +304,25 @@ pub(crate) mod tests {
         &SCRIPT[start..end]
     }
 
+    /// With one snapshot for the whole transaction, neither step sees what the writers
+    /// wrote for which it waits. Both say so and change nothing.
+    #[pg_test]
+    fn the_upgrade_needs_read_committed() {
+        if !setup("mentat_ul_iso") {
+            return;
+        }
+        for block in [&lock_block(1), sequence_block()] {
+            on("up", "BEGIN ISOLATION LEVEL REPEATABLE READ");
+            let err = capture("up", block);
+            on("up", "ROLLBACK");
+            assert!(
+                err.contains("must run under READ COMMITTED, not repeatable read"),
+                "{err}"
+            );
+        }
+        finish("mentat_ul_iso");
+    }
+
     /// CACHE of the two stores' transaction id sequences.
     fn caches() -> String {
         get(

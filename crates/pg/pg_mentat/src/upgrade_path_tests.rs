@@ -130,7 +130,12 @@ fn the_1_22_0_edge_from_1_18_0_checks_a_store_as_released() {
         let from = script.find("        tabs := ARRAY['schema', 'idents', 'fulltext']");
         let checks = &script[from.expect("the checks")..];
         let skip = "            CONTINUE;\n        END IF;\n";
-        &checks[..checks.find(skip).expect("their end") + skip.len()]
+        let checks = &checks[..checks.find(skip).expect("their end") + skip.len()];
+        // Without the advice at the end of the WARNING: the released one could delete what
+        // was written to an entity after its excision.
+        let advice = checks.find("Their current values may ").expect("advice");
+        let args = checks.rfind("st.store_name, bad").expect("its arguments");
+        format!("{}{}", &checks[..advice], &checks[args..])
     };
     let released = checks(include_str!("../sql/pg_mentat--1.18.0--1.19.1.sql"));
     assert!(released.contains("owned by more than one role"));
