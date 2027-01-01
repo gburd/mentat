@@ -281,11 +281,13 @@ impl Rows<'_> {
             }
         }
         if !at.is_empty() {
+            let (row, found) = datom_row(&format!("{}.current_keyword", self.qs), "t.v");
+            // The LIMITs keep PostgreSQL from joining whole tables, which it does
+            // without statistics.
             let sql = format!(
-                "SELECT t.i, n.entid FROM unnest($2::bigint[], $3::pg_catalog.text[]) AS t(i, v) \
-                   JOIN {0}.idents n ON n.ident = ':' || t.v \
-                  WHERE EXISTS (SELECT 1 FROM {0}.current_keyword c \
-                                 WHERE (c.store_id, c.e, c.a, c.v) = ($1, n.entid, {DB_IDENT}, t.v))",
+                "SELECT t.i, t.e FROM unnest($2::bigint[], $3::pg_catalog.text[]) AS u(i, v), \
+                 LATERAL (SELECT u.i, n.entid AS e, {DB_IDENT}::bigint AS a, u.v FROM {}.idents n \
+                           WHERE n.ident = ':' || u.v LIMIT 1) t, {row} WHERE {found}",
                 self.qs
             );
             let args = [self.store_id.into(), at.into(), idents.into()];
