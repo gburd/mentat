@@ -33,9 +33,9 @@ COMMIT;
 | Range | 0 - 2147483647 |
 | Context | userset |
 
-Maximum time for a single Datalog query or pull in milliseconds: `edn_q`, `edn_q_rows`, `mentat_query_view`, `mentat_explain`, `edn_pull`, `mentat_pull_many`, and the functions and views built on them.  The time counts from reading the query to building its result, so compiling and planning are part of it.  Each query has its own time, also when one SQL statement or PL/pgSQL function runs several; a query that runs inside another, in a row security policy for example, shares the outer one's.  Set to 0 to disable (not recommended in production).
+Maximum time for a single Datalog query or pull in milliseconds: `edn_q`, `edn_q_rows`, `mentat_explain`, `edn_pull`, `mentat_pull_many`, and the functions built on them.  The time counts from reading the query to building its result, so compiling and planning are part of it.  Each query has its own time, also when one SQL statement or PL/pgSQL function runs several; a query that runs inside another, in a row security policy for example, shares the outer one's.  Set to 0 to disable (not recommended in production).
 
-Refreshing a materialized view of a Datalog query runs that query, so the limit applies there too.  For a long refresh, turn it off in that transaction: `SET LOCAL mentat.query_timeout_ms = 0`.
+It does not apply to SQL views of a Datalog query: those of `create_datalog_view`, `create_datalog_materialized_view`, and `materialize`, and `mentat_query_view`, which they call.  A write to the store refreshes the `on_write` ones, and `pg_restore` refreshes all, so a limit there would stop writes and restores.  `statement_timeout` applies to all of them.
 
 A query that runs out of time fails with SQLSTATE `57014` (`query_canceled`) and an error that names this setting:
 
@@ -48,11 +48,15 @@ It works beside PostgreSQL's `statement_timeout` and never changes it: whichever
 
 The limit needs one of the 10 timers that PostgreSQL has for all extensions of a session.  If the others have taken all of them, PostgreSQL ends the session at its first query with `FATAL: cannot add more timeout reasons`.  With `mentat.query_timeout_ms = 0` no timer is used.
 
-Queries and pulls run without PostgreSQL's JIT compilation (`jit = off` until the query ends, whatever the session has).  A timeout or a cancel can't stop JIT while it compiles, which takes minutes for a very large query, and it does not make these queries faster.  A view or materialized view of a Datalog query runs it through `mentat_query_view`, also in a refresh, so the same settings and the same time limit apply to the Datalog query in it.  The SQL statement around it, for example your join of two such views, runs with the session's own settings.
+Queries and pulls run without PostgreSQL's JIT compilation (`jit = off` until the query ends, whatever the session has).  A timeout or a cancel can't stop JIT while it compiles, which takes minutes for a very large query, and it does not make these queries faster.  A view or materialized view of a Datalog query runs it through `mentat_query_view`, also in a refresh, so it runs without JIT too.  The SQL statement around it, for example your join of two such views, runs with the session's own settings.
 
 #### After a large import
 
-PostgreSQL plans joins by the statistics of the tables, which `ANALYZE` collects.  Until autovacuum has analyzed the tables, usually some minutes after an import, or while autovacuum is off, joins can be many times slower.  Run `ANALYZE` when an import has finished.  Until then pg_mentat leaves nested loops out of the plans of queries whose joins PostgreSQL could only guess at (`enable_nestloop = off` for that query), so that they end: a lookup can take some milliseconds more.
+PostgreSQL plans joins by the statistics of the tables, which `ANALYZE` collects.  Without them, or with those from before an attribute was added, joins can be many times slower.  Run `ANALYZE` when an import has finished, and after the first data of new attributes.
+
+Autovacuum does it too, but only when enough has changed: 10,000 rows in a table of current values (one for each value type), or 50,000 in a table of the history.  So it never analyzes a small store, unless you do.
+
+pg_mentat works around missing statistics, so that such queries end.  It leaves nested loops out of the plans of joins that PostgreSQL could only guess at (`enable_nestloop = off` for that query), and it makes PostgreSQL expect the rows of an average attribute for one that is newer than the statistics.  A lookup can then take some milliseconds more.
 
 Before 1.23.0 this setting did not stop a running query.  Instead, it replaced the caller's `statement_timeout` for the rest of the transaction.
 
@@ -72,7 +76,9 @@ SET mentat.query_timeout_ms = 60000;  -- 60 seconds
 Maximum number of result rows returned by a single query. Prevents cartesian explosions from consuming all available memory. Set to 0 for unlimited (not recommended in production).
 
 It applies to `edn_q` and `edn_q_rows` alike, only when the query has no
-explicit `:limit` / `"limit"` input. A query that would return more rows
+explicit `:limit` / `"limit"` input. It does not apply to SQL views of a
+Datalog query (`mentat_query_view`, `create_datalog_view`, `materialize`),
+which have all of their rows. A query that would return more rows
 fails -- it is never silently truncated -- with an error naming the
 setting and a value to try:
 

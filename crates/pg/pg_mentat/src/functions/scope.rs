@@ -11,9 +11,9 @@
 //! one clause where that has the same meaning: a table of its variables
 //! ([`Compiler::or_table`]), or a condition ([`Compiler::or_condition`]).
 
-use crate::functions::compile::{all_mistyped, Body, Compiler};
+use crate::functions::compile::{all_mistyped, Body, Compiler, Given};
 use crate::functions::term::{ColTy, Term, FALSE};
-use crate::functions::value::{Error, Lit, Ty};
+use crate::functions::value::{Error, Ty};
 use edn::query::{
     Binding, ContainsVariables, FnArg, NotJoin, OrJoin, OrWhereClause, ParsedQuery, Pattern,
     PatternNonValuePlace, PatternValuePlace, Predicate, RuleInvocation, TypeAnnotation, UnifyVars,
@@ -71,6 +71,11 @@ const MAX_PLAN_MB: f64 = 200.0;
 impl Joins {
     pub(crate) fn add(&mut self, tables: usize) {
         self.0[tables.min(GEQO_THRESHOLD)] += 1;
+    }
+
+    /// The tables of the largest conjunction.
+    pub(crate) fn largest(&self) -> usize {
+        self.0.iter().rposition(|count| *count > 0).unwrap_or(0)
     }
 
     pub(crate) fn add_all(&mut self, other: &Joins) {
@@ -259,7 +264,7 @@ impl Compiler<'_> {
     pub(crate) fn alternatives(
         &mut self,
         clauses: &[WhereClause],
-        lits: &HashMap<String, Lit>,
+        lits: &HashMap<String, Given>,
     ) -> Result<Vec<Vec<WhereClause>>, Error> {
         let mut out: Vec<Vec<WhereClause>> = vec![Vec::new()];
         for clause in clauses {
@@ -300,7 +305,7 @@ impl Compiler<'_> {
         &self,
         or: &OrJoin,
         arms: Vec<Vec<WhereClause>>,
-        lits: &HashMap<String, Lit>,
+        lits: &HashMap<String, Given>,
     ) -> Vec<Vec<WhereClause>> {
         if !self.compact || arms.len() < 2 {
             return arms;
@@ -324,7 +329,7 @@ impl Compiler<'_> {
         &self,
         or: &OrJoin,
         arms: &[Vec<WhereClause>],
-        lits: &HashMap<String, Lit>,
+        lits: &HashMap<String, Given>,
     ) -> Option<BTreeSet<Variable>> {
         let mut vars = match &or.unify_vars {
             UnifyVars::Explicit(vars) => vars.clone(),
@@ -356,7 +361,7 @@ impl Compiler<'_> {
 
     /// The type that the patterns and rules among `clauses` give `var`, if they
     /// bind it.
-    fn bound_type(&self, var: &Variable, clauses: &[WhereClause]) -> Option<ColTy> {
+    pub(crate) fn bound_type(&self, var: &Variable, clauses: &[WhereClause]) -> Option<ColTy> {
         let types = clauses.iter().filter_map(|clause| match clause {
             WhereClause::Pattern(p) => p.collect_mentioned_variables().contains(var).then(|| {
                 let ty = self.place_type(var.as_str(), std::slice::from_ref(clause));

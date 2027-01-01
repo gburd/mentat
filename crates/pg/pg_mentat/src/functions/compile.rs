@@ -8,7 +8,7 @@
 //! before that.
 
 use crate::cache::{AttributeInfo, SchemaCache};
-use crate::functions::limits::Reads;
+use crate::functions::limits::{Reads, StoreTable};
 use crate::functions::query::TemporalOption;
 use crate::functions::scope::{shown, Joins};
 use crate::functions::term::{ColTy, Term, FALSE, TAG};
@@ -33,6 +33,10 @@ const MAX_INLINED: usize = 128;
 /// A function's value is computed once if it would else be an expression of
 /// more columns than this.
 const MAX_EXPRESSION: usize = 64;
+
+/// PostgreSQL's default join_collapse_limit: it puts no more tables than this in
+/// the best order together.
+const JOIN_COLLAPSE_LIMIT: usize = 8;
 
 /// The statement's parameters.
 #[derive(Default)]
@@ -103,6 +107,21 @@ pub(crate) struct Inputs {
     pub(crate) rows: Vec<Rows>,
 }
 
+/// A value that the query or its inputs spell out, and the type it has in a place
+/// that can hold values of any type.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Given {
+    pub(crate) lit: Lit,
+    ty: Ty,
+}
+
+impl From<Lit> for Given {
+    fn from(lit: Lit) -> Given {
+        let ty = lit.natural_type().unwrap_or(Ty::Str);
+        Given { lit, ty }
+    }
+}
+
 impl Inputs {
     /// Give `var` the value `lit`.
     pub(crate) fn give(&mut self, var: Option<String>, lit: Lit) {
@@ -133,7 +152,7 @@ pub(crate) struct Body {
     /// Variables with one given value.  Each place such a variable is used in
     /// takes the value in its own type, so a variable may be here and in
     /// `env`.
-    lits: HashMap<String, Lit>,
+    lits: HashMap<String, Given>,
     /// Some FROM item can repeat a combination of bindings.
     pub(crate) multiplies: bool,
     /// The variable bound to a search's score, and the order that puts the
@@ -200,7 +219,7 @@ pub(crate) fn all_mistyped<'b>(bodies: impl IntoIterator<Item = &'b Body>) -> Op
 /// An argument of a predicate or function.
 pub(crate) enum Operand {
     Term(Term),
-    Lit(Lit),
+    Lit(Given),
 }
 
 /// A rule's CTE and the types of its columns.
@@ -272,6 +291,9 @@ pub(crate) struct Compiler<'q> {
     union_scans: usize,
     /// The tables of datoms the statement reads, without the schema.
     tables_read: std::cell::RefCell<BTreeSet<String>>,
+    /// For a table and a condition on it, whether PostgreSQL would expect far
+    /// too few rows ([`StoreTable`]).
+    unknown: std::cell::RefCell<HashMap<String, bool>>,
     /// Some alternative joins patterns none of which is anchored.
     unanchored: bool,
 }
@@ -318,6 +340,7 @@ impl<'q> Compiler<'q> {
             typed_scans: 0,
             union_scans: 0,
             tables_read: std::cell::RefCell::default(),
+            unknown: std::cell::RefCell::default(),
             unanchored: false,
         }
     }
@@ -336,8 +359,9 @@ impl<'q> Compiler<'q> {
         for call in rule_calls(clauses) {
             self.rule(call)?;
         }
+        let given = inputs.lits.into_iter();
         let start = Body {
-            lits: inputs.lits,
+            lits: given.map(|(var, lit)| (var, lit.into())).collect(),
             ..Body::default()
         };
         let mut out = Vec::new();
@@ -399,6 +423,7 @@ impl<'q> Compiler<'q> {
             tables: self.tables_read.borrow().iter().cloned().collect(),
             as_of: self.as_of.is_some(),
             unanchored: self.unanchored,
+            wide: self.joins.largest() > JOIN_COLLAPSE_LIMIT,
         }
     }
 
@@ -526,10 +551,10 @@ impl<'q> Compiler<'q> {
         }
     }
 
-    /// `lit` in the type it has by itself.
-    fn lit_term(&mut self, lit: &Lit) -> Result<Term, Error> {
-        let ty = lit.natural_type().unwrap_or(Ty::Str);
-        Ok(match self.lit_as(lit, ty)? {
+    /// `given` in its own type.
+    fn lit_term(&mut self, given: &Given) -> Result<Term, Error> {
+        let ty = given.ty;
+        Ok(match self.lit_as(&given.lit, ty)? {
             Some(v) => Term::One(self.params.scalar(v), ty),
             None => Term::One(format!("NULL::{}", ty.sql()), ty),
         })
@@ -565,18 +590,39 @@ impl<'q> Compiler<'q> {
     /// [`Compiler::datoms`] with `value` for the value's columns.
     fn scan(&self, ty: Ty, attr: Option<i64>, history: bool, value: &str) -> String {
         let (prefix, sid, table) = (&self.prefix, &self.sid, ty.table());
-        let a = attr.map(|a| format!(" AND a = {a}")).unwrap_or_default();
-        let bound = |p: &Option<String>, op: &str, tx: &str| match p {
-            Some(p) => format!(" AND {tx} {op} {p}"),
-            None => String::new(),
-        };
-        let since = bound(&self.since, ">", "g.tx");
         let current = self.as_of.is_none() && !history;
-        self.tables_read.borrow_mut().insert(if current {
+        let read = if current {
             format!("current_{table}")
         } else {
             format!("datoms_{table}_new")
+        };
+        // PostgreSQL does not look into a SELECT when it plans. Where it has no
+        // statistics for a value and would expect one row, this makes it expect
+        // those of an average attribute, or a third of the transactions.
+        let average = |unknown: bool, x: &str| match unknown {
+            true => format!("(SELECT {x}::bigint)"),
+            false => x.to_string(),
+        };
+        let stored = StoreTable {
+            prefix,
+            name: &read,
+            store_id: self.store_id,
+        };
+        let once = |condition: String, ask: &dyn Fn() -> bool| {
+            let mut unknown = self.unknown.borrow_mut();
+            *unknown.entry(condition).or_insert_with(ask)
+        };
+        let a = attr.map(|a| {
+            let unknown = once(format!("{read} {a}"), &|| stored.attribute_is_unknown(a));
+            format!(" AND a = {}", average(unknown, &a.to_string()))
         });
+        let since = self.since.as_ref().zip(self.temporal.since);
+        let since = since.map(|(p, tx)| {
+            let unknown = once(read.clone(), &|| stored.later_is_unknown(tx));
+            format!(" AND g.tx > {}", average(unknown, p))
+        });
+        let (a, since) = (a.unwrap_or_default(), since.unwrap_or_default());
+        self.tables_read.borrow_mut().insert(read);
         if current {
             return format!(
                 "SELECT g.e, g.a, {value}, g.tx, true AS added FROM {prefix}current_{table} AS g \
@@ -584,10 +630,11 @@ impl<'q> Compiler<'q> {
             );
         }
         let log = format!("{prefix}datoms_{table}_new");
+        let as_of = self.as_of.as_ref().map(|t| format!(" AND g.tx <= {t}"));
         let rows = format!(
             "SELECT g.e, g.a, {value}, g.tx, g.added FROM {log} AS g \
              WHERE g.store_id = {sid}{since}{}{a}",
-            bound(&self.as_of, "<=", "g.tx")
+            as_of.unwrap_or_default()
         );
         if history {
             return rows;
@@ -671,6 +718,7 @@ impl<'q> Compiler<'q> {
         for p in typed {
             self.pattern(&mut b, p)?;
         }
+        self.type_given(&mut b, clauses)?;
         for call in calls {
             self.call(&mut b, call)?;
         }
@@ -713,10 +761,11 @@ impl<'q> Compiler<'q> {
             }
         }
         // PostgreSQL makes a join of an EXISTS too, and orders those together
-        // with the others up to its join_collapse_limit, 8.
+        // with the others up to its join_collapse_limit.
         let tables = b.from.len();
         let subqueries = b.conds.iter().filter(|c| c.contains("EXISTS (")).count();
-        self.joins.add(tables.max((tables + subqueries).min(8)));
+        self.joins
+            .add(tables.max((tables + subqueries).min(JOIN_COLLAPSE_LIMIT)));
         Ok(b)
     }
 
@@ -747,6 +796,29 @@ impl<'q> Compiler<'q> {
         .into())
     }
 
+    /// Give the given values the types that the typed places among `clauses` have
+    /// for them. JSON writes an entity as a number and an instant as a string,
+    /// which is not what they are where a value can have any type.
+    fn type_given(&self, b: &mut Body, clauses: &[WhereClause]) -> Result<(), Error> {
+        for (var, given) in &mut b.lits {
+            let named = clauses.iter().find_map(|c| match c {
+                WhereClause::TypeAnnotation(t) if t.variable.as_str() == var => {
+                    annotated_type(t).ok().map(ColTy::One)
+                }
+                _ => None,
+            });
+            let here = self.bound_type(&Variable::from_valid_name(var), clauses);
+            let around = b.env.get(var).map(Term::ty);
+            for place in [named, around, here].into_iter().flatten() {
+                let ColTy::One(ty) = place else { continue };
+                if ty != given.ty && self.lit_as(&given.lit, ty)?.is_some() {
+                    given.ty = ty;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Functions wait for their arguments, which other functions may bind.
     fn functions(&mut self, b: &mut Body, mut waiting: Vec<&WhereFn>) -> Result<(), Error> {
         while !waiting.is_empty() {
@@ -771,8 +843,8 @@ impl<'q> Compiler<'q> {
 
     /// Bind `var` to `place`, or require that both hold one value.
     pub(crate) fn unify(&mut self, b: &mut Body, var: &str, place: Term) -> Result<(), Error> {
-        if let Some(lit) = b.lits.get(var).cloned() {
-            let place = self.equal_lit(b, place, &lit)?;
+        if let Some(given) = b.lits.get(var).cloned() {
+            let place = self.equal_lit(b, place, &given)?;
             b.env.entry(var.to_string()).or_insert(place);
             return Ok(());
         }
@@ -795,15 +867,15 @@ impl<'q> Compiler<'q> {
         Ok(())
     }
 
-    /// Require that `place` holds `lit`; returns the place in the type `lit`
-    /// has there.
-    fn equal_lit(&mut self, b: &mut Body, place: Term, lit: &Lit) -> Result<Term, Error> {
+    /// Require that `place` holds the value `given`; returns the place in the
+    /// type the value has there.
+    fn equal_lit(&mut self, b: &mut Body, place: Term, given: &Given) -> Result<Term, Error> {
         let ty = match place.ty() {
             ColTy::One(t) => t,
-            _ => lit.natural_type().unwrap_or(Ty::Str),
+            _ => given.ty,
         };
         let place = Term::One(place.as_ty(ty), ty);
-        match self.lit_as(lit, ty)? {
+        match self.lit_as(&given.lit, ty)? {
             Some(v) => {
                 let v = Term::One(self.params.scalar(v), ty);
                 b.conds.push(place.same(&v));
@@ -823,16 +895,16 @@ impl<'q> Compiler<'q> {
             PatternNonValuePlace::Ident(k) => Some(Some(self.attr(&k.to_string())?.entid)),
             PatternNonValuePlace::Entid(n) => Some(Some(*n)),
             PatternNonValuePlace::Variable(v) => match b.lits.get(v.as_str()) {
-                Some(lit) => Some(self.entity(&lit.clone())?),
+                Some(given) => Some(self.entity(&given.lit)?),
                 None => None,
             },
             PatternNonValuePlace::Placeholder => None,
         };
         let attr = given.flatten();
-        let constant = match &p.value {
-            PatternValuePlace::EntidOrInteger(n) => Some(Lit::Exact(Scalar::Long(*n))),
-            PatternValuePlace::IdentOrKeyword(k) => Some(keyword(k)),
-            PatternValuePlace::Constant(c) => Some(constant(c)?),
+        let constant: Option<Given> = match &p.value {
+            PatternValuePlace::EntidOrInteger(n) => Some(Lit::Exact(Scalar::Long(*n)).into()),
+            PatternValuePlace::IdentOrKeyword(k) => Some(keyword(k).into()),
+            PatternValuePlace::Constant(c) => Some(constant(c)?.into()),
             PatternValuePlace::Variable(_) | PatternValuePlace::Placeholder => None,
         };
         // The one type the value can have: the attribute's, or else what the
@@ -841,12 +913,12 @@ impl<'q> Compiler<'q> {
             (Some(a), _) => Some(a.ty),
             (None, PatternValuePlace::Variable(v)) => {
                 match (b.lits.get(v.as_str()), b.env.get(v.as_str()).map(Term::ty)) {
-                    (Some(lit), _) => lit.natural_type(),
+                    (Some(given), _) => Some(given.ty),
                     (None, Some(ColTy::One(t))) => Some(t),
                     _ => None,
                 }
             }
-            (None, _) => constant.as_ref().and_then(Lit::natural_type),
+            (None, _) => constant.as_ref().map(|c| c.ty),
         };
         self.grow(if ty.is_some() { 1 } else { Ty::ALL.len() })?;
         let history = self.temporal.history || p.added != PatternNonValuePlace::Placeholder;
@@ -891,10 +963,10 @@ impl<'q> Compiler<'q> {
                 _ if col == "a" && attr.is_some() => {}
                 PatternNonValuePlace::Variable(v) => self.unify(b, v.as_str(), here)?,
                 PatternNonValuePlace::Entid(n) => {
-                    self.equal_lit(b, here, &Lit::Exact(Scalar::Ref(*n)))?;
+                    self.equal_lit(b, here, &Lit::Exact(Scalar::Ref(*n)).into())?;
                 }
                 PatternNonValuePlace::Ident(k) => {
-                    self.equal_lit(b, here, &keyword(k))?;
+                    self.equal_lit(b, here, &keyword(k).into())?;
                 }
                 PatternNonValuePlace::Placeholder => {}
             }
@@ -1352,8 +1424,7 @@ impl<'q> Compiler<'q> {
                     )
                 }
                 arg => {
-                    let lit = literal(arg)?;
-                    self.equal_lit(b, place, &lit)?;
+                    self.equal_lit(b, place, &literal(arg)?.into())?;
                 }
             }
         }
@@ -1382,7 +1453,9 @@ impl<'q> Compiler<'q> {
         var: &str,
         alternatives: &[(Vec<WhereClause>, Body)],
     ) -> Result<Option<Term>, Error> {
-        let mut given = alternatives.iter().map(|(_, b)| b.lits.get(var));
+        let mut given = alternatives
+            .iter()
+            .map(|(_, b)| b.lits.get(var).map(|given| &given.lit));
         let Some(Some(lit)) = given.next() else {
             return Ok(None);
         };
@@ -1402,16 +1475,16 @@ impl<'q> Compiler<'q> {
                 let ty = v.ty();
                 Term::One(self.params.scalar(v), ty)
             }
-            None => self.lit_term(lit)?,
+            None => self.lit_term(&lit.clone().into())?,
         }))
     }
 
     pub(crate) fn operand(&self, b: &Body, arg: &FnArg) -> Result<Operand, Error> {
         let FnArg::Variable(v) = arg else {
-            return Ok(Operand::Lit(literal(arg)?));
+            return Ok(Operand::Lit(literal(arg)?.into()));
         };
         match (b.lits.get(v.as_str()), b.env.get(v.as_str())) {
-            (Some(lit), _) => Ok(Operand::Lit(lit.clone())),
+            (Some(given), _) => Ok(Operand::Lit(given.clone())),
             (None, Some(t)) => Ok(Operand::Term(t.clone())),
             (None, None) => Err(format!(
                 ":db.error/unbound-var Unbound variable '{0}' in predicate or function. Every \
@@ -1436,15 +1509,15 @@ impl<'q> Compiler<'q> {
         Ok(a.compare(op, &b))
     }
 
-    /// `lit` in the type of the value it is compared with, if it has a value
+    /// `given` in the type of the value it is compared with, if it has a value
     /// of that type.
-    fn lit_beside(&mut self, lit: &Lit, other: &Term) -> Result<Term, Error> {
+    fn lit_beside(&mut self, given: &Given, other: &Term) -> Result<Term, Error> {
         if let ColTy::One(t) = other.ty() {
-            if let Some(v) = self.lit_as(lit, t)? {
+            if let Some(v) = self.lit_as(&given.lit, t)? {
                 return Ok(Term::One(self.params.scalar(v), t));
             }
         }
-        self.lit_term(lit)
+        self.lit_term(given)
     }
 
     pub(crate) fn predicate(&mut self, b: &Body, p: &Predicate) -> Result<String, Error> {
@@ -1509,17 +1582,13 @@ impl<'q> Compiler<'q> {
             Operand::Term(Term::One(x, Ty::Str | Ty::Kw)) => Some(x),
             Operand::Term(Term::One(..)) => None,
             Operand::Term(t) => Some(t.as_ty(Ty::Str)),
-            Operand::Lit(lit) => lit.as_text().map(|s| self.params.bind(s)),
+            Operand::Lit(given) => given.lit.as_text().map(|s| self.params.bind(s)),
         }
     }
 
     /// `[(type ?v :db.type/long)]`.
     fn type_annotation(&mut self, b: &mut Body, t: &TypeAnnotation) -> Result<(), Error> {
-        let name = t.value_type.to_string();
-        let ty = name
-            .strip_prefix(":db.type/")
-            .and_then(Ty::from_name)
-            .ok_or_else(|| format!(":db.error/unknown-type {name} is not a value type."))?;
+        let ty = annotated_type(t)?;
         let var = t.variable.as_str();
         let Some(term) = self.term(b, var)? else {
             return Err(format!(
@@ -1555,7 +1624,7 @@ impl<'q> Compiler<'q> {
         let entity = match self.operand(b, &args[1])? {
             Operand::Term(Term::One(x, Ty::Ref | Ty::Long)) => x,
             Operand::Term(t) => t.as_ty(Ty::Ref),
-            Operand::Lit(lit) => match self.entity(&lit)? {
+            Operand::Lit(given) => match self.entity(&given.lit)? {
                 Some(e) => e.to_string(),
                 None => "NULL::BIGINT".to_string(),
             },
@@ -1675,7 +1744,7 @@ impl<'q> Compiler<'q> {
     fn number(&mut self, b: &mut Body, op: &str, arg: &FnArg) -> Result<(String, Ty), Error> {
         let term = match self.operand(b, arg)? {
             Operand::Term(t) => t,
-            Operand::Lit(lit) => self.lit_term(&lit)?,
+            Operand::Lit(given) => self.lit_term(&given)?,
         };
         match &term {
             Term::One(x, Ty::Double) => Ok((x.clone(), Ty::Double)),
@@ -1809,7 +1878,7 @@ impl<'q> Compiler<'q> {
             Binding::BindScalar(v) => {
                 let value = ground_value(arg)?;
                 if !b.lits.contains_key(v.as_str()) && !b.env.contains_key(v.as_str()) {
-                    b.lits.insert(v.to_string(), value);
+                    b.lits.insert(v.to_string(), value.into());
                     return Ok(());
                 }
                 Rows {
@@ -1858,6 +1927,13 @@ impl<'q> Compiler<'q> {
         rows.push(new);
         Ok(())
     }
+}
+
+fn annotated_type(t: &TypeAnnotation) -> Result<Ty, Error> {
+    let name = t.value_type.to_string();
+    name.strip_prefix(":db.type/")
+        .and_then(Ty::from_name)
+        .ok_or_else(|| format!(":db.error/unknown-type {name} is not a value type.").into())
 }
 
 /// The one variable that a function's result is bound to.

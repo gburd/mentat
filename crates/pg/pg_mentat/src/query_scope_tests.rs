@@ -378,13 +378,27 @@ mod tests {
         let open =
             "(or (and [?e :q/age 7] [(!= ?n \"x\")]) (and [?e :q/kw :k/x] [(!= ?n \"y\")])) ";
         assert_eq!(answer(&query(&open.repeat(5))), Ok(json!(["ann", "cid"])));
-        for clauses in [
-            open.repeat(9),
-            format!("(not {}) ", open.repeat(6)).repeat(9),
+        let not = |n: usize, inner: &str| {
+            (0..n).fold(inner.to_string(), |c, _| format!("(not [?e :q/age _] {c})"))
+        };
+        let patterns =
+            "[?e :q/age ?a] [?e :q/score ?s] [?e :q/bio ?b] [?e :q/boss ?o] [?o :q/age ?c] ";
+        let three =
+            "(or (and [?e :q/age 7] [(!= ?n \"x\")]) (and [?e :q/kw :k/x] [(!= ?n \"y\")]) \
+                     (and [?e :q/ok true] [(!= ?n \"z\")])) ";
+        for (clauses, limit) in [
+            (open.repeat(9), "256 alternatives"),
+            (format!("(not {}) ", open.repeat(6)).repeat(9), "1000 parts"),
+            (format!("{patterns}{}", three.repeat(4)), "243 MB of memory"),
+            (not(51, "[?e :q/age 7]"), "50 nots inside"),
         ] {
-            let err = answer(&query(&clauses)).expect_err(&clauses);
-            assert!(err.contains(":db.error/query-too-large"), "{err}");
+            let err = sql(&clauses).expect_err(&clauses);
+            assert!(
+                err.contains(":db.error/query-too-large") && err.contains(limit),
+                "{limit}: {err}"
+            );
         }
+        assert!(sql(&not(50, "[?e :q/age 7]")).is_ok());
         // A function of a function, and a rule that calls a rule, twice each.
         let sums: String = (0..40)
             .map(|i| format!("[(- ?x{i} ?x{i}) ?x{}] ", i + 1))

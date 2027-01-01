@@ -10,19 +10,17 @@ use pgrx::pg_sys;
 use pgrx::pg_sys::panic::{CaughtError, ErrorReport};
 use pgrx::prelude::*;
 use pgrx::PgSqlErrorCode;
-use std::ffi::{c_int, CString};
+use std::ffi::{c_int, CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Run `f`, all of a query or pull from its text to its result, within
-/// mentat.query_timeout_ms and without JIT, and describe the errors of the
-/// limits.
+/// mentat.query_timeout_ms and as [`run_for_view`] does.
 pub(crate) fn run<R>(f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
     let mut f = Some(f);
-    // Caught errors are only described better and raised again.
+    // The caught error is only described better and raised again.
     PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
         let timer = Timer::start();
-        let _settings = Settings::without_jit();
-        let result = (f.take().expect("runs once"))();
+        let result = run_for_view(f.take().expect("runs once"));
         timer.stop();
         result
     }))
@@ -44,6 +42,18 @@ pub(crate) fn run<R>(f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
         .report(PgLogLevel::ERROR);
         unreachable!("ERROR does not return")
     })
+    .execute()
+}
+
+/// Run `f`, the query of an SQL view, without JIT, and describe the error of
+/// mentat.temp_file_limit.  No timeout of ours applies: a write to the store may
+/// refresh the view, and so does restoring a dump.
+pub(crate) fn run_for_view<R>(f: impl FnOnce() -> Result<R, Error>) -> Result<R, Error> {
+    let mut f = Some(f);
+    PgTryBuilder::new(std::panic::AssertUnwindSafe(|| {
+        let _settings = Settings::without_jit();
+        (f.take().expect("runs once"))()
+    }))
     .catch_when(PgSqlErrorCode::ERRCODE_CONFIGURATION_LIMIT_EXCEEDED, |e| {
         temp_file_error(e)
     })
@@ -196,6 +206,8 @@ pub(crate) struct Reads {
     pub(crate) as_of: bool,
     /// It joins patterns without a constant or given value in any of them.
     pub(crate) unanchored: bool,
+    /// It joins more tables than PostgreSQL tries all orders of.
+    pub(crate) wide: bool,
 }
 
 /// Without statistics, PostgreSQL expects this share of a table's rows for a
@@ -206,6 +218,11 @@ const BELOW: f64 = 1.0 / 3.0;
 /// Reading whole tables of up to this many rows takes tens of milliseconds.
 const SMALL_TABLE: f64 = 200_000.0;
 
+/// Reading a table of fewer pages again for each row beside it costs little.
+/// Not rows: PostgreSQL goes on expecting none in a table that was empty at the
+/// last VACUUM.
+const TINY_TABLE: pg_sys::BlockNumber = 4;
+
 impl Reads {
     /// Whether PostgreSQL would join these tables by guesswork.
     ///
@@ -213,62 +230,201 @@ impl Reads {
     /// attribute of a table that is not large. All join orders then cost the
     /// same, and nested loops over whole attributes, which take minutes, look as
     /// good as an index lookup for each row. In larger tables it finds the
-    /// lookups, if there is a constant to start from.
+    /// lookups, if there is a constant to start from and it tries all orders.
     fn estimates_are_blind(&self) -> bool {
-        let Some(sizes) = self.sizes_without_statistics() else {
-            return false;
-        };
-        let smallest = sizes.iter().copied().fold(f64::INFINITY, f64::min);
-        let largest = sizes.iter().copied().fold(0.0, f64::max);
-        let share = EQUAL * EQUAL * if self.as_of { BELOW } else { 1.0 };
-        let one_row = smallest * share < 1.5;
-        self.unanchored || (one_row && largest < SMALL_TABLE)
-    }
-
-    /// The rows PostgreSQL expects in each table, leaving out empty ones, or
-    /// None if one of them has statistics of its attributes.
-    fn sizes_without_statistics(&self) -> Option<Vec<f64>> {
-        let schema = CString::new(self.schema.as_str()).ok()?;
-        let mut sizes = Vec::new();
-        // SAFETY: C strings outlive the calls. The tables are those the query
-        // is about to lock in the same mode. The syscache notices an ANALYZE by
-        // itself.
-        unsafe {
-            let schema = pg_sys::LookupExplicitNamespace(schema.as_ptr(), true);
-            for table in &self.tables {
-                let name = CString::new(table.as_str()).ok()?;
-                let id = pg_sys::get_relname_relid(name.as_ptr(), schema);
-                if id == pg_sys::InvalidOid {
-                    return None;
-                }
-                let attribute = pg_sys::get_attnum(id, c"a".as_ptr());
-                let analyzed = pg_sys::SearchSysCacheExists(
-                    pg_sys::SysCacheIdentifier::STATRELATTINH as _,
-                    id.into(),
-                    pg_sys::Datum::from(attribute),
-                    pg_sys::Datum::from(false),
-                    pg_sys::Datum::from(0),
-                );
-                if analyzed {
-                    return None;
-                }
-                let table = pg_sys::table_open(id, pg_sys::AccessShareLock as _);
-                let main = pg_sys::ForkNumber::MAIN_FORKNUM;
-                if pg_sys::RelationGetNumberOfBlocksInFork(table, main) > 0 {
-                    let (mut pages, mut rows, mut visible) = (0, 0.0, 0.0);
-                    pg_sys::estimate_rel_size(
-                        table,
-                        std::ptr::null_mut(),
-                        &mut pages,
-                        &mut rows,
-                        &mut visible,
-                    );
-                    sizes.push(rows);
-                }
-                pg_sys::table_close(table, pg_sys::NoLock as _);
+        let (mut smallest, mut largest) = (f64::INFINITY, 0.0f64);
+        let mut some_known = false;
+        for table in &self.tables {
+            let Some(table) = Table::find(&self.schema, table) else {
+                return false;
+            };
+            let Some((pages, rows)) = table.size() else {
+                continue;
+            };
+            largest = largest.max(rows);
+            if table.statistics(c"a").is_some() {
+                some_known = true;
+            } else if pages >= TINY_TABLE {
+                smallest = smallest.min(rows);
             }
         }
-        (!sizes.is_empty()).then_some(sizes)
+        if smallest.is_infinite() {
+            return false;
+        }
+        let share = EQUAL * EQUAL * if self.as_of { BELOW } else { 1.0 };
+        let one_row = smallest * share < 1.5;
+        (self.unanchored && !some_known) || (one_row && (self.wide || largest < SMALL_TABLE))
+    }
+}
+
+/// A table of datoms that a query is about to lock for reading.
+struct Table(pg_sys::Oid);
+
+/// What ANALYZE found in a column of numbers.
+struct Statistics {
+    /// How many there are; if negative, as a share of the rows.
+    distinct: f64,
+    /// Those it lists, and whether these are all.
+    listed: Vec<i64>,
+    complete: bool,
+}
+
+impl Table {
+    fn find(schema: &str, table: &str) -> Option<Table> {
+        let schema = CString::new(schema).ok()?;
+        let table = CString::new(table).ok()?;
+        // SAFETY: C strings outlive the calls.
+        let id = unsafe {
+            let schema = pg_sys::LookupExplicitNamespace(schema.as_ptr(), true);
+            pg_sys::get_relname_relid(table.as_ptr(), schema)
+        };
+        (id != pg_sys::InvalidOid).then_some(Table(id))
+    }
+
+    /// Its pages and the rows PostgreSQL expects in them, or None if it has none.
+    fn size(&self) -> Option<(pg_sys::BlockNumber, f64)> {
+        // SAFETY: the query locks the table in the same mode.
+        unsafe {
+            let table = pg_sys::table_open(self.0, pg_sys::AccessShareLock as _);
+            let main = pg_sys::ForkNumber::MAIN_FORKNUM;
+            // PostgreSQL plans a small new table as if it had 10 pages.
+            let (mut assumed, mut rows, mut visible) = (0, 0.0, 0.0);
+            let pages = pg_sys::RelationGetNumberOfBlocksInFork(table, main);
+            if pages > 0 {
+                pg_sys::estimate_rel_size(
+                    table,
+                    std::ptr::null_mut(),
+                    &mut assumed,
+                    &mut rows,
+                    &mut visible,
+                );
+            }
+            pg_sys::table_close(table, pg_sys::NoLock as _);
+            (pages > 0).then_some((pages, rows))
+        }
+    }
+
+    /// None if the table was never analyzed, or empty then.
+    fn statistics(&self, column: &CStr) -> Option<Statistics> {
+        // SAFETY: the tuple is released after the last use of what is in it.
+        // The syscache notices an ANALYZE by itself.
+        unsafe {
+            let tuple = pg_sys::SearchSysCache3(
+                pg_sys::SysCacheIdentifier::STATRELATTINH as _,
+                self.0.into(),
+                pg_sys::Datum::from(pg_sys::get_attnum(self.0, column.as_ptr())),
+                pg_sys::Datum::from(false),
+            );
+            if tuple.is_null() {
+                return None;
+            }
+            let row = pg_sys::GETSTRUCT(tuple).cast::<pg_sys::FormData_pg_statistic>();
+            let mut found = Statistics {
+                distinct: f64::from((*row).stadistinct),
+                listed: Vec::new(),
+                complete: false,
+            };
+            // A histogram has no shares, and asking for them is an error.
+            let values = pg_sys::ATTSTATSSLOT_VALUES;
+            for (kind, parts) in [
+                (
+                    pg_sys::STATISTIC_KIND_MCV,
+                    values | pg_sys::ATTSTATSSLOT_NUMBERS,
+                ),
+                (pg_sys::STATISTIC_KIND_HISTOGRAM, values),
+            ] {
+                let mut slot = std::mem::zeroed::<pg_sys::AttStatsSlot>();
+                if !pg_sys::get_attstatsslot(
+                    &mut slot,
+                    tuple,
+                    kind as _,
+                    pg_sys::InvalidOid,
+                    parts as _,
+                ) {
+                    continue;
+                }
+                let values = std::slice::from_raw_parts(slot.values, slot.nvalues as usize);
+                let values = values.iter().filter_map(|v| i64::from_datum(*v, false));
+                found.listed.extend(values);
+                if slot.nnumbers > 0 {
+                    let shares = std::slice::from_raw_parts(slot.numbers, slot.nnumbers as usize);
+                    found.complete = shares.iter().sum::<f32>() > 0.999;
+                }
+                pg_sys::free_attstatsslot(&mut slot);
+            }
+            pg_sys::ReleaseSysCache(tuple);
+            Some(found)
+        }
+    }
+}
+
+/// The rows of a store in one of its tables of datoms.
+pub(crate) struct StoreTable<'s> {
+    /// The store's quoted schema and a dot.
+    pub(crate) prefix: &'s str,
+    pub(crate) name: &'s str,
+    pub(crate) store_id: i64,
+}
+
+impl StoreTable<'_> {
+    fn table(&self) -> Option<Table> {
+        let schema = self.prefix.trim_end_matches('.').trim_matches('"');
+        Table::find(schema, self.name)
+    }
+
+    /// Whether so many rows meet `condition` that PostgreSQL plans better if it
+    /// expects `average` of them than if it expects one.
+    fn has_many(&self, condition: &str, average: f64) -> bool {
+        let many = (average / 100.0).max(100.0) as i64;
+        let (prefix, name, sid) = (self.prefix, self.name, self.store_id);
+        // The indexes of the log are on its assertions.
+        let added = if name.starts_with("current_") {
+            ""
+        } else {
+            " AND added"
+        };
+        let sql = format!(
+            "SELECT pg_catalog.count(*) FROM (SELECT 1 FROM {prefix}{name} \
+             WHERE store_id = {sid} AND {condition}{added} LIMIT {many}) AS t"
+        );
+        crate::functions::query::select_one_i64_ro(&sql, &[]) == Some(many)
+    }
+
+    /// Whether `attr` has many rows that the statistics know nothing of, because
+    /// the attribute is newer.  PostgreSQL then expects one row.
+    ///
+    /// ANALYZE reads a sample, so in a large table it also misses attributes that
+    /// have few rows.  For those, one row is a good guess.
+    pub(crate) fn attribute_is_unknown(&self, attr: i64) -> bool {
+        let average = || {
+            let table = self.table()?;
+            let known = table.statistics(c"a")?;
+            if !known.complete || known.listed.contains(&attr) {
+                return None;
+            }
+            let (_, rows) = table.size()?;
+            let distinct = match known.distinct {
+                share if share < 0.0 => -share * rows,
+                n => n,
+            };
+            Some(rows / distinct.max(1.0))
+        };
+        average().is_some_and(|average| self.has_many(&format!("a = {attr}"), average))
+    }
+
+    /// Whether there are many rows of later transactions than `tx`, but the
+    /// statistics know of none.  PostgreSQL then expects one.
+    pub(crate) fn later_is_unknown(&self, tx: i64) -> bool {
+        let average = || {
+            let table = self.table()?;
+            let known = table.statistics(c"tx")?;
+            let later = known.listed.iter().any(|known| *known > tx);
+            (!later)
+                .then(|| table.size())
+                .flatten()
+                .map(|(_, n)| n * BELOW)
+        };
+        average().is_some_and(|average| self.has_many(&format!("tx > {tx}"), average))
     }
 }
 
