@@ -11,7 +11,9 @@ cargo run --release -p mentatd          # from the repository
 nix build .#mentatd                     # or with Nix
 ```
 
-The Docker Compose file in `docker/` starts PostgreSQL with pg_mentat, mentatd, Prometheus, and Grafana.
+The Docker Compose file in `docker/` starts PostgreSQL with pg_mentat, mentatd, Prometheus, and Grafana.  Their ports are open to this machine only; `docker/.env.example` shows how to change that.
+
+mentatd needs pg_mentat of its own minor version or a later one.  So update the extension first (`ALTER EXTENSION pg_mentat UPDATE`), then mentatd.  With a pg_mentat that is missing or too old, mentatd starts and logs a warning, and `/health` and every other request give an error that says so until you have updated it.
 
 mentatd reads the file that `MENTATD_CONFIG` names, else `mentatd.toml` in the current directory, else these environment variables:
 
@@ -30,6 +32,8 @@ mentatd reads the file that `MENTATD_CONFIG` names, else `mentatd.toml` in the c
 
 `MENTATD_API_KEY` also applies when there is a file, so the key can stay out of it.
 
+A setting in the file that mentatd doesn't know is an error.  A number in an environment variable that it can't read gives a warning in the log, and the default applies.
+
 ```toml
 [server]
 host = "127.0.0.1"
@@ -46,7 +50,9 @@ level = "info"
 format = "json"
 ```
 
-`timeout` limits how long a request waits for a free connection, and how long each of its statements may run.  mentatd sets it as `statement_timeout`.
+`timeout` limits how long a request waits for a free connection, and how long each of its statements may run.  mentatd sets it as `statement_timeout`.  0 means no limit.
+
+SIGTERM stops mentatd once the requests it is working on are done.
 
 ## Security
 
@@ -54,7 +60,7 @@ format = "json"
 
 **Browsers.**  A web page can send requests to any server its visitor can reach.  mentatd refuses requests that carry an `Origin` header with `403`, unless `allowed_origins` lists that origin (or `*`).  Clients that aren't browsers don't send the header.
 
-**TLS to PostgreSQL.**  `sslmode` in the connection string means what it does in libpq.  `require` encrypts but doesn't check the server's certificate; `verify-ca` and `verify-full` check it, against the system's certificates or those in `sslrootcert`.
+**TLS to PostgreSQL.**  `sslmode` in the connection string means what it does in libpq.  `require` encrypts but doesn't check the server's certificate; `verify-ca` and `verify-full` check it, against the system's certificates or those in `sslrootcert`.  The default is `prefer`, which goes on without encryption if the server offers none, so somebody who controls the network can read and change everything.  Use `verify-full` across a network.  mentatd doesn't support `allow`, or client certificates (`sslcert` and `sslkey`).
 
 **TLS to clients.**  mentatd serves plain HTTP.  Put a reverse proxy in front of it when requests cross a network:
 
@@ -106,7 +112,7 @@ A "database" is a mentat [store](multi-tenancy.md) in the PostgreSQL database me
 | `:basis-t` | | the newest transaction id |
 | `:db-stats` | | counts of datoms, transactions, and attributes |
 
-A `:db-id` stands for the store as of that moment.  Pass it to `:q`, `:pull`, or `:pull-many` to make several reads agree with each other.  It doesn't expire.  A transaction that was committing at the very moment of `:db` can still show up in later reads of that `:db-id`; reads that need an exact snapshot belong in one query, or in a PostgreSQL transaction.
+A `:db-id` stands for the store as of that moment.  Pass it to `:q`, `:pull`, or `:pull-many` to make several reads agree with each other.  It doesn't expire.  Other operations refuse it, since they would ignore it.  A transaction that was committing at the very moment of `:db` can still show up in later reads of that `:db-id`; reads that need an exact snapshot belong in one query, or in a PostgreSQL transaction.
 
 ### Reading
 
@@ -116,14 +122,16 @@ A `:db-id` stands for the store as of that moment.  Pass it to `:q`, `:pull`, or
 | `:as-of`, `:since` | as `:q`, and `:t`, a transaction id |
 | `:history` | as `:q`; see [time travel](time-travel.md) |
 | `:pull` | `:pattern`, `:entity-id`, `:db-id` |
-| `:pull-many` | `:pattern`, `:entity-ids`, `:db-id` |
+| `:pull-many` | `:pattern`, `:entity-ids`, `:db-id`; `timeout` applies to all of them together |
 | `:datoms` | `:index` (`:eavt`, `:aevt`, `:avet`, or `:vaet`), `:components`, `:limit` |
 | `:index-range` | `:attrid`, `:start` (included), `:end` (excluded), `:limit` |
 | `:tx-range` | `:start` (included), `:end` (excluded) |
 | `:entid` | `:ident` |
 | `:ident` | `:entid` |
 
-Queries, patterns, and transaction data can be EDN data, or a string that holds EDN.
+Queries, patterns, and transaction data can be EDN data, or a string that holds EDN.  In a pulled map the keys are keywords; only a name from `:as` that can't be one, such as `"two words"`, is a string.
+
+`:datoms`, `:index-range`, and `:tx-range` build the whole reply in memory, about 500 bytes for each datom.  Use `:limit`, or `:start` and `:end`, on a large store.
 
 `:datoms` and `:index-range` return current datoms as `[e a v tx true]`, in index order.  `:components` are the leading parts of the index, so `{:index :avet :components [:person/age 30]}` finds everyone aged 30.  `:tx-range` returns `{:t tx :data [datom ...]}` for each transaction, retractions included.
 
@@ -167,7 +175,7 @@ After more than 50 failures to reach the database within a minute, mentatd refus
 
 ## Monitoring
 
-`GET /health` returns 200 when a query gets through to PostgreSQL within two seconds, and 503 otherwise.
+`GET /health` returns 200 when a query gets through to PostgreSQL within two seconds and pg_mentat is there in a version that works, and 503 otherwise.
 
 `GET /metrics` serves Prometheus metrics.  The most useful ones:
 

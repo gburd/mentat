@@ -4,7 +4,7 @@ pg_mentat implements the core Datomic data model and query language as a Postgre
 
 ## Overview
 
-pg_mentat provides Datomic-compatible schema, transactions, and Datalog queries via SQL functions. The companion `mentatd` server exposes an HTTP API compatible with Datomic client libraries.
+pg_mentat provides Datomic-compatible schema, transactions, and Datalog queries via SQL functions. The companion [`mentatd`](mentatd.md) server has an HTTP API modelled on Datomic's client API; Datomic's own client libraries can't talk to it.
 
 ---
 
